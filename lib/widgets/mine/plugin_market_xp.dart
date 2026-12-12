@@ -457,7 +457,11 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
                 child: Column(
                   children: [
                     Text(
-                      _entries.isEmpty ? '插件市场没拉到，检查网络后重试' : '这个分类下没有插件',
+                      _store.blockedMessage.isNotEmpty
+                          ? _store.blockedMessage
+                          : _entries.isEmpty
+                          ? '插件市场没拉到，检查网络后重试'
+                          : '这个分类下没有插件',
                       style: TextStyle(color: moyiMutedNow, fontSize: 12),
                     ),
                     const SizedBox(height: 10),

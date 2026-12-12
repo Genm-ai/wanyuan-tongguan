@@ -13,6 +13,7 @@ import 'package:archive/archive.dart';
 import 'package:archive/archive_io.dart';
 
 import '../../hiker/haikuo_store.dart';
+import '../app_update.dart';
 import '../builtin_core_mode.dart';
 import '../builtin_site_modules.dart';
 import '../enc_plugin_store.dart';
@@ -206,6 +207,31 @@ class MarketPluginEntry {
 /// （游戏商城口径，2026-12-09 用户令）。
 const int kMarketNewWindowDays = 14;
 
+/// 市场绑最新版（2026-12-12 用户令：「插件市场必须与最新版本
+/// 绑定旧版本不能使用」「数据库也是」）：index 顶层标
+/// minShellVersion（壳 versionCode），低于它的壳市场整页不能
+/// 用、在线女优库不能导入/更新，提示升级。已装插件不受影响
+/// （装好的照常跑，只锁市场与在线库两条新装/更新路）。
+bool marketShellBlocked({
+  required int minShellVersion,
+  required int shellVersionCode,
+}) =>
+    minShellVersion > 0 &&
+    shellVersionCode > 0 &&
+    shellVersionCode < minShellVersion;
+
+/// versionCode 转展示版号：20261296 → 2026.12.96。
+String shellVersionNameOf(int code) {
+  final rest = code % 10000;
+  return '${code ~/ 10000}.${(rest ~/ 100).toString().padLeft(2, '0')}.'
+      '${(rest % 100).toString().padLeft(2, '0')}';
+}
+
+String marketUpgradeMessage(int minShellVersion) =>
+    '已绑定最新版：需升级到 v${shellVersionNameOf(minShellVersion)} '
+    '才能使用，当前版本过旧，请先升级到最新版';
+
+
 /// 解析条目 updatedAt（`2026-12-09` 或完整 ISO 时间）；解析不了返回
 /// null，排序时沉底、不打「新」标签，不拿坏日期冒充新。
 DateTime? marketUpdatedAtOf(MarketPluginEntry entry) {
@@ -351,10 +377,29 @@ class PluginMarketStore {
   List<MarketPluginEntry> _entries = const <MarketPluginEntry>[];
   String _indexName = '';
   bool _loading = false;
+  int _minShellVersion = 0;
+  int? _shellVersionCode;
+
+  /// 测试注入壳 versionCode（旧版门禁单测用）。
+  @visibleForTesting
+  static int? shellVersionCodeForTest;
 
   List<MarketPluginEntry> get entries => _entries;
   String get indexName => _indexName;
   bool get loading => _loading;
+
+  /// index 标的最低壳版本（0 = 未标/未拉到）。
+  int get minShellVersion => _minShellVersion;
+
+  /// 旧版门禁文案：非空 = 本壳低于市场绑定的最新版，市场与
+  /// 在线女优库都不能用（条目已清空），界面显此文案提示升级。
+  String get blockedMessage =>
+      marketShellBlocked(
+        minShellVersion: _minShellVersion,
+        shellVersionCode: _shellVersionCode ?? 0,
+      )
+      ? marketUpgradeMessage(_minShellVersion)
+      : '';
 
   Future<SharedPreferences> get _prefs => SharedPreferences.getInstance();
 
@@ -384,14 +429,16 @@ class PluginMarketStore {
     if (_loading) return _entries;
     _loading = true;
     try {
+      _shellVersionCode =
+          shellVersionCodeForTest ??
+          (await AppUpdateBridge.instance.currentVersion()).build;
       final prefs = await _prefs;
       if (!refresh) {
         final cached = prefs.getString(_cacheKey);
         if (cached != null && cached.isNotEmpty) {
           final parsed = _parseIndexText(cached);
           if (parsed != null) {
-            _entries = parsed.plugins;
-            _indexName = parsed.name;
+            _applyParsed(parsed);
             return _entries;
           }
         }
@@ -400,8 +447,7 @@ class PluginMarketStore {
       if (text != null) {
         final parsed = _parseIndexText(text);
         if (parsed != null) {
-          _entries = parsed.plugins;
-          _indexName = parsed.name;
+          _applyParsed(parsed);
           await prefs.setString(_cacheKey, text);
           return _entries;
         }
@@ -410,8 +456,7 @@ class PluginMarketStore {
       if (cached != null && cached.isNotEmpty) {
         final parsed = _parseIndexText(cached);
         if (parsed != null) {
-          _entries = parsed.plugins;
-          _indexName = parsed.name;
+          _applyParsed(parsed);
           return _entries;
         }
         // 坏缓存自清：解析不了就删，下次走网络重拉，不反复撞坏数据。
@@ -423,7 +468,7 @@ class PluginMarketStore {
     }
   }
 
-  ({String name, List<MarketPluginEntry> plugins})? _parseIndexText(
+  ({String name, List<MarketPluginEntry> plugins, int minShellVersion})? _parseIndexText(
     String text,
   ) {
     try {
@@ -439,10 +484,29 @@ class PluginMarketStore {
         );
         if (entry != null) plugins.add(entry);
       }
-      return (name: '${decoded['name'] ?? '插件市场'}', plugins: plugins);
+      final rawMin = decoded['minShellVersion'];
+      return (
+        name: '${decoded['name'] ?? '插件市场'}',
+        plugins: plugins,
+        minShellVersion: rawMin is num
+            ? rawMin.toInt()
+            : int.tryParse('${rawMin ?? ''}') ?? 0,
+      );
     } catch (_) {
       return null;
     }
+  }
+
+  void _applyParsed(
+    ({String name, List<MarketPluginEntry> plugins, int minShellVersion})
+    parsed,
+  ) {
+    _indexName = parsed.name;
+    _minShellVersion = parsed.minShellVersion;
+    // 旧版整页锁：条目不下发，界面只显升级文案。
+    _entries = blockedMessage.isEmpty
+        ? parsed.plugins
+        : const <MarketPluginEntry>[];
   }
 
   Future<String?> _fetchIndexText() async {
@@ -467,6 +531,9 @@ class PluginMarketStore {
     MarketPluginEntry entry, {
     MarketProgress? onProgress,
   }) async {
+    if (blockedMessage.isNotEmpty) {
+      return MarketInstallOutcome(ok: false, message: blockedMessage);
+    }
     final reason = entry.unsupportedReason;
     if (reason.isNotEmpty) {
       return MarketInstallOutcome(ok: false, message: reason);

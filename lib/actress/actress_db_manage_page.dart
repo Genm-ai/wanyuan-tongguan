@@ -897,11 +897,21 @@ class _ActressDbManagePageState extends State<ActressDbManagePage> {
       );
       // 与本地导入同口径：上一轮按过的取消不带进这一次。
       _jobService.clearCancel();
-      started = await ActressDbMarketImport.start(
-        entry: entry,
-        jobService: _jobService,
-        dispatch: dispatch,
-      );
+      try {
+        started = await ActressDbMarketImport.start(
+          entry: entry,
+          jobService: _jobService,
+          dispatch: dispatch,
+        );
+      } on StateError catch (e) {
+        // 版本/鉴权两道门挡住：明说原因，不假装已发起。
+        if (mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(e.message)));
+        }
+        return;
+      }
     }
     if (!mounted) return;
     if (!started) {

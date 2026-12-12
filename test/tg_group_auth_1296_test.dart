@@ -154,6 +154,22 @@ void main() {
     expect(auth.sourceKey, signer.sourceKey);
   });
 
+  test('覆盖安装同样鉴权：旧版数据保留、无鉴权凭证 → 未绑定验证页', () async {
+    // 覆盖装保留 SharedPreferences 旧数据，但 12.95 没有 TG
+    // 鉴权凭证键——不因覆盖装跳过，首启必走验证。
+    SharedPreferences.setMockInitialValues({
+      'some_old_setting': 'kept',
+      'fxp_market_cache_v1': '{}',
+    });
+    auth.debugPostOverride = (path, body) async => {
+      'in_group': false,
+      'reason': 'unbound',
+    };
+    await auth.ensureStartupState();
+    expect(auth.state.value, TgAuthState.unbound);
+    expect(auth.builtinLocked, isTrue);
+  });
+
   test('2 分钟倒计时：未验证到期退出，验证通过取消', () async {
     var expired = 0;
     auth.armExitDeadline(

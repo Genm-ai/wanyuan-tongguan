@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
+import '../auth/tg_group_auth.dart';
 import '../services/fxp/plugin_market_store.dart';
 import '../services/site_library.dart';
 import 'actress_db_import.dart';
@@ -106,6 +107,24 @@ class _Sha256DigestSink implements Sink<Digest> {
 class ActressDbMarketImport {
   ActressDbMarketImport._();
 
+  /// 测试注入鉴权放行与否（null = 走真鉴权状态）。
+  static bool? authAllowedForTest;
+
+  /// 在线库两道门（2026-12-12 用户令）：①绑最新版——旧版壳
+  /// 不能在线导入/更新；②绑 TG 鉴权——未通过鉴权不能在线
+  /// 导入/更新。两道都过才放行，挡住抛中文原因给界面。
+  /// 本地导入/导出/已导入库使用不受影响。
+  static Future<void> _checkGates() async {
+    final blocked = PluginMarketStore.instance.blockedMessage;
+    if (blocked.isNotEmpty) throw StateError(blocked);
+    final allowed =
+        authAllowedForTest ??
+        await TgGroupAuth.instance.guardRuntime('actress_db_online');
+    if (!allowed) {
+      throw StateError('未通过 TG 鉴权，不能在线导入/更新数据库，请先完成鉴权绑定');
+    }
+  }
+
   /// 工作目录名（应用支持目录下）：下载与抽取的临时文件都
   /// 落这里，任务结束清干净，不碰任何正式库文件。
   static const workDirName = 'db_market_import';
@@ -162,6 +181,7 @@ class ActressDbMarketImport {
   }) async {
     final entries = await (entriesLoader ??
         () => PluginMarketStore.instance.load(refresh: true))();
+    await _checkGates();
     for (final entry in entries) {
       if (entry.pluginId == ActressDbPackage.packageId) {
         return ActressDbOnlineEntry.fromMarket(entry);
@@ -180,7 +200,8 @@ class ActressDbMarketImport {
     UnifiedImportDispatch? dispatch,
     DbPackageChunkFetcher? chunkFetcher,
     Future<Directory> Function()? workDirectoryProvider,
-  }) {
+  }) async {
+    await _checkGates();
     final service = jobService ?? ImportJobService.instance;
     final effectiveDispatch =
         dispatch ??
