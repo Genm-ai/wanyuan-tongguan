@@ -46,6 +46,7 @@ import 'actress/import_job_service.dart';
 import 'cloud_drive/pan_scrape_auto_queue.dart';
 import 'widgets/xp/import_progress_mini_bar.dart';
 import 'widgets/xp/minimized_windows.dart';
+import 'widgets/startup_gate.dart';
 import 'pages/bottom_nav_manage_page.dart';
 import 'services/app_log.dart';
 import 'services/logging/application_exit_info.dart';
@@ -110,68 +111,60 @@ Future<void> main() async {
   // 噪声里。因此整条启动流程收进同一个受保护的 Zone。
   await runZonedGuarded(() async {
     WidgetsFlutterBinding.ensureInitialized();
-    // sqflite 安卓默认单线程池：所有库共用一条 FIFO 队列，
-    // 刮削侧 strm 虚拟库批量写会堵住演员库导入库的读
-    // （12.90 定根，用户报读库慢/作品打不开同一根）。用户令
-    // 多线程读写：池扩到 8。插件池实现（sqflite_android
-    // DatabaseWorkerPool）：每条连接钉一个 worker，同连接
-    // 操作 FIFO 串行，不同连接并行，上限即池大小。app 内
-    // 并发连接常有导入库读、影视库读、strm 写、导入写、
-    // 站点库、海阔库、磁力库、详情查询等 8 路上下，4 路时
-    // 刮削写+导入+演员库读+详情查询同跑就排队，8 路留余量；
-    // 线程只在有活时占 CPU，空闲不耗电。必须在任何开库
-    // 之前设；失败不挡启动（退回单线程老行为）。
-    try {
-      // ignore: deprecated_member_use
-      await Sqflite.devSetOptions(
-        // ignore: deprecated_member_use
-        SqfliteOptions()..androidThreadCount = 8,
-      );
-    } catch (_) {
-      // 非安卓/通道不可用时静默退回默认。
-    }
-    // 网络容灾（DoH）先装再跑鉴权：TG 鉴权请求走 package:http，
-    // HttpOverrides 先装，DNS 污染网络下才连得上鉴权服务器。
-    try {
-      await NetResiliencePreferences.instance.load();
-      HttpOverrides.global = ResilientHttpOverrides();
-    } catch (_) {
-      // 容灾装配失败不挡鉴权门，拉取退回系统 DNS。
-    }
-    // 启动第一步：鉴权门（包名自检 → 自身签名自检 → 解密核心）。
-    // 原签名鉴权链（feed.txt/hmauth）已移除，只留 TG 频道鉴权；
-    // 换包名/换签名/改删 TG 鉴权常量 = 核心解不开，直接退出进程。
-    // TG 未验证不拦主界面，靠 2 分钟退出倒计时 + 内置源装载门。
-    Future<void> bootAfterAuth() async {
-      try {
-        await _prepareRuntime();
-      } catch (error, stack) {
-        AppLog.e('main', '启动装配失败，继续挂载界面', error: error, stack: stack);
-      }
-      unawaited(ImportJobService.instance.ensureStartupChecked());
-      // 刮削开关开着时应用一启动就装配队列续刮（12.88 后台刮削：
-      // 进程被杀/退出后重进不用先进网盘页；关着不装配、不刮）。
-      unawaited(PanScrapeAutoBootstrap.startIfEnabled());
-      runApp(const ProviderScope(child: FqApp()));
-    }
-
-    final auth = await AuthGate.instance.enforce();
-    if (!auth.allowed) {
-      // killProcess 的返回类型是 Future<Never>：进程在这里就没了。
-      await AuthGate.instance.killProcess();
-    }
-    // TG 鉴权 2 分钟退出门（用户令）：从启动起计时，未验证通过
-    // 2 分钟直接退出；验证通过自动取消。解锁后重装载内置源
-    // （启动时锁着没装的那份补上）。
-    TgGroupAuth.instance.onUnlocked = () {
-      unawaited(BuiltinSiteModules.load());
-    };
-    TgGroupAuth.instance.armExitDeadline(
-      onExpire: () => unawaited(AuthGate.instance.killProcess()),
+    // 构建异常兜底页：release 默认 ErrorWidget 灰白空块=白屏观感。
+    ErrorWidget.builder = startupErrorWidget;
+    // 首帧先行（12.95 白屏定根）：旧版 runApp 前串行 await 鉴权
+    // 拉取，源站被删/限流时白屏约 30~50 秒。先画启动页，装配
+    // 在 StartupGate 后跑，失败显错误与重试，永不白屏。
+    runApp(
+      StartupGate(
+        boot: _bootSequence,
+        child: const ProviderScope(child: FqApp()),
+      ),
     );
-    // 装配失败不许挡住界面：记一条错误后照常 runApp，各页面自行退化。
-    await bootAfterAuth();
   }, (error, stack) => AppLog.e('zone', '未捕获异步异常', error: error, stack: stack));
+}
+
+/// 启动装配（StartupGate 后执行，首帧已绘）：每步带超时，
+/// 任何一步死等都进错误页重试，不再白屏。
+Future<void> _bootSequence() async {
+  // sqflite 线程池扩 8（12.90 定根）：必须在任何开库之前设；
+  // 失败/超时不挡启动（退回单线程老行为）。
+  try {
+    await Sqflite.devSetOptions(
+      // ignore: deprecated_member_use
+      SqfliteOptions()..androidThreadCount = 8,
+    ).timeout(const Duration(seconds: 3));
+  } catch (_) {}
+  // 网络容灾（DoH）先装再跑鉴权，失败不挡。
+  try {
+    await NetResiliencePreferences.instance
+        .load()
+        .timeout(const Duration(seconds: 3));
+    HttpOverrides.global = ResilientHttpOverrides();
+  } catch (_) {}
+  // 鉴权门（包名/签名自检 → 解密核心，本地运算无联网）：
+  // 通道死等超时进错误页重试，不白屏；判定篡改直接退出。
+  final auth = await AuthGate.instance.enforce().timeout(
+    const Duration(seconds: 10),
+    onTimeout: () => throw TimeoutException('鉴权自检超时'),
+  );
+  if (!auth.allowed) {
+    await AuthGate.instance.killProcess();
+  }
+  TgGroupAuth.instance.onUnlocked = () {
+    unawaited(BuiltinSiteModules.load());
+  };
+  TgGroupAuth.instance.armExitDeadline(
+    onExpire: () => unawaited(AuthGate.instance.killProcess()),
+  );
+  try {
+    await _prepareRuntime().timeout(const Duration(seconds: 15));
+  } catch (error, stack) {
+    AppLog.e('main', '启动装配失败，继续挂载界面', error: error, stack: stack);
+  }
+  unawaited(ImportJobService.instance.ensureStartupChecked());
+  unawaited(PanScrapeAutoBootstrap.startIfEnabled());
 }
 
 /// `runApp` 之前的运行时装配：桌面窗口回调、应用内日志、分享与 Rust 日志的桥。
