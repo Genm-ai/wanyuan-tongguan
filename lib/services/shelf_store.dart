@@ -13,7 +13,11 @@ class ShelfRecord {
   /// 历史自动入架条目（非手动收藏）：删除记墓碑防同步复活。
   final bool auto;
 
-  const ShelfRecord({required this.item, required this.addedAt, this.auto = false});
+  const ShelfRecord({
+    required this.item,
+    required this.addedAt,
+    this.auto = false,
+  });
 }
 
 /// The device-local 加入书架 collection.
@@ -257,17 +261,28 @@ class ShelfStore {
           ? DateTime.fromMillisecondsSinceEpoch(timeMs)
           : DateTime.now();
       if (old is Map &&
-          ((old['addedAt'] as num?)?.toInt() ?? 0) >= at.millisecondsSinceEpoch &&
+          ((old['addedAt'] as num?)?.toInt() ?? 0) >=
+              at.millisecondsSinceEpoch &&
           (old['title']?.toString() ?? '') == item.title &&
           (old['cover']?.toString() ?? '') == item.cover &&
           (old['source']?.toString() ?? '') == item.source &&
-          (old['badge']?.toString() ?? '') == item.badge) {
+          (old['badge']?.toString() ?? '') == item.badge &&
+          // 线路变了（这次在网盘播、上次在线播）也要更新：
+          // 书架保留的线路必须跟播放器当前线路一致。
+          (item.playRouteId.isEmpty ||
+              (old['playRouteId']?.toString() ?? '') == item.playRouteId)) {
         continue;
       }
       final record = _recordOf(item, at)..['auto'] = true;
       if (old is Map) {
         for (final f in ['title', 'cover', 'author', 'badge', 'ep']) {
           if (record[f] == '' && old[f] is String) record[f] = old[f];
+        }
+        // 新历史没带线路（老记录）不冲掉已保存的线路。
+        if (record['playRouteId'] == '' && old['playRouteId'] is String) {
+          record['playRouteOrigin'] = old['playRouteOrigin'];
+          record['playRouteId'] = old['playRouteId'];
+          record['playRouteLabel'] = old['playRouteLabel'];
         }
       }
       await box.put(key, record);
@@ -393,6 +408,11 @@ class ShelfStore {
               next[field] = old[field];
             }
           }
+          if (next['playRouteId'] == '' && old['playRouteId'] is String) {
+            next['playRouteOrigin'] = old['playRouteOrigin'];
+            next['playRouteId'] = old['playRouteId'];
+            next['playRouteLabel'] = old['playRouteLabel'];
+          }
         }
         await box.put(key, next);
         changed++;
@@ -416,6 +436,11 @@ class ShelfStore {
     // 只剩 kind=video，分区判定只能把它们扫进短剧区（2026-12-12
     // 用户实报）。存下来后分区与点开都认得出真实类型。
     'source': item.source,
+    // 播放线路随书架保存（本地/网盘/在线各存各的）：打开时
+    // 按原来源原线路续播，不漂移不串。
+    'playRouteOrigin': item.playRouteOrigin,
+    'playRouteId': item.playRouteId,
+    'playRouteLabel': item.playRouteLabel,
     'seriesId': item.seriesId,
     'episodeId': item.episodeId,
     'addedAt': addedAt.millisecondsSinceEpoch,
@@ -445,6 +470,9 @@ class ShelfStore {
       // 老记录没存 source：给空串而不是默认 'fanqie'，分区判定靠
       // id 前缀兜底，不把站内条目误认成番茄原生。
       source: raw['source']?.toString() ?? '',
+      playRouteOrigin: raw['playRouteOrigin']?.toString() ?? '',
+      playRouteId: raw['playRouteId']?.toString() ?? '',
+      playRouteLabel: raw['playRouteLabel']?.toString() ?? '',
       seriesId: raw['seriesId']?.toString(),
       episodeId: raw['episodeId']?.toString(),
     );

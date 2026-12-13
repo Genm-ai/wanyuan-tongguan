@@ -25,6 +25,7 @@ import '../services/library_store.dart' show LibraryStore;
 import '../services/shelf_store.dart' show ShelfStore;
 import '../services/local_media_proxy.dart' show LocalMediaProxy;
 import '../services/native_player.dart' show NativePlayer;
+import '../services/play_route_save.dart';
 import '../services/player_history.dart' show PlayerHistory;
 import '../services/playback_resume.dart' show PlaybackResume;
 import 'actress_avatar.dart';
@@ -179,6 +180,7 @@ class ActressWorkDetailPage extends StatefulWidget {
     this.onActress,
     this.onTag,
     this.onSearchCode,
+    this.savedRoute,
     this.raceGate = const Duration(seconds: 40),
     this.lateLineWindow = const Duration(seconds: 35),
   }) : localVodId = vodId,
@@ -213,6 +215,7 @@ class ActressWorkDetailPage extends StatefulWidget {
     this.onActress,
     this.onTag,
     this.onSearchCode,
+    this.savedRoute,
     this.raceGate = const Duration(seconds: 40),
     this.lateLineWindow = const Duration(seconds: 35),
   }) : localVodId = null,
@@ -251,6 +254,7 @@ class ActressWorkDetailPage extends StatefulWidget {
     this.onActress,
     this.onTag,
     this.onSearchCode,
+    this.savedRoute,
     this.raceGate = const Duration(seconds: 40),
     this.lateLineWindow = const Duration(seconds: 35),
   }) : localVodId = null,
@@ -321,6 +325,11 @@ class ActressWorkDetailPage extends StatefulWidget {
   final void Function(String name)? onActress;
   final void Function(String tag)? onTag;
   final void Function(String code)? onSearchCode;
+
+  /// 书架保存的播放线路（从书架打开时带进来）：本地直链仍
+  /// 为首选，其次按这条原来源原线路续播，在线只作备选。
+  /// 为空时读播放历史里保存的线路。
+  final PlayRouteRecord? savedRoute;
 
   /// 主竞速总闸（本地 + Dart 直连 + py 同层线）：到点还没
   /// 有验活赢家就转入后补线等待，不许无限转圈。测试可调短。
@@ -502,6 +511,15 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   /// _openFullscreenPlayer），不再一律清零——清零就是此前内嵌
   /// 面没有记忆播放的原因。
   Duration? _resumePosition;
+
+  /// 保存的播放线路（书架带入或历史读回）：竞速分层用，
+  /// 本地直链之后、缓存与在线备选之前。
+  PlayRouteRecord? _savedRoute;
+  var _savedRouteLoaded = false;
+
+  /// 线路缓存入池期约：竞速前等它落定（短超时），保存的
+  /// 在线线路若以缓存线形态在池里，不被竞速抢先漏掉。
+  Future<void>? _cachedLinesFuture;
   var _playBusy = false;
   String? _playError;
   final _autoTried = <String>{};
@@ -619,9 +637,12 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
             if (row.toString().isNotEmpty) row.toString(),
         ];
         _dbMagnetState = null;
+        // 库内线路只收直链：磁力行走磁力区/网盘链，不冒充
+        // 本地直链进竞速（磁力排前面会把真直链挤掉、验活
+        // 必挂，在线备选反而抢了首选——292MY-997 定根）。
         final playUrls = [
           for (final row in (item['playUrls'] as List? ?? const []))
-            row.toString(),
+            if (isDirectPlayUrl(row.toString())) row.toString(),
         ];
         _lines
           ..clear()
@@ -767,7 +788,8 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     // ——缓存只在播放键背后摆线，线路行照旧不上屏（隐藏
     // 令不动）。优先级数据库线路＞缓存＞搜线由 _playBest
     // 分层裁决，不靠入池顺序。
-    unawaited(_loadCachedLines());
+    _cachedLinesFuture = _loadCachedLines();
+    unawaited(_cachedLinesFuture);
   }
 
   /// 读本作品的缓存线路并入池：插在数据库线路之后、搜线
@@ -963,7 +985,8 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
       });
     }
     final urls = [
-      for (final row in (item['playUrls'] as List? ?? const [])) row.toString(),
+      for (final row in (item['playUrls'] as List? ?? const []))
+        if (isDirectPlayUrl(row.toString())) row.toString(),
     ];
     if (urls.isEmpty) return null;
     return ActressPlayTarget(urls.first);
@@ -1980,6 +2003,40 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     unawaited(_playBest());
   }
 
+  /// 本地直链线：库内 play_url 直达地址。首选且免验活——
+  /// 探活判定（HEAD/清单头）会误杀带防盗链的库内 m3u8，
+  /// 误杀后在线备选抢首选、被盾拦死（292MY-997：库内有
+  /// hsck 直链却走了 AV01 在线查找）。直链真播不了时播放
+  /// 器报错、既有自动换线落到在线备选，不卡死。
+  bool _isLocalDirectLine(_Line line, ActressPlayTarget target) =>
+      line.id.startsWith('local-') && isDirectPlayUrl(target.url);
+
+  /// 读保存的播放线路：书架带入优先，其次历史条目字段，
+  /// 老历史只有集 id（线路池 id）也认。读不到当没保存。
+  Future<void> _loadSavedRoute() async {
+    if (_savedRouteLoaded) return;
+    _savedRouteLoaded = true;
+    _savedRoute = widget.savedRoute;
+    if (_savedRoute != null && !_savedRoute!.isEmpty) return;
+    try {
+      final saved = await PlayerHistory(
+        LibraryStore.instance,
+      ).load(_historyBookId);
+      _savedRoute =
+          PlayRouteRecord.fromFields(saved) ??
+          (() {
+            final routeId = playRouteIdOfEpisodeItemId(
+              saved?['episodeId']?.toString() ?? '',
+            );
+            return routeId.isEmpty
+                ? null
+                : PlayRouteRecord.of(routeId: routeId);
+          })();
+    } catch (_) {
+      // 历史读不到不挡起播：按无保存线路竞速。
+    }
+  }
+
   Future<void> _playBest() async {
     if (_playBusy || _playingUrl != null) return;
     if (_lines.isEmpty && _lateLines.isEmpty) {
@@ -2012,29 +2069,67 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
         ]).timeout(widget.raceGate, onTimeout: () => const []);
       }
     }
+    // 保存线路与缓存线先落定再竞速（都带短超时，读不到不
+    // 挡起播）：保存的在线线路以缓存线形态入池时不被漏掉。
+    await _loadSavedRoute().timeout(
+      const Duration(seconds: 3),
+      onTimeout: () {},
+    );
+    final cachedLines = _cachedLinesFuture;
+    if (cachedLines != null) {
+      await cachedLines.timeout(const Duration(seconds: 3), onTimeout: () {});
+    }
+    if (!mounted) return;
     setState(() {
       _playBusy = true;
       _playError = null;
     });
-    // 优先级分层（2026-11-29 线路缓存接进后钉死，与双边同
-    // 令一致）：数据库线路（local-*）第一、缓存线路
-    // （cache:*）第二、搜线第三。低层线路先验活只能候选
-    // 暂存，高层线路全部落定（验活过或全灭）才轮得到它；
-    // 高层有验活者立即胜出。总闸到点时已有候选就用候选，
-    // 不把已验活的线路白白丢掉。
-    int tierOf(_Line line) => line.id.startsWith('local-')
-        ? 0
-        : line.id.startsWith(_cacheLinePrefix)
-        ? 1
-        : 2;
+    // 优先级分层（2026-12-13 线路保存 + AV01 定根同批钉死）：
+    // ① 本地直链（local-*，库内 play_url）恒首选、免验活，
+    // 在线线路（AV01 等）只作备选不抢首选；② 保存的线路
+    // （书架/历史原来源原线路，本地就本地、网盘就网盘、在
+    // 线就在线）；③ 缓存线路；④ 其余搜线。低层先验活只能
+    // 候选暂存，高层全部落定才轮得到它；高层有可用者立即
+    // 胜出。总闸到点时已有候选就用候选。
+    final savedRoute = _savedRoute;
+    int tierOf(_Line line) {
+      if (line.id.startsWith('local-')) return 0;
+      if (savedRoute != null &&
+          normalizePlayRouteId(line.id) == savedRoute.routeId) {
+        return 1;
+      }
+      if (line.id.startsWith(_cacheLinePrefix)) return 2;
+      return 3;
+    }
+
     final remaining = <int, int>{};
     for (final line in _lines) {
       remaining[tierOf(line)] = (remaining[tierOf(line)] ?? 0) + 1;
     }
     final completer = Completer<(_Line, ActressPlayTarget)?>();
     (_Line, ActressPlayTarget)? held;
+    // 高层线路久等不落定（在线搜索超时 35 秒级）时不把已
+    // 验活的候选无限压住：候选暂存满 12 秒就先播它，高层
+    // 迟到只入换线池。本地直链开页即在、瞬间胜出，不受此
+    // 限影响（AV01 口径的本地首选不打折）。
+    Timer? heldDeadline;
+    void armHeldDeadline() {
+      if (heldDeadline != null || completer.isCompleted) return;
+      final wait = widget.raceGate < const Duration(seconds: 12)
+          ? widget.raceGate
+          : const Duration(seconds: 12);
+      heldDeadline = Timer(wait, () {
+        if (!completer.isCompleted && held != null) {
+          completer.complete(held);
+        }
+      });
+    }
+
     void maybeComplete() {
-      if (completer.isCompleted) return;
+      if (completer.isCompleted) {
+        heldDeadline?.cancel();
+        return;
+      }
       final candidate = held;
       if (candidate != null) {
         final heldTier = tierOf(candidate.$1);
@@ -2046,11 +2141,14 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
           }
         }
         if (higherSettled) {
+          heldDeadline?.cancel();
           completer.complete(candidate);
           return;
         }
+        armHeldDeadline();
       }
       if (remaining.values.every((count) => count == 0)) {
+        heldDeadline?.cancel();
         completer.complete(held);
       }
     }
@@ -2060,7 +2158,8 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
       unawaited(() async {
         try {
           final target = await line.resolve();
-          if (target != null && await _verify(target)) {
+          if (target != null &&
+              (_isLocalDirectLine(line, target) || await _verify(target))) {
             line.verified = true;
             if (held == null || tierOf(line) < tierOf(held!.$1)) {
               held = (line, target);
@@ -2080,6 +2179,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
       widget.raceGate,
       onTimeout: () => held,
     );
+    heldDeadline?.cancel();
     if (!mounted) return;
     if (winner != null) {
       setState(() => _playBusy = false);
@@ -2216,6 +2316,9 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     final target = _playingTarget;
     if (lineId == null || target == null || _code.isEmpty) return;
     _startedLineIds.add(lineId);
+    // 真出画的这条就是保存线路：本页重试/收藏/历史都认它。
+    _savedRoute = _currentRoute;
+    _savedRouteLoaded = true;
     final sourceId = lineId.startsWith(_cacheLinePrefix)
         ? lineId.substring(_cacheLinePrefix.length)
         : lineId;
@@ -2312,7 +2415,10 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
             const Duration(seconds: 40),
           );
           if (!mounted || target == null) continue;
-          if (!await _verify(target)) continue;
+          if (!_isLocalDirectLine(candidate, target) &&
+              !await _verify(target)) {
+            continue;
+          }
           candidate.verified = true;
           await _startPlayback(candidate, target);
           return;
@@ -2337,6 +2443,18 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   /// 时不按线路对位——同一作品换线路也续同一时间轴。
   /// watchedSeconds 不传：观看时长/修为由全屏面与会话各自的
   /// 既有记账负责，这里不重复记。
+  /// 当前正在播的线路记录（没在播时退到已保存的那条）：
+  /// 历史与书架保存都记这一条，两边一致。
+  PlayRouteRecord? get _currentRoute {
+    final lineId = _playingLineId;
+    if (lineId != null && lineId.isNotEmpty) {
+      final label =
+          _lines.where((row) => row.id == lineId).firstOrNull?.label ?? '';
+      return PlayRouteRecord.of(routeId: lineId, label: label);
+    }
+    return _savedRoute;
+  }
+
   void _saveInlineProgress(Duration position, Duration duration) {
     final bookId = _historyBookId;
     final durationMs = duration.inMilliseconds;
@@ -2359,6 +2477,9 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
         'duration': durationMs / 1000,
         'maxScroll': durationMs / 1000,
         'cover': _poster,
+        // 播放线路随历史保存（本地/网盘/在线各存各的），
+        // 与书架保存同一条；打开按原来源原线路续播。
+        ...?_currentRoute?.toFields(),
         'time': DateTime.now().millisecondsSinceEpoch,
       }),
     );
@@ -3445,6 +3566,11 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
           ep: '',
           kind: 'film',
           source: _shelfSource,
+          // 书架保留播放器当前线路（本地/网盘/在线各存各
+          // 的），从书架打开按原线路续播。
+          playRouteOrigin: _currentRoute?.origin.wire ?? '',
+          playRouteId: _currentRoute?.routeId ?? '',
+          playRouteLabel: _currentRoute?.label ?? '',
         ),
       );
       _toast(added ? '已加入追剧，书架「影视」里能找到' : '已取消追剧');

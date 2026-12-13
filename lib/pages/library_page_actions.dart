@@ -194,11 +194,26 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
     // 不会各记各的。
     final actressRef = _actressRefOf(item);
     if (actressRef != null) {
+      // 书架保存的播放线路带进详情：本地直链首选、其次原
+      // 来源原线路，在线只作备选。
+      final savedRoute = item.playRouteId.isEmpty
+          ? null
+          : PlayRouteRecord(
+              origin:
+                  playRouteOriginFromWire(item.playRouteOrigin) ??
+                  classifyPlayRouteOrigin(
+                    routeId: item.playRouteId,
+                    source: item.source,
+                  ),
+              routeId: normalizePlayRouteId(item.playRouteId),
+              label: item.playRouteLabel,
+            );
       final page = actressRef.startsWith('local:')
           ? ActressWorkDetailPage.local(
               vodId: actressRef.substring('local:'.length),
               fallback: ActressLibraryDbFallback.shared,
               repository: XiuxianAppRepository.shared,
+              savedRoute: savedRoute,
             )
           : ActressWorkDetailPage.byCode(
               code: actressRef.startsWith('code:')
@@ -208,6 +223,7 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
               poster: item.cover,
               fallback: ActressLibraryDbFallback.shared,
               repository: XiuxianAppRepository.shared,
+              savedRoute: savedRoute,
             );
       await Navigator.push(
         context,
@@ -234,7 +250,8 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
       await Navigator.push(
         context,
         MaterialPageRoute<void>(
-          builder: (_) => DetailPage(item: item, readerStore: widget.readerStore),
+          builder: (_) =>
+              DetailPage(item: item, readerStore: widget.readerStore),
         ),
       );
       return;

@@ -38,6 +38,7 @@ import '../services/review_aggregate.dart' show ShortReview;
 import '../services/hongguo_seasons.dart';
 import '../services/library_store.dart';
 import '../services/native_player.dart' show NativePlayer;
+import '../services/play_route_save.dart';
 import '../services/player_history.dart';
 import '../services/shelf_store.dart';
 import '../services/watched_episodes.dart' show WatchedEpisodes, watchedIndexes;
@@ -131,6 +132,7 @@ class SeriesDetailPage extends StatefulWidget {
     this.engineSiteId = '',
     this.shelfSiteId = '',
     this.shelfKind = 'video',
+    this.savedRoute,
     this.javdbClient,
     this.playerFactory,
     this.inlineVideoPlayback = true,
@@ -162,6 +164,11 @@ class SeriesDetailPage extends StatefulWidget {
 
   /// 引擎站收藏进书架分区用的 kind（video 进影视架，其余进书架）。
   final String shelfKind;
+
+  /// 书架保存的播放线路（从书架打开时带进来）：续播集 id
+  /// 对不上时按原线路找同一集，不串到别的线路。为空时读
+  /// 历史条目里保存的线路。
+  final PlayRouteRecord? savedRoute;
   final ValueChanged<RelatedSeries>? onOpenRelatedSeries;
 
   /// 详情接口回来前的兜底标题/封面（宿主播放页已拉过一次 seriesDetail）。
@@ -477,7 +484,20 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
   void _syncEpisodes() {
     if (_episodes.isNotEmpty) {
       if (widget.startIndex == null) {
-        final savedIndex = resumeEpisodeIndex(_savedHistory, _episodes);
+        // 先认历史集 id（自带线路 flag）；对不上再按保存的
+        // 播放线路在原线路内找同一集（书架带入优先、其次
+        // 历史字段），不漂移到别的线路的第一集。
+        final savedIndex =
+            resumeEpisodeIndex(_savedHistory, _episodes) ??
+            resumeEpisodeIndexForSavedRoute(
+              episodes: _episodes,
+              saved:
+                  widget.savedRoute ??
+                  PlayRouteRecord.fromFields(_savedHistory),
+              savedEpisodeTitle:
+                  _savedHistory?['episodeTitle']?.toString() ?? '',
+              savedEpisodeIndex: (_savedHistory?['episode'] as num?)?.toInt(),
+            );
         _currentIndex = savedIndex ?? 0;
         _hasProgress = savedIndex != null;
       }
@@ -3218,6 +3238,22 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
     return source.isEmpty ? widget.seriesId : '$source:${widget.seriesId}';
   }
 
+  /// 当前集的播放线路记录（收藏保存用，与历史同口径）。
+  PlayRouteRecord get _currentRoute {
+    final routeId = _episodes.isEmpty
+        ? ''
+        : playRouteIdOfEpisodeItemId(
+            _episodes[_currentIndex.clamp(0, _episodes.length - 1)].itemId,
+          );
+    return PlayRouteRecord.of(
+      routeId: routeId,
+      label: routeId,
+      source: widget.shelfSiteId.isNotEmpty
+          ? widget.shelfSiteId
+          : widget.engineSiteId,
+    );
+  }
+
   Future<void> _toggleShelf() async {
     if (_shelfBusy) return;
     final shelf = ShelfStore.instance;
@@ -3243,6 +3279,12 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
           ep: _detail.episodeLabel,
           kind: widget.shelfKind,
           source: _shelfSourceId,
+          // 书架保留播放器当前线路（本地/网盘/在线各存各
+          // 的）：当前集 id 的 flag 是线路名，来源类别按来
+          // 源站判；打开按原线路续播。
+          playRouteOrigin: _currentRoute.origin.wire,
+          playRouteId: _currentRoute.routeId,
+          playRouteLabel: _currentRoute.label,
         ),
       );
       if (!mounted) return;

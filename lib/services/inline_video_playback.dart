@@ -18,6 +18,7 @@ import 'library_store.dart';
 import 'long_press_seek.dart';
 import 'native_player.dart';
 import 'playback_issue.dart';
+import 'play_route_save.dart';
 import 'playback_resume.dart';
 import 'player_history.dart';
 import 'player_menu_preferences.dart';
@@ -1009,6 +1010,13 @@ class InlineVideoPlayback {
       'duration': 0.0,
       'maxScroll': 0.0,
       'cover': series.cover,
+      // 播放线路随历史保存，与全屏播放器同口径。
+      ...PlayRouteRecord.of(
+        routeId: playRouteIdOfEpisodeItemId(_episodes[index].itemId),
+        label: playRouteIdOfEpisodeItemId(_episodes[index].itemId),
+        source: series.source,
+      ).toFields(),
+      'episodeTitle': _episodes[index].title,
       'time': DateTime.now().millisecondsSinceEpoch,
     });
   }

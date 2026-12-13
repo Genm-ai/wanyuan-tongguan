@@ -43,6 +43,7 @@ import '../pages/kernel_player_page.dart' show KernelPlayerPage;
 import '../services/library_store.dart' show LibraryStore;
 import '../services/local_media_proxy.dart' show LocalMediaProxy;
 import '../services/native_player.dart' show NativePlayer;
+import '../services/play_route_save.dart' show PlayRouteRecord;
 import '../services/player_history.dart' show PlayerHistory;
 import '../services/playback_resume.dart' show PlaybackResume;
 import 'actress_adapter_repository.dart';
@@ -699,6 +700,11 @@ class _MountedLibraryDetailPageState extends State<MountedLibraryDetailPage> {
         'duration': durationMs / 1000,
         'maxScroll': durationMs / 1000,
         'cover': _cover,
+        // 挂载库是本地线路：随历史保存，不与在线/网盘串。
+        ...PlayRouteRecord.of(
+          routeId: 'local-mounted',
+          label: '本地库',
+        ).toFields(),
         'time': DateTime.now().millisecondsSinceEpoch,
       }),
     );

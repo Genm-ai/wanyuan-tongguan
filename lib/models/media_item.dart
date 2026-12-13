@@ -109,6 +109,14 @@ class MediaItem {
   /// 普通卡，不补头像。
   final String actressAvatarName;
 
+  /// 保存的播放线路（2026-12-13 用户令：播放器线路与书架保存
+  /// 一致保留，本地/网盘/在线各存各的）。书架/历史条目带这三
+  /// 个字段，打开时按原来源原线路续播；普通列表卡为空串。
+  /// 取值口径见 services/play_route_save.dart。
+  final String playRouteOrigin;
+  final String playRouteId;
+  final String playRouteLabel;
+
   MediaItem({
     required this.id,
     required this.title,
@@ -133,6 +141,9 @@ class MediaItem {
     this.coverHeaders = const {},
     this.categoryLabel = '',
     this.actressAvatarName = '',
+    this.playRouteOrigin = '',
+    this.playRouteId = '',
+    this.playRouteLabel = '',
   });
 
   /// Copy with selected fields replaced.
@@ -167,6 +178,9 @@ class MediaItem {
     Map<String, String>? coverHeaders,
     String? categoryLabel,
     String? actressAvatarName,
+    String? playRouteOrigin,
+    String? playRouteId,
+    String? playRouteLabel,
   }) => MediaItem(
     id: id ?? this.id,
     title: title ?? this.title,
@@ -191,6 +205,9 @@ class MediaItem {
     coverHeaders: coverHeaders ?? this.coverHeaders,
     categoryLabel: categoryLabel ?? this.categoryLabel,
     actressAvatarName: actressAvatarName ?? this.actressAvatarName,
+    playRouteOrigin: playRouteOrigin ?? this.playRouteOrigin,
+    playRouteId: playRouteId ?? this.playRouteId,
+    playRouteLabel: playRouteLabel ?? this.playRouteLabel,
   );
 
   factory MediaItem.fromRaw(Map<String, dynamic> item) {

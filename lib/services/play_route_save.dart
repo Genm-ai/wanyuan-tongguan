@@ -1,0 +1,266 @@
+/// 播放线路按来源保存（2026-12-13 用户令：「在播放器那边播放
+/// 线路是那个保存书架那边一样保留那个线路」「本地就本地 网盘
+/// 就网盘 在线就在线线路这样保存」）。
+///
+/// 口径：正在播的那条线路（来源类别 + 线路 id + 展示名）随
+/// 历史与书架条目一起落盘；收藏 / 历史打开时按原来源原线路
+/// 续播，不漂移到别的来源、不串到别的线路。演员库详情另有
+/// 一条优先序（同批 AV01 定根）：库内 play_url 直链（本地线
+/// 路）恒为首选，在线线路只作备选——保存的是在线线路时也
+/// 不抢本地直链，本地直链播不了再经既有自动换线落到备选。
+library;
+
+import '../models/media_item.dart' show Chapter;
+
+/// 线路来源类别：本地（导入库 / 本地库直链）、网盘、在线。
+enum PlayRouteOrigin { local, cloud, online }
+
+extension PlayRouteOriginWire on PlayRouteOrigin {
+  String get wire => switch (this) {
+    PlayRouteOrigin.local => 'local',
+    PlayRouteOrigin.cloud => 'cloud',
+    PlayRouteOrigin.online => 'online',
+  };
+
+  String get label => switch (this) {
+    PlayRouteOrigin.local => '本地',
+    PlayRouteOrigin.cloud => '网盘',
+    PlayRouteOrigin.online => '在线',
+  };
+}
+
+PlayRouteOrigin? playRouteOriginFromWire(Object? value) =>
+    switch (value?.toString().trim()) {
+      'local' => PlayRouteOrigin.local,
+      'cloud' => PlayRouteOrigin.cloud,
+      'online' => PlayRouteOrigin.online,
+      _ => null,
+    };
+
+/// 网盘来源 id 前缀集（与书架分区判据同一批网盘）。
+const playRouteCloudProviders = <String>{
+  'pan115',
+  'quark',
+  'baidu',
+  'aliyun',
+  'yun139',
+  'pikpak',
+  'guangya',
+  'telegram',
+};
+
+/// 线路 id 归一：缓存线 `cache:<原线路 id>` 与原线路是同一条
+/// 线，保存与比对都剥掉缓存前缀，不因这次走缓存就记成另一条。
+String normalizePlayRouteId(String routeId) {
+  var id = routeId.trim();
+  if (id.startsWith('cache:')) id = id.substring('cache:'.length).trim();
+  return id;
+}
+
+/// 按线路 id / 来源串判来源类别。判不出的归在线（站内线路本
+/// 就是在线取流；本地与网盘都有明确前缀，不会误判过去）。
+PlayRouteOrigin classifyPlayRouteOrigin({
+  String routeId = '',
+  String source = '',
+}) {
+  final id = normalizePlayRouteId(routeId).toLowerCase();
+  final src = source.trim().toLowerCase();
+  bool cloudHit(String value) {
+    if (value.startsWith('cloud-') ||
+        value.startsWith('cloud:') ||
+        value == 'cloud') {
+      return true;
+    }
+    for (final provider in playRouteCloudProviders) {
+      if (value == provider ||
+          value.startsWith('$provider:') ||
+          value.startsWith('$provider-') ||
+          value.startsWith('engine:cloud:$provider') ||
+          value.startsWith('engine:$provider:')) {
+        return true;
+      }
+    }
+    return value.contains('pan115') || value.contains('magnet');
+  }
+
+  bool localHit(String value) =>
+      value.startsWith('local-') ||
+      value.startsWith('local:') ||
+      value.startsWith('localdb') ||
+      value.startsWith('engine:localdb') ||
+      value.startsWith('actress:local') ||
+      value == 'local';
+
+  if (cloudHit(id) || cloudHit(src)) return PlayRouteOrigin.cloud;
+  if (localHit(id) || localHit(src)) return PlayRouteOrigin.local;
+  return PlayRouteOrigin.online;
+}
+
+/// 一条保存下来的播放线路。
+class PlayRouteRecord {
+  const PlayRouteRecord({
+    required this.origin,
+    required this.routeId,
+    this.label = '',
+  });
+
+  final PlayRouteOrigin origin;
+
+  /// 线路 id：演员库详情是线路池 id（local-0 / cloud-pan115 /
+  /// dart-av01 / xsite-…），影视站详情是集 id 里的线路名
+  /// （vod_play_from 的 flag）。
+  final String routeId;
+
+  /// 展示名（存时按当时的线路名记，读时直接展示/比对兜底）。
+  final String label;
+
+  bool get isEmpty => routeId.trim().isEmpty;
+
+  /// 从正在播的线路组装：来源类别按线路 id + 来源串现判，
+  /// 不让调用方各写一套判据。
+  factory PlayRouteRecord.of({
+    required String routeId,
+    String label = '',
+    String source = '',
+  }) => PlayRouteRecord(
+    origin: classifyPlayRouteOrigin(routeId: routeId, source: source),
+    routeId: normalizePlayRouteId(routeId),
+    label: label.trim(),
+  );
+
+  /// 历史条目 / 书架记录共用的落盘字段。
+  Map<String, dynamic> toFields() => {
+    'playRouteOrigin': origin.wire,
+    'playRouteId': routeId,
+    'playRouteLabel': label,
+  };
+
+  /// 从历史条目 / 书架记录读回；没有线路字段的老记录回 null
+  /// （打开时走既有竞速/续播，不编造线路）。
+  static PlayRouteRecord? fromFields(Map<dynamic, dynamic>? raw) {
+    if (raw == null) return null;
+    final routeId = normalizePlayRouteId(raw['playRouteId']?.toString() ?? '');
+    if (routeId.isEmpty) return null;
+    final origin =
+        playRouteOriginFromWire(raw['playRouteOrigin']) ??
+        classifyPlayRouteOrigin(
+          routeId: routeId,
+          source: raw['source']?.toString() ?? '',
+        );
+    return PlayRouteRecord(
+      origin: origin,
+      routeId: routeId,
+      label: raw['playRouteLabel']?.toString().trim() ?? '',
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is PlayRouteRecord &&
+      other.origin == origin &&
+      other.routeId == routeId &&
+      other.label == label;
+
+  @override
+  int get hashCode => Object.hash(origin, routeId, label);
+
+  @override
+  String toString() => 'PlayRouteRecord(${origin.wire}, $routeId, $label)';
+}
+
+/// 集 id 里的线路名：引擎站集 id 形如 `<flag>\u0001<playId>`
+/// （见 engine_site_content），flag 就是 vod_play_from 的线路
+/// 名；没有分隔符的集 id 没有线路信息，回空串。
+String playRouteIdOfEpisodeItemId(String itemId) {
+  final sep = itemId.indexOf('\u0001');
+  if (sep > 0) return itemId.substring(0, sep).trim();
+  // 演员库全屏播放的集 id 就是线路池 id 本身（local-0 /
+  // cloud-pan115 / dart-av01…），原样认作线路 id，内嵌与全
+  // 屏共用一条历史时线路不被全屏进度冲掉。
+  final id = normalizePlayRouteId(itemId);
+  const linePrefixes = ['local-', 'cloud-', 'dart-', 'py-', 'xsite-'];
+  for (final prefix in linePrefixes) {
+    if (id.startsWith(prefix)) return id;
+  }
+  return '';
+}
+
+/// 集标题里的线路名前缀：多线路集名拼成 `线路-集名`，与集 id
+/// 的 flag 同名；[routeId] 对不上前缀时回原标题。
+String episodeNameWithoutRoute(String title, String routeId) {
+  final name = title.trim();
+  if (routeId.isEmpty) return name;
+  final prefix = '$routeId-';
+  return name.startsWith(prefix) ? name.substring(prefix.length).trim() : name;
+}
+
+/// 在候选线路里挑保存的那条：先认原线路 id（缓存前缀剥掉后
+/// 比），原线路不在了只在**同来源**里退第一条，绝不跨来源
+/// 串线（本地存的不会落到网盘/在线，网盘存的不会落到在线）。
+/// 一条同来源都没有回 -1，调用方走既有竞速/池序。
+int pickSavedPlayRouteIndex(
+  List<PlayRouteRecord> candidates,
+  PlayRouteRecord? saved,
+) {
+  if (saved == null || saved.isEmpty) return -1;
+  for (var i = 0; i < candidates.length; i++) {
+    if (normalizePlayRouteId(candidates[i].routeId) == saved.routeId) {
+      return i;
+    }
+  }
+  for (var i = 0; i < candidates.length; i++) {
+    if (candidates[i].origin == saved.origin) return i;
+  }
+  return -1;
+}
+
+/// 影视站详情续播的线路兜底：历史集 id 在当前集表里对不上
+/// （线路改名/集 id 换形）时，按保存线路找同一集——先认
+/// 「同线路 + 同集名」，再认「同线路 + 同序号位置」，只在
+/// 保存线路内找，不串到别的线路同名集。找不到回 null。
+int? resumeEpisodeIndexForSavedRoute({
+  required List<Chapter> episodes,
+  required PlayRouteRecord? saved,
+  String savedEpisodeTitle = '',
+  int? savedEpisodeIndex,
+}) {
+  if (saved == null || saved.isEmpty || episodes.isEmpty) return null;
+  final routeOf = [
+    for (final episode in episodes) playRouteIdOfEpisodeItemId(episode.itemId),
+  ];
+  final inRoute = [
+    for (var i = 0; i < episodes.length; i++)
+      if (routeOf[i] == saved.routeId) i,
+  ];
+  if (inRoute.isEmpty) return null;
+  final wantName = episodeNameWithoutRoute(savedEpisodeTitle, saved.routeId);
+  if (wantName.isNotEmpty) {
+    for (final i in inRoute) {
+      if (episodeNameWithoutRoute(episodes[i].title, saved.routeId) ==
+          wantName) {
+        return i;
+      }
+    }
+  }
+  // 集名对不上：按保存下标在全表的位置换算成线路内序号
+  // （多线路集表按线路分组排列时，保存下标落在哪条线路的
+  // 第几集，当前同线路就取第几集），越界钳到线路末集。
+  if (savedEpisodeIndex != null && savedEpisodeIndex >= 0) {
+    var ordinal = 0;
+    for (var i = 0; i < episodes.length && i < savedEpisodeIndex; i++) {
+      if (routeOf[i] == saved.routeId) ordinal++;
+    }
+    if (ordinal < inRoute.length) return inRoute[ordinal];
+    return inRoute.last;
+  }
+  return inRoute.first;
+}
+
+/// 库内直链判定：http(s) 直达地址（m3u8/mp4 等）才算本地直
+/// 链；磁力与站内相对地址不算（磁力走网盘离线链，不冒充本
+/// 地直链抢首选）。
+bool isDirectPlayUrl(String url) {
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null || uri.host.isEmpty) return false;
+  return uri.scheme == 'http' || uri.scheme == 'https';
+}

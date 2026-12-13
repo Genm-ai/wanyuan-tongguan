@@ -35,6 +35,15 @@ extension _PlayerPageProgress on _PlayerPageState {
       'source': widget.sourceScopeId == null
           ? 'fanqie'
           : 'engine:${widget.sourceScopeId}',
+      // 播放线路随历史保存（本地/网盘/在线各存各的）：集 id
+      // 里的 flag 是线路名，来源类别按来源站判；收藏/历史
+      // 打开按原线路续播，不串到别的线路。
+      ...PlayRouteRecord.of(
+        routeId: playRouteIdOfEpisodeItemId(widget.eps[index].itemId),
+        label: playRouteIdOfEpisodeItemId(widget.eps[index].itemId),
+        source: widget.sourceScopeId ?? '',
+      ).toFields(),
+      'episodeTitle': widget.eps[index].title,
       'time': DateTime.now().millisecondsSinceEpoch,
     };
   }

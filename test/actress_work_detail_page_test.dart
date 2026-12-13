@@ -498,6 +498,36 @@ void main() {
     );
   });
 
+  testWidgets('库内直链首选（AV01 定根）：验活不过也先播本地直链，在线只作备选', (
+    tester,
+  ) async {
+    tallView(tester);
+    final player = ControlledNativePlayer();
+    // 探活全灭（模拟库内 m3u8 被探活误杀/在线被盾拦）：旧
+    // 口径本地线被验活淘汰、竞速落到在线查找；新口径库内
+    // play_url 直链免验活首选起播。
+    await tester.pumpWidget(
+      app(localPage(
+        javdbClient: JavdbApiClient(fetch: _fakeJavdbFetch),
+        probeFetch: _probeDead,
+        player: player,
+      )),
+    );
+    await _until(
+      tester,
+      () => player.calls.any((c) => c.startsWith('create:')),
+    );
+    expect(
+      player.calls.any(
+        (c) => c == 'create:https://v.hersav.me/abc/abc.m3u8',
+      ),
+      isTrue,
+      reason: '应先播库内直链，而不是在线线路：${player.calls}',
+    );
+    // 等 JavDB 头像等后台假时钟定时器落定，不留 pending timer。
+    await tester.pump(const Duration(seconds: 30));
+  });
+
   testWidgets('详情拉取遇英文异常：只出中文人话、不露原文', (tester) async {
     tallView(tester);
     final throwing = ActressLibraryDbFallback(

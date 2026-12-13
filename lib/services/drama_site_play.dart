@@ -35,6 +35,7 @@ import 'hongguo_danmaku.dart';
 import 'hongguo_seasons.dart';
 import 'library_store.dart';
 import 'midnight_gate.dart';
+import 'play_route_save.dart';
 import 'player_history.dart';
 import 'player_kernel.dart';
 import 'player_preferences.dart';
@@ -545,6 +546,19 @@ Future<void> openEngineShelfItem(
     startIndex: startIndex,
     preferKind: preferKind,
     resumeFromHistory: true,
+    // 书架保存的播放线路带进详情：按原来源原线路续播。
+    savedRoute: item.playRouteId.isEmpty
+        ? null
+        : PlayRouteRecord(
+            origin:
+                playRouteOriginFromWire(item.playRouteOrigin) ??
+                classifyPlayRouteOrigin(
+                  routeId: item.playRouteId,
+                  source: item.source,
+                ),
+            routeId: normalizePlayRouteId(item.playRouteId),
+            label: item.playRouteLabel,
+          ),
   );
 }
 
@@ -567,6 +581,7 @@ Future<void> openDramaSitePlayback(
   bool resumeFromHistory = false,
   bool openFullScreen = false,
   bool popOnFullscreenExit = false,
+  PlayRouteRecord? savedRoute,
 }) {
   // 自建源按登记表里的 id 原样用（用户自己起的 id 可能跟内置站只差
   // 一个字母，不能被归一改写成内置站）；只有登记表里已经没有的 id 才
@@ -587,6 +602,7 @@ Future<void> openDramaSitePlayback(
     resumeFromHistory: resumeFromHistory,
     openFullScreen: openFullScreen,
     popOnFullscreenExit: popOnFullscreenExit,
+    savedRoute: savedRoute,
   );
 }
 
@@ -603,6 +619,7 @@ Future<void> _openDramaSitePlayback(
   bool resumeFromHistory = false,
   bool openFullScreen = false,
   bool popOnFullscreenExit = false,
+  PlayRouteRecord? savedRoute,
 }) async {
   // 影视区看片扣费：只对影视区成人站收（短剧站一律不扣，判据与影视区共用
   // 同一份短剧判据）。扣费点在进详情页，每部 20 元宝、不分档；
@@ -876,6 +893,22 @@ Future<void> _openDramaSitePlayback(
       );
       resumeIndex = entry.index;
       resumePosition = entry.position;
+      // 历史集 id 对不上当前集表（线路改名/集 id 换形）时，
+      // 按保存的播放线路在原线路内找同一集（书架带入优先、
+      // 其次历史字段），不漂移到别的线路；位置只在集对上
+      // 时才套（shelfEntry 已保证，线路兜底换集则清位置）。
+      if (resumeEpisodeIndex(savedHistory, chapters) == null) {
+        final routeIndex = resumeEpisodeIndexForSavedRoute(
+          episodes: chapters,
+          saved: savedRoute ?? PlayRouteRecord.fromFields(savedHistory),
+          savedEpisodeTitle: savedHistory?['episodeTitle']?.toString() ?? '',
+          savedEpisodeIndex: (savedHistory?['episode'] as num?)?.toInt(),
+        );
+        if (routeIndex != null) {
+          resumeIndex = routeIndex;
+          resumePosition = null;
+        }
+      }
     } catch (_) {
       // 历史读不出来就按调用方给的集号起播，绝不因此打不开。
     }

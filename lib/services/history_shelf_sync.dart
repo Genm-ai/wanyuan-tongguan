@@ -35,6 +35,11 @@ class HistoryShelfSync {
       seriesId: entry['seriesId']?.toString(),
       episodeId: entry['episodeId']?.toString(),
       source: entry['source']?.toString() ?? 'fanqie',
+      // 历史里保存的播放线路随自动入架进书架，书架打开按
+      // 原来源原线路续播。
+      playRouteOrigin: entry['playRouteOrigin']?.toString() ?? '',
+      playRouteId: entry['playRouteId']?.toString() ?? '',
+      playRouteLabel: entry['playRouteLabel']?.toString() ?? '',
     );
   }
 
@@ -48,7 +53,7 @@ class HistoryShelfSync {
     // v2：分区判据与 source 落盘修正后强制重同步一轮，老自动条目
     // 按新口径归位（异 kind 旧记录在 upsert 里清掉）。
     final signature =
-        'v2:${history.length}:${history.isEmpty ? 0 : timeOf(history.first)}';
+        'v3:${history.length}:${history.isEmpty ? 0 : timeOf(history.first)}';
     if (signature == _lastSignature) return 0;
     _running = true;
     try {

@@ -1,0 +1,192 @@
+// 播放线路按来源保存单测（2026-12-13 用户令 + AV01 定根）：
+// 本地/网盘/在线各存各的，打开按原来源原线路，不漂移不串。
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fqapp/models/media_item.dart' show Chapter;
+import 'package:fqapp/services/history_shelf_sync.dart';
+import 'package:fqapp/services/play_route_save.dart';
+
+void main() {
+  group('来源类别判定', () {
+    test('本地线路：local-* / localdb / actress:local', () {
+      expect(
+        classifyPlayRouteOrigin(routeId: 'local-0'),
+        PlayRouteOrigin.local,
+      );
+      expect(
+        classifyPlayRouteOrigin(routeId: 'local-by-code'),
+        PlayRouteOrigin.local,
+      );
+      expect(
+        classifyPlayRouteOrigin(source: 'engine:localdb:abc'),
+        PlayRouteOrigin.local,
+      );
+      expect(
+        classifyPlayRouteOrigin(source: 'actress:local:292MY-997'),
+        PlayRouteOrigin.local,
+      );
+    });
+
+    test('网盘线路：cloud-pan115 / cloud: / 网盘 provider', () {
+      expect(
+        classifyPlayRouteOrigin(routeId: 'cloud-pan115'),
+        PlayRouteOrigin.cloud,
+      );
+      expect(
+        classifyPlayRouteOrigin(source: 'cloud:pan115'),
+        PlayRouteOrigin.cloud,
+      );
+      expect(
+        classifyPlayRouteOrigin(source: 'engine:cloud:pikpak'),
+        PlayRouteOrigin.cloud,
+      );
+      expect(
+        classifyPlayRouteOrigin(routeId: 'pan115-magnet'),
+        PlayRouteOrigin.cloud,
+      );
+    });
+
+    test('在线线路：dart-/py-/xsite-/站内 flag', () {
+      expect(
+        classifyPlayRouteOrigin(routeId: 'dart-av01'),
+        PlayRouteOrigin.online,
+      );
+      expect(
+        classifyPlayRouteOrigin(routeId: 'cache:dart-av01'),
+        PlayRouteOrigin.online,
+      );
+      expect(
+        classifyPlayRouteOrigin(routeId: 'xsite-jar:zakatv:zakav01|AV01|0'),
+        PlayRouteOrigin.online,
+      );
+      expect(
+        classifyPlayRouteOrigin(routeId: '线路1', source: 'somesite'),
+        PlayRouteOrigin.online,
+      );
+    });
+  });
+
+  group('保存记录往返', () {
+    test('toFields/fromFields 原样读回，缓存前缀剥掉', () {
+      final record = PlayRouteRecord.of(
+        routeId: 'cache:dart-av01',
+        label: 'AV01',
+      );
+      expect(record.routeId, 'dart-av01');
+      expect(record.origin, PlayRouteOrigin.online);
+      final back = PlayRouteRecord.fromFields(record.toFields());
+      expect(back, record);
+    });
+
+    test('老记录没线路字段回 null，不编造', () {
+      expect(PlayRouteRecord.fromFields({'id': 'x'}), isNull);
+      expect(PlayRouteRecord.fromFields(null), isNull);
+    });
+
+    test('历史自动入架带线路进书架卡', () {
+      final item = HistoryShelfSync.itemFromHistory({
+        'id': 'actress:work:292MY-997',
+        'title': '292MY-997',
+        'kind': 'video',
+        'source': 'actress:local:292MY-997',
+        'playRouteOrigin': 'local',
+        'playRouteId': 'local-0',
+        'playRouteLabel': '女优库',
+      });
+      expect(item, isNotNull);
+      expect(item!.playRouteOrigin, 'local');
+      expect(item.playRouteId, 'local-0');
+      expect(item.playRouteLabel, '女优库');
+    });
+  });
+
+  group('挑保存线路不串来源', () {
+    final candidates = [
+      PlayRouteRecord.of(routeId: 'local-0', label: '女优库'),
+      PlayRouteRecord.of(routeId: 'cloud-pan115', label: '115网盘'),
+      PlayRouteRecord.of(routeId: 'dart-av01', label: 'AV01'),
+      PlayRouteRecord.of(routeId: 'dart-123av', label: '123AV'),
+    ];
+
+    test('原线路在场认原线路（网盘存的回网盘）', () {
+      expect(
+        pickSavedPlayRouteIndex(
+          candidates,
+          PlayRouteRecord.of(routeId: 'cloud-pan115'),
+        ),
+        1,
+      );
+    });
+
+    test('原线路不在只退同来源（在线存的 AV01 没了退 123AV，不落本地/网盘）', () {
+      final withoutAv01 = [candidates[0], candidates[1], candidates[3]];
+      expect(
+        pickSavedPlayRouteIndex(
+          withoutAv01,
+          PlayRouteRecord.of(routeId: 'dart-av01'),
+        ),
+        2,
+      );
+    });
+
+    test('同来源一条都没有回 -1，不跨来源串', () {
+      expect(
+        pickSavedPlayRouteIndex([
+          candidates[2],
+          candidates[3],
+        ], PlayRouteRecord.of(routeId: 'cloud-pan115')),
+        -1,
+      );
+      expect(pickSavedPlayRouteIndex(candidates, null), -1);
+    });
+  });
+
+  group('影视站线路续播兜底', () {
+    final episodes = [
+      Chapter(itemId: '线路A\u0001a1', title: '线路A-第1集', volumeName: ''),
+      Chapter(itemId: '线路A\u0001a2', title: '线路A-第2集', volumeName: ''),
+      Chapter(itemId: '线路B\u0001b1', title: '线路B-第1集', volumeName: ''),
+      Chapter(itemId: '线路B\u0001b2', title: '线路B-第2集', volumeName: ''),
+    ];
+
+    test('集 id 对不上时按保存线路+集名找，不串到别线路同名集', () {
+      final index = resumeEpisodeIndexForSavedRoute(
+        episodes: episodes,
+        saved: PlayRouteRecord.of(routeId: '线路B', source: 'somesite'),
+        savedEpisodeTitle: '线路B-第2集',
+        savedEpisodeIndex: 1,
+      );
+      expect(index, 3);
+    });
+
+    test('保存线路不在集表回 null', () {
+      expect(
+        resumeEpisodeIndexForSavedRoute(
+          episodes: episodes,
+          saved: PlayRouteRecord.of(routeId: '线路C', source: 'somesite'),
+          savedEpisodeTitle: '第1集',
+        ),
+        isNull,
+      );
+    });
+
+    test('集 id 线路名提取：flag 与演员库线路池 id 都认', () {
+      expect(playRouteIdOfEpisodeItemId('线路A\u0001a1'), '线路A');
+      expect(playRouteIdOfEpisodeItemId('local-0'), 'local-0');
+      expect(playRouteIdOfEpisodeItemId('cloud-pan115'), 'cloud-pan115');
+      expect(playRouteIdOfEpisodeItemId('12345'), '');
+    });
+  });
+
+  group('库内直链判定（AV01 定根）', () {
+    test('http(s) m3u8/mp4 是直链，磁力与相对地址不是', () {
+      expect(
+        isDirectPlayUrl('https://cdn.example.test/292my-997/index.m3u8'),
+        isTrue,
+      );
+      expect(isDirectPlayUrl('http://cdn.example.test/a.mp4'), isTrue);
+      expect(isDirectPlayUrl('magnet:?xt=urn:btih:abc'), isFalse);
+      expect(isDirectPlayUrl('/play/292MY-997'), isFalse);
+      expect(isDirectPlayUrl(''), isFalse);
+    });
+  });
+}
