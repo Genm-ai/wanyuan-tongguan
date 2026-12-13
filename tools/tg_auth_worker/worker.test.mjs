@@ -489,3 +489,45 @@ test('面板自动注册：点开自动检测，在群未绑定自动发码复�
   assert.deepEqual(p4.auto_reg, { ok: false, reason: 'not_member' });
   assert.equal(await env2.TG_AUTH.get('regof:42'), null);
 });
+
+test('退群立即失效：chat_member/left 事件删绑定，check 不在群删绑定', async () => {
+  const { env } = await makeEnv();
+  const deps = { fetch: makeFetch(), now: () => 1_700_000_000 };
+  const bind = async (tg, dev) => {
+    await env.TG_AUTH.put(`tg:${tg}`, JSON.stringify({ device_id: dev }));
+    await env.TG_AUTH.put(`device:${dev}`, JSON.stringify({ tg_id: tg }));
+  };
+  // chat_member 退群事件（群号与 config 一致）立即删绑定。
+  await bind(42, 'device-dddddddddddddddd');
+  await handleRequest(hook({ chat_member: {
+    chat: { id: -1004456248152 },
+    new_chat_member: { user: { id: 42 }, status: 'left' },
+  } }), env, deps);
+  assert.equal(await env.TG_AUTH.get('tg:42'), null);
+  assert.equal(await env.TG_AUTH.get('device:device-dddddddddddddddd'), null);
+  const chk = await (await handleRequest(req('/check',
+    { device_id: 'device-dddddddddddddddd' }), env, deps)).json();
+  assert.equal(chk.reason, 'unbound');
+  // 其他群退群不误伤。
+  await bind(43, 'device-eeeeeeeeeeeeeeee');
+  await handleRequest(hook({ chat_member: {
+    chat: { id: -1009999999999 },
+    new_chat_member: { user: { id: 43 }, status: 'left' },
+  } }), env, deps);
+  assert.ok(await env.TG_AUTH.get('tg:43'));
+  // left_chat_member 群消息同样立即失效。
+  await handleRequest(hook({ message: {
+    chat: { id: -1004456248152, type: 'supergroup' },
+    left_chat_member: { id: 43 },
+  } }), env, deps);
+  assert.equal(await env.TG_AUTH.get('tg:43'), null);
+  // /check 实时查群不在群：删绑定，不缓存放行。
+  await bind(44, 'device-ffffffffffffffff');
+  const depsOut = { fetch: makeFetch({ memberStatus: 'left' }),
+    now: () => 1_700_000_000 };
+  const chk2 = await (await handleRequest(req('/check',
+    { device_id: 'device-ffffffffffffffff' }), env, depsOut)).json();
+  assert.equal(chk2.reason, 'not_member');
+  assert.equal(await env.TG_AUTH.get('tg:44'), null);
+  assert.equal(await env.TG_AUTH.get('device:device-ffffffffffffffff'), null);
+});

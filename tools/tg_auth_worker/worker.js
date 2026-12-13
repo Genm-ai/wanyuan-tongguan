@@ -202,6 +202,17 @@ async function boundRecord(env, tgId) {
   try { return JSON.parse(raw); } catch (_) { return null; }
 }
 
+// 退群立即失效：删绑定+设备记录+未用注册 ID，凭证不能再续期，
+// 壳下次复查 /check 回 unbound/not_member 立即锁死。
+async function unbindTg(env, tgId) {
+  const bound = await boundRecord(env, tgId);
+  if (bound?.device_id) await env.TG_AUTH.delete(`device:${bound.device_id}`);
+  await env.TG_AUTH.delete(`tg:${tgId}`);
+  const regId = await env.TG_AUTH.get(`regof:${tgId}`);
+  if (regId) await env.TG_AUTH.delete(`reg:${regId}`);
+  await env.TG_AUTH.delete(`regof:${tgId}`);
+}
+
 // 发注册 ID：先查鸿蒙群成员，在鸿蒙群内才发（无需关注频道）；每人同时只留一个有效 ID（旧的作废）。
 // 一次性注册：已绑定默认不发（already_bound），只有换设备重绑
 // （rebind=true，面板/机器人二次确认后）才发，且发码即作废旧绑定
@@ -608,9 +619,12 @@ export async function handleRequest(request, env, deps = {}) {
     if (!raw) return json({ in_group: false, reason: 'unbound' });
     const rec = JSON.parse(raw);
     const tg_id = rec.tg_id;
+    // 查群不缓存：每次 /check 都实时 getChatMember，退群下一次
+    // 复查即判不在群并立即删绑定失效，不放行旧缓存。
     const member = await checkMember(env, tg_id, fetchImpl);
     if (!member.ok) return json({ in_group: false, reason: 'lookup_failed' });
     if (!member.inGroup) {
+      await unbindTg(env, tg_id);
       return json({ in_group: false, reason: 'not_member', tg_id });
     }
     // 最近验证时间+设备名刷新（面板显绑定设备用），绑定时间不动。
@@ -694,6 +708,22 @@ export async function handleRequest(request, env, deps = {}) {
         String(callback.data ?? 'start'),
         callback.from.id, callback.message.chat.id);
       return json({ ok: true });
+    }
+    // 退群立即失效：chat_member 更新（须 webhook allowed_updates
+    // 含 chat_member、机器人为群管理员）或群消息 left_chat_member，
+    // 一旦确认退出鸿蒙群立即删绑定，凭证作废不能续期。
+    const knownChatId = await groupChatId(env);
+    const cm = body.chat_member;
+    if (cm?.chat?.id && cm?.new_chat_member?.user?.id &&
+        String(cm.chat.id) === String(knownChatId) &&
+        !isInChat(cm.new_chat_member)) {
+      await unbindTg(env, cm.new_chat_member.user.id);
+      return json({ ok: true, left: cm.new_chat_member.user.id });
+    }
+    const leftUser = body.message?.left_chat_member;
+    if (leftUser?.id && String(body.message.chat?.id) === String(knownChatId)) {
+      await unbindTg(env, leftUser.id);
+      return json({ ok: true, left: leftUser.id });
     }
     // 自动识别鸿蒙群号：机器人进群（my_chat_member）或群里有消息，
     // 记录 chat_id 存 KV，之后鉴权查该群成员。
