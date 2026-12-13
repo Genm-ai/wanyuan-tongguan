@@ -1034,7 +1034,8 @@ class ActressLibraryDbFallback {
               "FROM index_categories WHERE category_type = 'actress'",
             )
           : await query(
-              'SELECT a.name AS name, COUNT(*) AS c FROM video_actress va '
+              'SELECT a.name AS name, COUNT(DISTINCT va.vod_id) AS c '
+              'FROM video_actress va '
               'JOIN actresses a ON a.cate_id = va.cate_id GROUP BY a.name',
             );
       for (final row in countRows) {
@@ -1116,7 +1117,8 @@ class ActressLibraryDbFallback {
     final cached = _slimActressCountsCache;
     if (cached != null) return cached;
     final rows = await query(
-      'SELECT a.name AS name, COUNT(*) AS c FROM video_actress va '
+      'SELECT a.name AS name, COUNT(DISTINCT va.vod_id) AS c '
+      'FROM video_actress va '
       'JOIN actresses a ON a.cate_id = va.cate_id '
       'GROUP BY a.name',
     );

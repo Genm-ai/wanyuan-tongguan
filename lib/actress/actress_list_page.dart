@@ -437,7 +437,7 @@ class _ActressListPageState extends State<ActressListPage> {
     if (callback == null) return;
     final options = _siteFilterOptions();
     final signature =
-        '${_overview?.persons}|${_overview?.works}|${_source.siteId}|${options.length}';
+        '${_overview?.persons}|${_overview?.personsWithWorks}|${_overview?.works}|${_source.siteId}|${options.length}';
     if (signature == _leadingSignature) return;
     _leadingSignature = signature;
     final info = ActressLeadingInfo(
@@ -446,7 +446,8 @@ class _ActressListPageState extends State<ActressListPage> {
       // 作品，有作品人数会显得像没换库）。
       countLabel: _overview == null
           ? '演员库'
-          : '演员 ${_overview!.persons} · 作品 ${_overview!.works}',
+          : '演员 ${_overview!.persons}（有作品 ${_overview!.personsWithWorks}）'
+              ' · 作品 ${_overview!.works}',
       current: _source,
       options: options,
       onPick: _setSiteFilter,
@@ -1693,11 +1694,13 @@ class _ActressListPageState extends State<ActressListPage> {
                           ? '演员库'
                           // 头顶人数只算有入库作品的人（2026-11-20 用户令：
                           // 要入库才算），只有名册、还没入库作品的人不算。
-                          : '演员库 ${overview.personsWithWorks} 位演员',
+                          : '演员 ${overview.persons}（有作品 ${overview.personsWithWorks}）'
+                                ' · 作品 ${overview.works}',
                     )
                   : overview == null
                   ? null
-                  : Text('${overview.personsWithWorks} 位演员'),
+                  : Text('演员 ${overview.persons}（有作品 '
+                              '${overview.personsWithWorks}）'),
               actions: _toolbarActions(),
             ),
       body: Stack(
@@ -1919,7 +1922,10 @@ class _ActressListPageState extends State<ActressListPage> {
           if (!external) Expanded(child: _buildSearchField()),
           if (!leadingLifted) ...[
             Text(
-              _overview == null ? '演员库' : '${_overview!.personsWithWorks} 位演员',
+              _overview == null
+                  ? '演员库'
+                  : '演员 ${_overview!.persons}（有作品 '
+                      '${_overview!.personsWithWorks}）',
               style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w600,

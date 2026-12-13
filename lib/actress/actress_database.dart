@@ -2291,12 +2291,18 @@ class SqfliteActressDatabase implements ActressDatabase {
       // 瘦身库没有 vod_pubdate：日期恒空、recentDesc 退化成
       // 名字序（last_date 全相等），不许引用缺列。
       final needLatestDate = sort == ActressSort.recentDesc && !slim;
+      // 同名多行（合库后 275 个重名，如森沢かな 3 行）计数
+      // 必须按不同作品去重：旧口径 per_cate 求和把同一作品
+      // 在多个同名行下重复计（森沢かな 显示 3337、实有
+      // 2035）。per_name 直接 COUNT(DISTINCT vod_id)。
       final perCateSql = needLatestDate
-          ? 'SELECT cate_id AS cate_id, COUNT(*) AS n, '
+          ? 'SELECT a2.name AS name, COUNT(DISTINCT va.vod_id) AS n, '
               'MAX(v.vod_pubdate) AS d FROM video_actress va '
-              'LEFT JOIN videos v ON v.vod_id = va.vod_id GROUP BY cate_id'
-          : 'SELECT cate_id AS cate_id, COUNT(*) AS n, '
-              "'' AS d FROM video_actress GROUP BY cate_id";
+              'JOIN actresses a2 ON a2.cate_id = va.cate_id '
+              'LEFT JOIN videos v ON v.vod_id = va.vod_id GROUP BY a2.name'
+          : 'SELECT a2.name AS name, COUNT(DISTINCT va.vod_id) AS n, '
+              "'' AS d FROM video_actress va "
+              'JOIN actresses a2 ON a2.cate_id = va.cate_id GROUP BY a2.name';
       final rows = await db.rawQuery(
         'WITH per_cate AS ($perCateSql) '
         // 瘦身库 actresses 没有 rowid：id 先回 0，下面按身份
@@ -2309,9 +2315,9 @@ class SqfliteActressDatabase implements ActressDatabase {
         // MAX 的候选，跨站时 MAX 也不会把裸域名挑出来。
         "COALESCE(MAX(CASE WHEN a.avatar LIKE '%://%/%' "
         "AND a.avatar NOT LIKE '%/' THEN a.avatar END),'') AS avatar_url, "
-        'SUM(COALESCE(pc.n,0)) AS works_count, '
+        'COALESCE(MAX(pc.n),0) AS works_count, '
         "COALESCE(MAX(COALESCE(pc.d,'')),'') AS last_date "
-        'FROM actresses a LEFT JOIN per_cate pc ON pc.cate_id = a.cate_id '
+        'FROM actresses a LEFT JOIN per_cate pc ON pc.name = a.name '
         '$where GROUP BY a.name ORDER BY $order LIMIT ? OFFSET ?',
         [...args, limit, offset],
       );
@@ -3930,19 +3936,20 @@ class SqfliteActressDatabase implements ActressDatabase {
     // works=videos 总数，personsWithWorks=video_actress 里有
     // 链接的不同女优数。
     if (_videoLibraryMode) {
-      final personRows = await db.rawQuery(
-        'SELECT COUNT(*) AS c FROM actresses',
-      );
-      final workRows = await db.rawQuery(
-        'SELECT COUNT(*) AS c FROM videos',
-      );
-      final withWorksRows = await db.rawQuery(
-        'SELECT COUNT(DISTINCT cate_id) AS c FROM video_actress',
+      // 三口径一次查回（对账定版）：persons=actresses 行数
+      // （34019，含同名多行/无作品 2853）、personsWithWorks
+      // =有作品的不同 cate_id（31166）、works=videos 行数
+      // （810299）。头顶明示三数，不再只报有作品人数。
+      final rows = await db.rawQuery(
+        'SELECT (SELECT COUNT(*) FROM actresses) AS persons, '
+        '(SELECT COUNT(*) FROM videos) AS works, '
+        '(SELECT COUNT(DISTINCT cate_id) FROM video_actress) '
+        'AS with_works',
       );
       return ActressSyncOverview(
-        persons: (personRows.first['c'] as num?)?.toInt() ?? 0,
-        works: (workRows.first['c'] as num?)?.toInt() ?? 0,
-        personsWithWorks: (withWorksRows.first['c'] as num?)?.toInt() ?? 0,
+        persons: (rows.first['persons'] as num?)?.toInt() ?? 0,
+        works: (rows.first['works'] as num?)?.toInt() ?? 0,
+        personsWithWorks: (rows.first['with_works'] as num?)?.toInt() ?? 0,
         sources: const {},
         lastUpdatedAt: 0,
       );

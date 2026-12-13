@@ -379,7 +379,7 @@ function panelKeyboard(env) {
   const panelUrl = env.PANEL_URL || DEFAULT_PANEL_URL;
   const rows = [
     [
-      { text: '要注册 ID', callback_data: 'reg' },
+      { text: '直接注册', callback_data: 'reg' },
       { text: '查绑定状态', callback_data: 'status' },
     ],
     [{ text: '打开鸿蒙视界面板', web_app: { url: panelUrl } }],
@@ -392,7 +392,7 @@ function panelKeyboard(env) {
 const HELP_TEXT =
   '使用说明：\n' +
   '1. 在鸿蒙群内即可，无需关注频道；\n' +
-  '2. 点「要注册 ID」，我会发一串一次性注册 ID（10 分钟有效）；\n' +
+  '2. 点「直接注册」，在鸿蒙群内直接发一串一次性注册 ID（10 分钟有效），不在群不发码、先点「进鸿蒙群」；\n' +
   '3. 回软件「TG 鉴权」页把注册 ID 填好点验证；\n' +
   '4. 验证通过正常使用；没验证软件 2 分钟后自动退出。\n' +
   '面板里还能看绑定状态、站点大厅和最新版软件下载。';
@@ -423,7 +423,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
       }, fetchImpl);
     } else if (issued.error === 'not_member') {
       await botReply(env, fetchImpl, chatId,
-        '你还不在鸿蒙群里，进群后再来要注册 ID（无需关注频道）。');
+        '你还不在鸿蒙群里，先点「进鸿蒙群」进群，再点「直接注册」（无需关注频道）。');
     } else if (issued.error) {
       await botReply(env, fetchImpl, chatId,
         '暂时查不到鸿蒙群状态，稍后再试。');
@@ -458,7 +458,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
     const boundRaw = await env.TG_AUTH.get(`tg:${tgId}`);
     if (!boundRaw) {
       await botReply(env, fetchImpl, chatId,
-        '我的设备：还没绑定。点「要注册 ID」拿到注册 ID，回软件填好验证即绑定本机。');
+        '我的设备：还没绑定。点「直接注册」拿到注册 ID，回软件填好验证即绑定本机。');
     } else {
       const rec = JSON.parse(boundRaw);
       const tail = String(rec.device_id ?? '').slice(-6);
@@ -490,13 +490,13 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
   }
   if (action === 'channel') {
     await botReply(env, fetchImpl, chatId,
-      '在鸿蒙群内即可，无需关注频道；不在群点「进鸿蒙群」，再回来点「要注册 ID」。');
+      '鸿蒙群鉴权：在鸿蒙群内即可，无需关注频道；不在群点「进鸿蒙群」，再回来点「直接注册」。');
     return;
   }
   // /start 与面板入口：欢迎语 + 按钮面板。
   await botReply(env, fetchImpl, chatId,
-    '欢迎使用鸿蒙视界鉴权机器人。\n' +
-    '点「要注册 ID」拿到注册 ID，回软件填好验证即可；' +
+    '欢迎使用鸿蒙视界鉴权机器人（鸿蒙群鉴权）。\n' +
+    '点「直接注册」：在鸿蒙群内直接发注册 ID，回软件填好验证即可；不在群先点「进鸿蒙群」；' +
     '点「打开鸿蒙视界面板」看绑定状态、站点大厅和最新版下载。');
 }
 
@@ -739,7 +739,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
       <div class="muted" id="reg-hint">注册 ID（一次性，10 分钟有效）：点下面按钮领取，
         回软件「TG 鉴权」页填好点验证。没验证软件 2 分钟后自动退出。</div>
       <div class="big" id="reg-id">尚未领取</div>
-      <button class="btn" id="claim-btn" onclick="claimReg(false)">要注册 ID</button>
+      <button class="btn" id="claim-btn" onclick="claimReg(false)">直接注册</button>
       <button class="btn ghost hide" id="rebind-btn" onclick="confirmRebind()">换设备重新绑定</button>
       <button class="btn ghost" onclick="copyReg()">复制注册 ID</button>
       <a class="btn ghost" href="https://t.me/+KcwQEM-7SqA0M2Rl" target="_blank" rel="noopener">进鸿蒙群</a>
