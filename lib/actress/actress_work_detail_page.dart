@@ -2595,69 +2595,32 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     );
   }
 
+  /// 顶部突出横条已摘（2026-12-13 用户令）：番号+标题栏
+  /// 不再占一行割背景，只留浮在背景上的返回/搜索/更多钮。
   Widget _topBar() {
-    return Container(
-      padding: const EdgeInsets.fromLTRB(4, 6, 4, 6),
-      decoration: const BoxDecoration(
-        color: Colors.transparent,
-        border: Border(bottom: BorderSide(color: Colors.white12)),
-      ),
-      child: Row(
-        children: [
-          IconButton(
-            key: const ValueKey('work-detail-back'),
-            icon: Icon(Icons.arrow_back_rounded, color: Neon.text),
-            onPressed: () => Navigator.of(context).pop(),
-          ),
-          Container(
-            width: 30,
-            height: 44,
-            decoration: detailTransparentCardDecoration(radius: 4),
-            clipBehavior: Clip.antiAlias,
-            child: _poster.isEmpty
-                ? const SizedBox.shrink()
-                : ActressNetImage(url: _poster),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  _code.isNotEmpty ? _code : '作品详情',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: Neon.text,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                Text(
-                  _title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: Neon.textDim, fontSize: 11.5),
-                ),
-              ],
-            ),
-          ),
-          IconButton(
-            key: const ValueKey('work-detail-search'),
-            tooltip: '按番号搜索',
-            icon: Icon(Icons.search_rounded, color: Neon.textDim),
-            onPressed: _code.isEmpty
-                ? null
-                : () => widget.onSearchCode?.call(_code),
-          ),
-          IconButton(
-            key: const ValueKey('work-detail-more'),
-            tooltip: '更多',
-            icon: Icon(Icons.more_vert_rounded, color: Neon.textDim),
-            onPressed: () => unawaited(_showMoreSheet()),
-          ),
-        ],
-      ),
+    return Row(
+      children: [
+        IconButton(
+          key: const ValueKey('work-detail-back'),
+          icon: Icon(Icons.arrow_back_rounded, color: Neon.text),
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+        const Spacer(),
+        IconButton(
+          key: const ValueKey('work-detail-search'),
+          tooltip: '按番号搜索',
+          icon: Icon(Icons.search_rounded, color: Neon.textDim),
+          onPressed: _code.isEmpty
+              ? null
+              : () => widget.onSearchCode?.call(_code),
+        ),
+        IconButton(
+          key: const ValueKey('work-detail-more'),
+          tooltip: '更多',
+          icon: Icon(Icons.more_vert_rounded, color: Neon.textDim),
+          onPressed: () => unawaited(_showMoreSheet()),
+        ),
+      ],
     );
   }
 
@@ -3274,7 +3237,8 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
                       key: const ValueKey('work-detail-title'),
                       style: TextStyle(
                         color: Neon.text,
-                        fontSize: 17,
+                        // 全部详情页标题统一 10（2026-12-13 用户令）。
+                        fontSize: 10,
                         fontWeight: FontWeight.w800,
                         height: 1.4,
                       ),

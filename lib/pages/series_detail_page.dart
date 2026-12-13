@@ -15,6 +15,8 @@ import '../actress/actress_javdb_api.dart' show JavdbApiClient;
 import '../actress/actress_widgets.dart';
 import '../actress/code_meta_section.dart';
 import '../actress/jav_code_meta.dart';
+import '../actress/actress_magnet_web_sources.dart'
+    show MagnetWebHit, WebMagnetSupplement;
 import '../actress/javdb_detail_sections.dart';
 import '../models/media_item.dart';
 import '../models/playlet_comment.dart';
@@ -427,6 +429,12 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
   bool _entryAutoPlayDone = false;
   bool _entryAutoPlayOnline = false;
 
+  /// 网盘/本站无视频时在线磁力补位（2026-12-13 用户令）：
+  /// 库内磁力为空时按番号现查磁力站，查到进磁力区。
+  List<MagnetWebHit> _webMagnets = const [];
+  bool _webMagnetStarted = false;
+  bool _webMagnetSettled = false;
+
   /// JavDB 三件客户端：注入优先，否则现建（本页此前没有现成实例）。
   late final JavdbApiClient _javdb = widget.javdbClient ?? JavdbApiClient();
 
@@ -701,10 +709,33 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
     });
   }
 
+  /// 在线磁力补位：本站无可播集或库内磁力为空时按番号查
+  /// 磁力站（只查一次，落盘复用见 WebMagnetSupplement）。
+  Future<void> _maybeLoadWebMagnets() async {
+    if (_webMagnetStarted || !_isFilmSite) return;
+    // 测试缝对称：注入假补全时不跑真磁力联网（定时器污染）。
+    if (widget.filmFillLoader != null) return;
+    final code = _resolveFillCode();
+    if (code.isEmpty) return;
+    if ((_fill?.magnets ?? const []).isNotEmpty) return;
+    _webMagnetStarted = true;
+    try {
+      final hits = await WebMagnetSupplement.instance.resolveOnOpen(code);
+      if (!mounted) return;
+      setState(() {
+        _webMagnets = hits;
+        _webMagnetSettled = true;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _webMagnetSettled = true);
+    }
+  }
+
   /// 关联推荐取数（12.90）：补全落定后按番号 + 演员名走
   /// 本地库/JavDB 关联数据，只跑一次、失败整区不显。番号
   /// 与演员都提不到就不取（短剧/非 JAV 不硬凑关联）。
   Future<void> _loadDbRelated() async {
+    unawaited(_maybeLoadWebMagnets());
     if (_dbRelatedStarted || !_isFilmSite) return;
     // 测试缝对称：注入了假补全却没注入假关联时不跑真关联
     // 取数（真链路带联网/库定时器，会污染假时钟用例）。
@@ -1208,7 +1239,7 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
   /// 这里只是不可播。
   String get _playLabel {
     if (!_episodesDone || !_historyDone) return '加载中…';
-    if (_episodes.isEmpty) return _episodesFailed ? '暂不可播放' : '暂无剧集';
+    if (_episodes.isEmpty) return _filmCode.isNotEmpty ? '找源中…' : (_episodesFailed ? '暂不可播放' : '暂无剧集');
     if (_episodes[_currentIndex].disabled) return '暂不可播放';
     return _hasProgress ? '继续播放 · 第${_currentIndex + 1}集' : '立即播放';
   }
@@ -2369,8 +2400,27 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
   /// 点按复制链接；115 离线播放在演员库作品详情里走（同一
   /// 番号），这里只做显示与复制，不另接播放链。
   List<Widget> _filmMagnetBlock() {
-    final magnets = _fill?.magnets ?? const <String>[];
-    if (magnets.isEmpty) return const [];
+    final dbMagnets = _fill?.magnets ?? const <String>[];
+    final magnets = dbMagnets.isNotEmpty
+        ? dbMagnets
+        : [for (final hit in _webMagnets) hit.link.url];
+    if (magnets.isEmpty) {
+      // 网盘没有就找磁力（2026-12-13）：无可播集时明示找源
+      // 状态，不静默空区。
+      if (_episodes.isEmpty && _filmCode.isNotEmpty) {
+        return [
+          const SizedBox(height: 12),
+          Text(
+            _webMagnetSettled
+                ? '本站/网盘暂无视频，在线线路与磁力都没找到，稍后再试。'
+                : '本站/网盘暂无视频，正在找在线线路与磁力…',
+            key: const ValueKey('film-detail-no-video-searching'),
+            style: const TextStyle(fontSize: 13, height: 1.5, color: Colors.white70),
+          ),
+        ];
+      }
+      return const [];
+    }
     return [
       const SizedBox(height: 12),
       Container(
@@ -2381,9 +2431,9 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              '磁力链接（女优库）',
-              style: TextStyle(
+            Text(
+              dbMagnets.isNotEmpty ? '磁力链接（女优库）' : '磁力链接（在线补位）',
+              style: const TextStyle(
                 fontSize: 14,
                 fontWeight: FontWeight.w700,
                 color: Colors.white,

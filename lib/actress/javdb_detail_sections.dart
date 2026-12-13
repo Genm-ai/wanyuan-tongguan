@@ -325,6 +325,11 @@ class _JavdbDetailSectionsState extends State<JavdbDetailSections> {
       _reservedLine = null;
     });
     if (normalizeAvCode(code).isEmpty) return;
+    // 在线搜线与 JavDB 解析解耦（2026-12-13 刮削无视频定根）：
+    // JavDB 账号被封/网页 403 时解析永不命中，原先搜线挂在
+    // 命中之后永不启动，详情只显「暂无剧集」。搜线只认番号，
+    // 进页即探，评论/清单仍等解析命中。
+    _startOnlineIfNeeded();
     String? movieId;
     try {
       final hits = await _rootRun(
@@ -343,10 +348,6 @@ class _JavdbDetailSectionsState extends State<JavdbDetailSections> {
     if (movieId == null || movieId.isEmpty) return;
     setState(() => _movieId = movieId);
     unawaited(_loadReviews());
-    // 并行预搜（2026-11-30）：解析命中即起探活，候选在后
-    // 台逐行备好；用户点开在线页签时多半已出结果。自动播
-    // 仍受 _onlineTabOpened 门控，预搜本身不抢播。
-    _startOnlineIfNeeded();
   }
 
   // ---- 评论 ----
