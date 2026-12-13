@@ -3,7 +3,6 @@ import 'dart:ui' show ImageFilter;
 import 'package:flutter/material.dart';
 
 import '../../services/app_theme.dart';
-import '../../services/midnight_gate.dart';
 
 import '../tab_swipe_area.dart';
 import 'home_design.dart';
@@ -175,11 +174,9 @@ class HomeTabBarDelegate extends SliverPersistentHeaderDelegate {
               );
               final scrollIndices = [
                 for (var i = 0; i < categories.length; i++)
-                  // 18 开关关：影视区整区隐藏（下标保留不挪位）。
-                  if (i != panIndex &&
-                      (MidnightGate.activated.value ||
-                          categories[i].label != '影视'))
-                    i,
+                  // 影视区固定显示（2026-12-13 用户令）：不依赖站点/
+                  // 合集安装才出现，没装站点也显影视区入口。
+                  if (i != panIndex) i,
               ];
               // 固定钮占的宽度：网盘两字在未选中字号下的宽 + 左右
               // 留白与分隔线，让滚动区的间隔平摊只算剩下的空间。

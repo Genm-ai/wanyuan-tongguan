@@ -67,6 +67,10 @@ class BuiltinSiteModule {
 
   bool get isShortZone => zone == 'short';
 
+  /// 影视区固定内置（2026-12-13 用户令）：不搞模块区域安装/卸载，
+  /// 入口常驻不可摘，卸载/批量删除一律跳过影视区模块。
+  bool get isFilmZone => zone != 'short';
+
   /// 落盘 / 导出用的 JSON（与随包清单同形，装回去能原样认）。
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -584,6 +588,8 @@ class BuiltinSiteModules {
   /// 模块已不在表里（文件早没了）时墓碑照记——平行登记行清理与
   /// 后续播种判断都靠它。
   static Future<void> uninstall(String id) async {
+    // 影视区固定内置：不可卸载。
+    if ((_byId[id] ?? _bundled[id])?.isFilmZone ?? false) return;
     if (!_memoryMode) {
       try {
         final file = await _moduleFile(id);
@@ -631,7 +637,10 @@ class BuiltinSiteModules {
       _uninstalled.clear();
       await _persistUninstalledTombstones();
     } else {
-      final ids = _byId.keys.toList();
+      final ids = [
+        for (final m in _byId.values)
+          if (!m.isFilmZone) m.id,
+      ];
       for (final id in ids) {
         if (!_memoryMode) {
           try {
@@ -643,7 +652,10 @@ class BuiltinSiteModules {
         }
         _byId.remove(id);
       }
-      _uninstalled = _bundled.keys.toSet();
+      _uninstalled = {
+        for (final m in _bundled.values)
+          if (!m.isFilmZone) m.id,
+      };
       await _persistUninstalledTombstones();
     }
     revision.value++;

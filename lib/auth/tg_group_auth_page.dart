@@ -83,7 +83,7 @@ class _TgGroupAuthPageState extends State<TgGroupAuthPage> {
               const Text(
                 '绑定说明（照着做，一次即可）：\n'
                 '1. 打开 Telegram，私聊机器人 $kTgAuthBotUsername，'
-                '点「要注册 ID」（在鸿蒙群内即可，无需关注频道）；\n'
+                '点「直接注册」（在鸿蒙群内即可，无需关注频道；换设备点换设备重新绑定）；\n'
                 '2. 机器人会发一串注册 ID，复制回来填到下面输入框；\n'
                 '3. 点「填好注册 ID，验证」，验证通过即可正常使用。\n\n'
                 '之后每次启动自动查在不在鸿蒙群：在群正常用，'
@@ -114,12 +114,13 @@ class _TgGroupAuthPageState extends State<TgGroupAuthPage> {
                 onPressed: _busy || !auth.enforced
                     ? null
                     : () => _run(() async {
+                        setState(() => _hint = '正在验证，最多等约 30 秒，别重复点…');
                         final result = await auth.claimRegId(
                           _regIdController.text,
                         );
                         setState(() => _hint = result.message);
                       }),
-                child: const Text('填好注册 ID，验证'),
+                child: Text(_busy ? '验证中…' : '填好注册 ID，验证'),
               ),
               const SizedBox(height: 8),
               OutlinedButton(

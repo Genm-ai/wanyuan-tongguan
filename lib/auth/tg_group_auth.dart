@@ -233,9 +233,10 @@ class TgGroupAuth {
   ) async {
     final override = debugPostOverride;
     if (override != null) return override(path, body);
-    // 超时+有限重试：梯子/弱网下单次 8 秒无响应不卡死首启，
-    // 最多 2 次（6 秒/次+1 秒间隔），失败回 null 由上层明示，
-    // 不做重试风暴（群反馈点获取 ID 断网、进软件卡住）。
+    // 超时+有限重试：实测鉴权接口经梯子常 9 秒才回，6 秒超时
+    // 会在服务器已消费注册码后重试、把成功误报成无效（群反馈
+    // 注册没反应/填了无效根因）。15 秒/次最多 2 次，claim 服务
+    // 端幂等回放，重试安全；失败回 null 由上层明示。
     for (var attempt = 0; attempt < 2; attempt++) {
       try {
         final res = await http
@@ -244,7 +245,7 @@ class TgGroupAuth {
               headers: const {'content-type': 'application/json'},
               body: jsonEncode(body),
             )
-            .timeout(const Duration(seconds: 6));
+            .timeout(const Duration(seconds: 15));
         if (res.statusCode == 200) {
           return jsonDecode(res.body) as Map<String, dynamic>;
         }
@@ -261,9 +262,21 @@ class TgGroupAuth {
 
   /// 填注册 ID 完成绑定：Worker 校验一次性 ID → 绑 device↔tg →
   /// 查在鸿蒙群 → 回凭证+密钥。返回给用户看的结果文案。
+  /// 从粘贴文本提取注册 ID：去空格/连字符转大写；整段消息粘进来
+    /// 时抽其中 10 位码，不让用户手工挑。
+  static String extractRegId(String input) {
+    final cleaned = input.toUpperCase().replaceAll(RegExp(r'[\s-]'), '');
+    if (RegExp(r'^[A-Z2-9]{10}$').hasMatch(cleaned)) return cleaned;
+    final m = RegExp(r'[A-Z2-9]{10}').firstMatch(cleaned);
+    return m?.group(0) ?? cleaned;
+  }
+
   Future<({bool ok, String message})> claimRegId(String regId) async {
-    final id = regId.trim().toUpperCase();
+    final id = extractRegId(regId);
     if (id.isEmpty) return (ok: false, message: '先填注册 ID');
+    if (!RegExp(r'^[A-Z2-9]{10}$').hasMatch(id)) {
+      return (ok: false, message: '注册 ID 格式不对（10 位字母数字），重新复制机器人发的 ID');
+    }
     final res = await _post('/bind/claim', {
       'device_id': await deviceId(),
       'reg_id': id,
@@ -280,8 +293,10 @@ class TgGroupAuth {
           : (ok: false, message: '凭证校验失败，重新要一个注册 ID 再试');
     }
     return switch (res['reason']) {
-      'invalid_reg' => (ok: false, message: '注册 ID 无效，私聊机器人重新要一个'),
-      'expired_reg' => (ok: false, message: '注册 ID 已过期，私聊机器人重新要一个'),
+      'bad_format' => (ok: false, message: '注册 ID 格式不对（10 位字母数字），重新复制机器人发的 ID'),
+      'invalid_reg' => (ok: false, message: '注册 ID 不存在（可能已被新码顶掉），私聊机器人重新要一个'),
+      'used_reg' => (ok: false, message: '这个注册 ID 已被使用，私聊机器人重新要一个（换设备走换设备重新绑定）'),
+      'expired_reg' => (ok: false, message: '注册 ID 已过期（10 分钟有效），私聊机器人重新要一个'),
       'not_member' => (ok: false, message: '不在鸿蒙群内，进鸿蒙群后再重新要注册 ID（无需关注频道）'),
       'lookup_failed' => (ok: false, message: '服务器查不到在群状态，稍后重试'),
       _ => (ok: false, message: '验证失败，重新要一个注册 ID 再试'),

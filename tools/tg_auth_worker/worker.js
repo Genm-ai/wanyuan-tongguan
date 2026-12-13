@@ -33,6 +33,9 @@
 //   cache:release  → 最新 Release 缓存（10 分钟，防 GitHub 限流）
 
 const REG_TTL_SECONDS = 600;
+// KV 多留 1 小时：过期码能明示 expired、已用码能幂等回放/明示 used，
+// 不再和不存在的码混成 invalid（群反馈填了无效分不清原因）。
+const REG_KV_TTL_SECONDS = REG_TTL_SECONDS + 3600;
 const CREDENTIAL_TTL_SECONDS = 24 * 3600;
 const RELEASE_CACHE_SECONDS = 60;
 const INITDATA_MAX_AGE_SECONDS = 24 * 3600;
@@ -219,10 +222,10 @@ async function issueRegId(env, tgId, fetchImpl, now, { rebind = false } = {}) {
   await env.TG_AUTH.put(
     `reg:${regId}`,
     JSON.stringify({ tg_id: tgId, exp: now() + REG_TTL_SECONDS }),
-    { expirationTtl: REG_TTL_SECONDS },
+    { expirationTtl: REG_KV_TTL_SECONDS },
   );
   await env.TG_AUTH.put(`regof:${tgId}`, regId, {
-    expirationTtl: REG_TTL_SECONDS,
+    expirationTtl: REG_KV_TTL_SECONDS,
   });
   return { regId, expiresIn: REG_TTL_SECONDS, rebound: Boolean(bound && rebind) };
 }
@@ -527,10 +530,28 @@ export async function handleRequest(request, env, deps = {}) {
     if (!validDeviceId(body.device_id)) return json({ error: 'device_id' }, 400);
     const regId = normalizeRegId(body.reg_id);
     if (!/^[A-Z2-9]{10}$/.test(regId)) {
-      return json({ in_group: false, reason: 'invalid_reg' });
+      return json({ in_group: false, reason: 'bad_format' });
     }
     const raw = await env.TG_AUTH.get(`reg:${regId}`);
-    if (!raw) return json({ in_group: false, reason: 'invalid_reg' });
+    if (!raw) {
+      // 幂等回放：壳超时重试/响应丢失时码已被本机消费，
+      // 同设备重复 claim 直接补发凭证，不再报无效（没反应根因）。
+      const doneRaw = await env.TG_AUTH.get(`regdone:${regId}`);
+      if (doneRaw) {
+        const done = JSON.parse(doneRaw);
+        if (done.device_id === body.device_id) {
+          const member = await checkMember(env, done.tg_id, fetchImpl);
+          if (!member.ok) return json({ in_group: false, reason: 'lookup_failed' });
+          if (!member.inGroup) {
+            return json({ in_group: false, reason: 'not_member', tg_id: done.tg_id });
+          }
+          await bindDevice(env, body.device_id, done.tg_id, now, body.device_name);
+          return json(await issueUnlock(env, body.device_id, done.tg_id, now));
+        }
+        return json({ in_group: false, reason: 'used_reg' });
+      }
+      return json({ in_group: false, reason: 'invalid_reg' });
+    }
     const rec = JSON.parse(raw);
     if (rec.exp < now()) {
       await env.TG_AUTH.delete(`reg:${regId}`);
@@ -542,7 +563,10 @@ export async function handleRequest(request, env, deps = {}) {
       // 不消费注册 ID：进群后同一 ID 还能再填（10 分钟内）。
       return json({ in_group: false, reason: 'not_member', tg_id: rec.tg_id });
     }
-    // 一次性：成功才删，防重放。
+    // 一次性：成功才删，防重放；先落回执再删码，响应丢失可幂等补发。
+    await env.TG_AUTH.put(`regdone:${regId}`,
+      JSON.stringify({ device_id: body.device_id, tg_id: rec.tg_id }),
+      { expirationTtl: REG_KV_TTL_SECONDS });
     await env.TG_AUTH.delete(`reg:${regId}`);
     await env.TG_AUTH.delete(`regof:${rec.tg_id}`);
     await bindDevice(env, body.device_id, rec.tg_id, now, body.device_name);

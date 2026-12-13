@@ -144,9 +144,11 @@ void main() {
     };
     final bad = await auth.claimRegId('zzzzzzzzzz');
     expect(bad.ok, isFalse);
-    expect(bad.message, contains('无效'));
+    expect(bad.message, contains('不存在'));
     expect(auth.state.value, isNot(TgAuthState.unlocked));
 
+    // 整段粘贴/空格连字符自动提取。
+    expect(TgGroupAuth.extractRegId('你的注册 ID：abcd-efgh jk 请填'), 'ABCDEFGHJK');
     final ok = await auth.claimRegId(' abcdefghjk ');
     expect(ok.ok, isTrue);
     expect(auth.state.value, TgAuthState.unlocked);

@@ -149,10 +149,20 @@ test('注册 ID 全链：私聊要 ID→软件 claim 绑定→凭证验签带 ke
     new TextEncoder().encode(bodyB64));
   assert.equal(ok, true);
 
-  // 注册 ID 一次性：重放不再绑定新设备。
+  // 注册 ID 一次性：重放不再绑定新设备，明示 used_reg。
   const replay = await (await handleRequest(req('/bind/claim',
     { device_id: 'device-9999999999999999', reg_id: regId }), env, deps)).json();
-  assert.equal(replay.reason, 'invalid_reg');
+  assert.equal(replay.reason, 'used_reg');
+
+  // 同设备超时重试幂等补发（响应丢失不报无效）。
+  const again = await (await handleRequest(req('/bind/claim',
+    { device_id: device, reg_id: regId }), env, deps)).json();
+  assert.equal(again.in_group, true);
+
+  // 格式错与不存在细分。
+  const fmt = await (await handleRequest(req('/bind/claim',
+    { device_id: device, reg_id: 'abc' }), env, deps)).json();
+  assert.equal(fmt.reason, 'bad_format');
 
   // /check 续期。
   const check = await (await handleRequest(
@@ -387,6 +397,15 @@ test('一次性注册：已绑定不发码，换设备重绑二次确认后发�
     req('/api/panel', { initData }), env, deps2)).json();
   assert.equal(panel3.bound, false);
   assert.equal(panel3.device, null);
+
+  // 新设备 claim 重绑码全链通（换设备不能注册回归）。
+  const claim2 = await (await handleRequest(req('/bind/claim', {
+    device_id: 'device-bbbbbbbbbbbbbbbb', reg_id: re.reg_id,
+  }), env, deps2)).json();
+  assert.equal(claim2.in_group, true);
+  const check2 = await (await handleRequest(req('/check',
+    { device_id: 'device-bbbbbbbbbbbbbbbb' }), env, deps2)).json();
+  assert.equal(check2.in_group, true);
 });
 
 test('按钮注册流：面板按钮一键领取+自动复制，机器人按钮发码', async () => {
