@@ -61,65 +61,70 @@ export function makeRedisKv(env = process.env, fetchImpl = fetch) {
   };
 }
 
-// 2026-12-13 实际部署口径：Upstash 集成要用户在 Marketplace 手装，
-// 改用 Vercel Blob private store（API 可建、连项目自动注入
-// BLOB_READ_WRITE_TOKEN），经官方 @vercel/blob SDK 读写（裸 REST
-// 私有访问头口径不稳）。Blob 当 KV：每 key 一目录、每次写新版本
-// pathname（唯一 URL 不吃 CDN 陈旧），get 走 list 取最新版本再
-// SDK get；TTL 包装在内容里到期自判。节流口径不变（业务层写
-// 节流全保留），Blob 操作额度远高于 CF KV 写 1000/日。
+// 2026-12-13 实际部署曾改用 Vercel Blob private store 当 KV，
+// 当天即爆：Blob Hobby 高级操作（put/list/copy）月额度只有
+// 2000、简单操作（内容读/head）10000，旧实现每 KV get 先
+// list 一次、每 put 再 list+del 清旧版本，鉴权流量（约 1 万
+// 请求/日）半天烧完高级额度，Blob 内容读被封 30 天（list 仍
+// 回空/旧、get 抛错），claim 假码也回 quota_exceeded、真 ID
+// 全连不上。定版：生产存储走 Upstash Redis（makeKv 优先认
+// KV_REST_API_*/UPSTASH_*，免费 50 万命令/月）；Blob 只作
+// 无 Redis 时的降级兜底，且改确定 pathname 直读直写——get
+// 不再 list（零高级操作）、put 同名覆盖（1 高级操作），把
+// 兜底路的额度消耗压到最低。旧版本化 pathname 的存量数据
+// 默认不读（被封 store 内容也读不出来，绑定从 CF KV 迁
+// Redis、预设池重生成，见 REPORT_CLAIM_QUOTA.md）；确需读
+// 旧版式时设 BLOB_LEGACY_READ=1（每次 miss 多一次 list）。
 export function makeBlobKv(env = process.env, sdk = null) {
+  const pathOf = (key) =>
+    `kv/${Buffer.from(key).toString('base64url')}.json`;
   const prefixOf = (key) =>
     `kv/${Buffer.from(key).toString('base64url')}/`;
   async function loadSdk() {
     if (sdk) return sdk;
     return import('@vercel/blob');
   }
-  async function listVersions(key) {
-    const { list } = await loadSdk();
-    const { blobs } = await list({ prefix: prefixOf(key), limit: 100 });
-    return blobs.sort((a, b) =>
-      String(b.pathname).localeCompare(String(a.pathname)));
+  async function readPath(pathname) {
+    const { get } = await loadSdk();
+    const result = await get(pathname, {
+      access: 'private', useCache: false,
+    });
+    if (!result || result.statusCode !== 200) return null;
+    const text = await new Response(result.stream).text();
+    const wrapped = JSON.parse(text);
+    if (wrapped.exp && wrapped.exp * 1000 < Date.now()) return null;
+    return wrapped.v ?? null;
   }
   return {
     async get(key) {
-      const versions = await listVersions(key);
-      if (!versions.length) return null;
-      const { get } = await loadSdk();
-      const result = await get(versions[0].pathname, {
-        access: 'private', useCache: false,
-      });
-      if (!result || result.statusCode !== 200) return null;
-      const text = await new Response(result.stream).text();
-      const wrapped = JSON.parse(text);
-      if (wrapped.exp && wrapped.exp * 1000 < Date.now()) return null;
-      return wrapped.v ?? null;
+      const direct = await readPath(pathOf(key));
+      if (direct != null || env.BLOB_LEGACY_READ !== '1') return direct;
+      const { list } = await loadSdk();
+      const { blobs } = await list({ prefix: prefixOf(key), limit: 100 });
+      if (!blobs.length) return null;
+      blobs.sort((a, b) =>
+        String(b.pathname).localeCompare(String(a.pathname)));
+      return readPath(blobs[0].pathname);
     },
     async put(key, value, opts = {}) {
-      const { put, del } = await loadSdk();
-      const stamp = `${Date.now().toString(36).padStart(9, '0')}-` +
-        Math.random().toString(36).slice(2, 8);
+      const { put } = await loadSdk();
       const wrapped = JSON.stringify({
         v: value,
         exp: opts.expirationTtl
           ? Math.floor(Date.now() / 1000) + opts.expirationTtl
           : null,
       });
-      await put(`${prefixOf(key)}${stamp}.json`, wrapped, {
+      await put(pathOf(key), wrapped, {
         access: 'private',
         addRandomSuffix: false,
         allowOverwrite: true,
         contentType: 'application/json',
         cacheControlMaxAge: 60,
       });
-      const versions = await listVersions(key).catch(() => []);
-      const old = versions.slice(1).map((b) => b.url);
-      if (old.length) await del(old).catch(() => null);
     },
     async delete(key) {
       const { del } = await loadSdk();
-      const versions = await listVersions(key);
-      if (versions.length) await del(versions.map((b) => b.url));
+      await del(pathOf(key));
     },
   };
 }

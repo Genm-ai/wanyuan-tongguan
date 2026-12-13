@@ -471,7 +471,19 @@ async function issueRegId(env, tgId, fetchImpl, now,
 // ---------------------------------------------------------------------------
 
 async function presetPool(env) {
-  const raw = await env.TG_AUTH.get('preset:pool');
+  // 2026-12-13 claim quota 定根：Vercel Blob Hobby 高级操作
+  // （list/put）月额度 2000，KV 每 get 一次 list，半天烧完后
+  // Blob 内容读被封（list 仍回、get 抛错），池读抛错一路冒到
+  // handleRequest 兜底，假码 claim 也回 quota_exceeded、机器人
+  // 发的真 ID 全连不上。池只是预设通道、不是核心注册路：读
+  // 不到按无池处理（发码回落随机生成、claim 回 invalid_reg
+  // 明示重领），绝不把可选通道的存储故障放大成全线额度满。
+  // 生产存储必须走 Upstash Redis（store.js 优先认 KV_REST_API_*），
+  // Blob 只作无 Redis 时的兜底。
+  let raw;
+  try {
+    raw = await env.TG_AUTH.get('preset:pool');
+  } catch (_) { return null; }
   if (!raw) return null;
   try {
     const pool = JSON.parse(raw);
@@ -500,7 +512,9 @@ export async function drawPresetId(env, tgId, oldId, now) {
     pool.ids[oldId] = -1;
     delete pool.assigned[oldId];
   }
-  await env.TG_AUTH.put('preset:pool', JSON.stringify(pool));
+  // 池写失败不能把抽中的 ID 发出去（claim 时池里没记账必拒），
+  // 回落随机发码；存储故障不挡核心注册路（见 presetPool 注）。
+  if (!await safePut(env, 'preset:pool', JSON.stringify(pool))) return null;
   return regId;
 }
 

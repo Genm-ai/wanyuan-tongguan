@@ -85,3 +85,19 @@ test('随机抽发绑本人+claim 一次性+未发放不可抢+已用作废', as
   await drawPresetId(env, 222, null, now);
   assert.equal(await drawPresetId(env, 333, null, now), null);
 });
+
+test('池存储读抛错不放大成 quota：假码 invalid_reg、抽发回落', async () => {
+  // 2026-12-13 线上定根：Blob 高级额度烧完后 preset:pool 内容
+  // 读抛错，假码 claim 回 quota_exceeded、真 ID 全连不上。
+  const env = await makeEnv();
+  const origGet = env.TG_AUTH.get.bind(env.TG_AUTH);
+  env.TG_AUTH.get = async (k) => {
+    if (k === 'preset:pool') throw new Error('blob access denied');
+    return origGet(k);
+  };
+  const r = await (await handleRequest(
+    req('/bind/claim', { device_id: DEV1, reg_id: 'ZZZZZZZZZZ' }),
+    env, { fetch: memberFetch })).json();
+  assert.equal(r.reason, 'invalid_reg');
+  assert.equal(await drawPresetId(env, 111, null, now), null);
+});

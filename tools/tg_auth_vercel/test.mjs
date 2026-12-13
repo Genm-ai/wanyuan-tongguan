@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { makeRedisKv, redisConfig } from './lib/store.js';
+import { makeBlobKv, makeRedisKv, redisConfig } from './lib/store.js';
 import { handleRequest } from './lib/worker.js';
 
 test('lib/worker.js 与 CF 版同源不漂移', () => {
@@ -51,6 +51,29 @@ test('Upstash 报错抛错（worker 降级口径接得住）', async () => {
     async () => ({ ok: false, status: 429,
       json: async () => ({ error: 'ERR max requests limit exceeded' }) }));
   await assert.rejects(() => kv.put('k', 'v'), /max requests/);
+});
+
+test('Blob 兜底直读直写不 list（高级额度 2000/月烧不起）', async () => {
+  const files = new Map();
+  let listCalls = 0;
+  const sdk = {
+    async list() { listCalls++; return { blobs: [] }; },
+    async put(pathname, body) { files.set(pathname, body); },
+    async get(pathname) {
+      if (!files.has(pathname)) return null;
+      return { statusCode: 200, stream: new Response(files.get(pathname)).body };
+    },
+    async del(pathname) { files.delete(pathname); },
+  };
+  const kv = makeBlobKv({}, sdk);
+  assert.equal(await kv.get('preset:pool'), null);
+  await kv.put('preset:pool', '{"ids":{}}');
+  assert.equal(await kv.get('preset:pool'), '{"ids":{}}');
+  await kv.put('reg:ABC', 'v', { expirationTtl: -1 });
+  assert.equal(await kv.get('reg:ABC'), null, 'TTL 到期自判');
+  await kv.delete('preset:pool');
+  assert.equal(await kv.get('preset:pool'), null);
+  assert.equal(listCalls, 0, 'get/put/delete 全程零 list');
 });
 
 test('全链冒烟：/api/ping、/panel、未绑定 /check', async () => {
