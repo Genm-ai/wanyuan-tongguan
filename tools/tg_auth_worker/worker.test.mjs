@@ -584,3 +584,28 @@ test('省额度：群消息不写群号、check 不写 KV、写满不锁已绑�
   assert.equal(claimRes.status, 200);
   assert.equal((await claimRes.json()).reason, 'quota_exceeded');
 });
+
+test('一键自动注册：面板带 device_id 直接绑定，软件 /check 立刻解锁', async () => {
+  const { env } = await makeEnv();
+  const deps = { fetch: makeFetch(), now: () => 1_700_000_000 };
+  const initData = await makeInitData(env.BOT_TOKEN,
+    { id: 77, first_name: 'Yi' }, 1_700_000_000);
+  const deviceId = 'devabcdefghijklmnop1234';
+  const panel = await (await handleRequest(req('/api/panel',
+    { initData, device_id: deviceId }), env, deps)).json();
+  assert.equal(panel.ok, true);
+  assert.equal(panel.auto_bound, true);
+  assert.equal(panel.bound, true);
+  assert.equal(panel.auto_reg, null, '已直接绑定就不再发注册 ID');
+  assert.ok(await env.TG_AUTH.get(`device:${deviceId}`));
+  const chk = await (await handleRequest(req('/check',
+    { device_id: deviceId }), env, deps)).json();
+  assert.equal(chk.in_group, true);
+  assert.ok(chk.credential, '绑定后软件 /check 直接拿到凭证');
+  // 别的设备拿着自己的 device_id 来：老号已绑，不越权顶掉。
+  const other = await (await handleRequest(req('/api/panel',
+    { initData, device_id: 'devzzzzzzzzzzzzzzzz9999' }), env, deps)).json();
+  assert.equal(other.auto_bound, false);
+  assert.equal(other.auto_reason, 'already_bound');
+  assert.ok(await env.TG_AUTH.get(`device:${deviceId}`), '原绑定不被顶掉');
+});

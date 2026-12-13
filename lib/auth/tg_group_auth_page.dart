@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -20,10 +22,66 @@ class _TgGroupAuthPageState extends State<TgGroupAuthPage> {
   bool _busy = false;
   String? _hint;
 
+  /// 一键自动注册：跳机器人面板后每 3 秒查一次，绑上就自动解锁，
+  /// 用户不用再回来手点「重新检查」（2026-12-13 用户令）。
+  Timer? _autoTimer;
+  bool _autoWaiting = false;
+
   @override
   void dispose() {
+    _autoTimer?.cancel();
     _regIdController.dispose();
     super.dispose();
+  }
+
+  void _scheduleAutoCheck() {
+    _autoTimer?.cancel();
+    _autoTimer = Timer(const Duration(seconds: 3), () async {
+      if (!mounted) return;
+      final auth = TgGroupAuth.instance;
+      if (auth.state.value == TgAuthState.unlocked) {
+        setState(() {
+          _autoWaiting = false;
+          _hint = '已自动注册并解锁，直接使用即可。';
+        });
+        return;
+      }
+      await auth.checkNow();
+      if (!mounted) return;
+      if (auth.state.value == TgAuthState.unlocked) {
+        setState(() {
+          _autoWaiting = false;
+          _hint = '已自动注册并解锁，直接使用即可。';
+        });
+        return;
+      }
+      if (_autoWaiting) _scheduleAutoCheck();
+    });
+  }
+
+  /// 一键自动注册：带上本机 device_id 打开机器人面板（Mini App），
+  /// 面板内自动绑定 -> 这里轮询到已绑定即解锁。全程不用复制粘贴 ID。
+  Future<void> _autoRegister() async {
+    final auth = TgGroupAuth.instance;
+    final deviceId = await auth.deviceId();
+    final uri = tgAuthAutoBindUri(deviceId);
+    var opened = false;
+    try {
+      opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      opened = false;
+    }
+    if (!mounted) return;
+    if (!opened) {
+      setState(() => _hint = '打不开 Telegram，确认已装 TG 后再点一次。');
+      return;
+    }
+    setState(() {
+      _autoWaiting = true;
+      _hint = '已打开 Telegram：点面板里的「直接注册/打开面板」，绑好回来自动解锁'
+          '（本页每 3 秒自动查一次，不用手点）。';
+    });
+    _scheduleAutoCheck();
   }
 
   Future<void> _run(Future<void> Function() task) async {
@@ -82,15 +140,20 @@ class _TgGroupAuthPageState extends State<TgGroupAuthPage> {
               const SizedBox(height: 16),
               const Text(
                 '绑定说明（照着做，一次即可）：\n'
-                '1. 打开 Telegram，私聊机器人 $kTgAuthBotUsername，'
-                '点「直接注册」（在鸿蒙群内即可，无需关注频道；换设备点换设备重新绑定）；\n'
-                '2. 机器人会发一串注册 ID，复制回来填到下面输入框；\n'
-                '3. 点「填好注册 ID，验证」，验证通过即可正常使用。\n\n'
+                '① 最快：点下面「一键自动注册」，跳到 Telegram 点一下面板就绑好，'
+                '回来自动解锁——不用复制、不用粘贴注册 ID。\n'
+                '② 也可以手动：私聊机器人 $kTgAuthBotUsername 点「直接注册」，'
+                '把注册 ID 复制回下面输入框点验证。\n\n'
                 '之后每次启动自动查在不在鸿蒙群：在群正常用，'
                 '退鸿蒙群内置源锁死；凭证 24 小时过期，过期联网自动续期，'
                 '没续上同样 2 分钟后退出。',
               ),
               const SizedBox(height: 12),
+              FilledButton(
+                onPressed: _busy || !auth.enforced ? null : _autoRegister,
+                child: Text(_autoWaiting ? '等待自动绑定…' : '一键自动注册（不用填 ID）'),
+              ),
+              const SizedBox(height: 8),
               OutlinedButton(
                 onPressed: () =>
                     launchUrl(Uri.parse(kTgGroupInviteUrl),
