@@ -122,10 +122,12 @@ void main() {
     root = Directory.systemTemp.createTempSync('live_heal_1296_');
     libDir = Directory('${root.path}/site_library')..createSync();
     LiveSources.sqlSources = [];
+    LiveSources.resetBuiltinForTest();
   });
 
   tearDown(() {
     LiveSources.sqlSources = [];
+    LiveSources.resetBuiltinForTest();
     if (root.existsSync()) root.deleteSync(recursive: true);
   });
 

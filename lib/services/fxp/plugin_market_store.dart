@@ -19,6 +19,7 @@ import '../builtin_site_modules.dart';
 import '../enc_plugin_store.dart';
 import '../idj_plugin_store.dart';
 import '../jar_bridge.dart';
+import '../live_sources.dart';
 import '../live_subscriptions.dart';
 import '../site_library.dart';
 import '../source_registry.dart';
@@ -733,12 +734,21 @@ class PluginMarketStore {
       // 装载单飞在后台继续，装完读点自动刷新（2026-12-13
       // 合集装载弹窗卡住不消失定根）。
       final library = SiteLibraryService.instance;
-      final loading =
-          library.imported &&
-              (!library.liveSourcesComplete || !library.hasLiveStations)
-          ? library.ensureBundledSiteLibraryLoaded()
-          : library.ensureLoadedForRead();
-      await loading.timeout(
+      // 装合集后必须真装新写入的插件库：此前已装载且直播
+      // 组齐时走 ensureLoadedForRead 快路直接返回，新库本
+      // 会话永不生效；重启后插件库优先于随包库，若插件库
+      // 无直播行又触发自愈重装循环，直播看起来被合集屏蔽
+      // （2026-12-14 群反馈）。ensure 两程：第一程若是装
+      // 包前就在飞的旧装载，第二程把新库装进来（已装成
+      // 时第二程是戳快路）。装完抽随包内置直播验齐，内置
+      // 常驻不被任何插件库覆盖。
+      Future<void> loadNewLibrary() async {
+        await library.ensureBundledSiteLibraryLoaded();
+        await library.ensureBundledSiteLibraryLoaded();
+        await LiveSources.ensureBuiltinLoaded();
+      }
+
+      await loadNewLibrary().timeout(
         const Duration(seconds: 90),
         onTimeout: () => loadTimedOut = true,
       );

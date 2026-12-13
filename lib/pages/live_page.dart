@@ -216,8 +216,20 @@ class _LivePageState extends State<LivePage> {
       if (_source.id == 'bilibili' &&
           LiveSources.defaultSource.id != 'bilibili') {
         unawaited(_loadSource(LiveSources.defaultSource));
-      } else if (_channels.isEmpty && !_loading) {
-        unawaited(_loadSource(_source));
+      } else if (_channels.isEmpty) {
+        // 当前源可能是导入合集前站点库组装的同 id 源，导入
+        // 后其代码文件/端点已被插件库覆盖或清掉，频道恒空
+        // （直播被合集屏蔽表象之一）。随包内置同 id 源抽齐
+        // 后换它重载，内置常驻不被插件覆盖；正在加载的旧
+        // 源由 _loadSource 世代号作废。
+        final builtinSameId = LiveSources.byId(_source.id);
+        if (builtinSameId != null &&
+            !identical(builtinSameId, _source) &&
+            LiveSources.assetBuiltin.any((s) => s.id == _source.id)) {
+          unawaited(_loadSource(builtinSameId));
+        } else if (!_loading) {
+          unawaited(_loadSource(_source));
+        }
       }
     }());
     unawaited(_loadSource(_source));

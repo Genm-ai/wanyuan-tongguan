@@ -1440,7 +1440,7 @@ class SiteLibraryService {
       _libraryFileSizeBytes = stat.size;
       _stamp = stamp;
       await _assembleLiveSources();
-      if (!_liveReady) {
+      if (!await _liveReadyAfterBuiltin()) {
         // 直播行在、直播源没组齐（代码文件落盘失败等）：这次
         // 装载不算完整成功——不落文件戳、不写站表索引，下次
         // load/ensure 照常重试全量读重新落盘。此前残缺装载
@@ -1570,11 +1570,7 @@ class SiteLibraryService {
             break;
           } catch (error) {
             if (attempt == 1) {
-              AppLog.w(
-                'site-library',
-                '站点代码落盘失败，该站暂不可播：$siteId',
-                error: error,
-              );
+              AppLog.w('site-library', '站点代码落盘失败，该站暂不可播：$siteId', error: error);
             }
           }
         }
@@ -1630,12 +1626,31 @@ class SiteLibraryService {
     return expected.every(actual.contains);
   }
 
-  /// 直播真就绪：站表里有直播行且组齐。无直播行时完整性
-  /// 空真（见上），但切换列表只剩原生两源——覆盖装残留旧
-  /// 站表/旧缓存/旧库的人缺、装载正常的人有（2026-12-13
-  /// 「有些人有有些人没有」定根）。自愈与缓存验收一律认
-  /// 本口，不认空真。
-  bool get _liveReady => hasLiveStations && _liveSourcesComplete;
+  /// 直播真就绪：站表里有直播行且组齐，或随包内置 26 源已
+  /// 抽齐（2026-12-14 导入合集后直播没了定根：合集插件库
+  /// 无直播行/直播行组不齐时，此前一律判未就绪——自愈删
+  /// 缓存重装插件库、ensure 不落戳不写索引，每次冷启整库
+  /// 重导入，直播内置抽取被拖住，直播页只剩原生两源，看
+  /// 起来就是被合集插件屏蔽。内置常驻口径下直播就绪不押
+  /// 在插件库身上：内置抽齐即就绪，插件库只补额外行）。
+  bool get _liveReady =>
+      (hasLiveStations && _liveSourcesComplete) ||
+      LiveSources.assetBuiltinComplete;
+
+  /// 直播未就绪时先抽随包内置再判：抽齐即就绪，不再走
+  /// 删缓存/重装插件库的自愈重路。
+  Future<bool> _liveReadyAfterBuiltin() async {
+    if (_liveReady) return true;
+    await LiveSources.ensureBuiltinLoaded(
+      assetTextLoader: _assetLoader,
+      assetBytesLoader: (asset) async {
+        final data = await _assetBytesLoader(asset);
+        return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+      },
+      supportDirProvider: _supportDirectoryProvider,
+    );
+    return _liveReady;
+  }
 
   /// 组装直播 SQL 源：liveM3u 的端点＝落盘文件路径；livePlatform
   /// 按 ext JSON 还原 LiveSource（ext 落盘时先读文件）。
@@ -1787,7 +1802,9 @@ class SiteLibraryService {
     if (_imported &&
         _stations.isNotEmpty &&
         _liveSourcesComplete &&
-        (hasLiveStations || _noLiveHealDone)) {
+        (hasLiveStations ||
+            _noLiveHealDone ||
+            LiveSources.assetBuiltinComplete)) {
       return Future.value();
     }
     final inFlight = _readReadyFlight;
@@ -1813,13 +1830,16 @@ class SiteLibraryService {
   /// 任一步组齐即停。整体 fail-soft，失败留待下次 ensure 再试。
   Future<void> _healMissingLiveSources() async {
     try {
+      // 内置抽齐即就绪：导入的合集插件库无直播行时不许
+      // 删缓存重装整库——那正是直播被合集屏蔽的表象。
+      if (await _liveReadyAfterBuiltin()) return;
       await _assembleLiveSources();
-      if (_liveReady) return;
+      if (await _liveReadyAfterBuiltin()) return;
       final dir = await _libraryDir();
       final dbFile = File('${dir.path}/site_library.db');
       if (await dbFile.exists()) {
         await load(force: true);
-        if (_liveReady) return;
+        if (await _liveReadyAfterBuiltin()) return;
       }
       // 盘上无库或重读仍缺（含站表整表无直播行：此前完整性
       // 空真、自愈第一步就返回，直播永远回不来）：删两份站
@@ -1868,8 +1888,7 @@ class SiteLibraryService {
   /// livePlatform 必须带 ext 或 ext 路径；非直播行恒真。
   bool _cachedLiveStationUsable(SiteLibraryStation station) {
     if (station.kind == 'liveM3u') {
-      return station.codeFilePath != null &&
-          station.codeFilePath!.isNotEmpty;
+      return station.codeFilePath != null && station.codeFilePath!.isNotEmpty;
     }
     if (station.kind == 'livePlatform') {
       return (station.ext != null && station.ext!.isNotEmpty) ||
@@ -2316,16 +2335,14 @@ class SiteLibraryService {
       _stamp = null;
       await _assembleLiveSources();
       // 直播未组齐不写站表缓存：残站缓存会让后续冷启恒命中
-      // 快路、直播源永久缺席（同 load() 不落戳口径）。
-      if (_liveReady) {
+      // 快路、直播源永久缺席（同 load() 不落戳口径）。内置
+      // 抽齐即就绪，无直播行插件库照常写缓存不重装循环。
+      if (await _liveReadyAfterBuiltin()) {
         unawaited(
           _writeStationCache(dir, assetSha, validated.version, stations),
         );
       } else {
-        AppLog.w(
-          'site-library',
-          '直读装载直播源未组齐，不写站表缓存，下次重试',
-        );
+        AppLog.w('site-library', '直读装载直播源未组齐，不写站表缓存，下次重试');
       }
       unawaited(
         ImportFailureStore.clearIfScope(ImportFailureStore.scopeBundledLoad),
@@ -2396,7 +2413,7 @@ class SiteLibraryService {
               preloadedAsset: asset,
               preloadedAssetSha: assetSha,
             ) &&
-            _liveReady) {
+            await _liveReadyAfterBuiltin()) {
           return;
         }
         // 直读装出站但直播没组齐：清直读戳穿落全链重装，
@@ -2408,7 +2425,9 @@ class SiteLibraryService {
       final dbFile = File('${dir.path}/site_library.db');
       if (stamp == assetSha && await dbFile.exists()) {
         await load();
-        if (_imported && _stations.isNotEmpty && _liveReady) {
+        if (_imported &&
+            _stations.isNotEmpty &&
+            await _liveReadyAfterBuiltin()) {
           _bundledLoad = true;
           return;
         }
@@ -2442,7 +2461,7 @@ class SiteLibraryService {
             declared > 0 &&
             _imported &&
             _stations.length == declared &&
-            _liveReady;
+            await _liveReadyAfterBuiltin();
         if (verified) {
           _bundledLoad = true;
           await prefs.setString(_bundledAssetStampKey, assetSha);
@@ -2478,12 +2497,12 @@ class SiteLibraryService {
       // Dart 直读兜底（2026-11-30 治本）：同一份包内资产、
       // 同口径校验，只是绕开 SQL 引擎与盘上 .db。装成即落
       // 直读戳，后续冷启走上面的直读快路。
-      if (!_imported || _stations.isEmpty || !_liveReady) {
+      if (!_imported || _stations.isEmpty || !await _liveReadyAfterBuiltin()) {
         if (await _loadBundledDirect(
           preloadedAsset: asset,
           preloadedAssetSha: assetSha,
         )) {
-          if (_liveReady) {
+          if (await _liveReadyAfterBuiltin()) {
             await prefs.setString(_bundledDirectStampKey, assetSha);
           }
           return;

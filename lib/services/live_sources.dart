@@ -678,16 +678,44 @@ class LiveSources {
   /// 落盘清单损坏/缺失时下次进页自愈重抽。
   static List<LiveSource> assetBuiltin = <LiveSource>[];
 
+  /// 随包名单里直播行的总数（抽取时记下）：完整性以它为准，
+  /// 不以「非空」为准——抽出一部分就当就绪，缺的那几源在
+  /// 本会话再也补不回来（2026-12-14 导入合集后直播没了定根
+  /// 之一：残缺抽取被早期返回永久钉住）。
+  static int assetBuiltinExpected = 0;
+
+  /// 内置直播是否抽齐：名单总数已知且逐个都在。
+  static bool get assetBuiltinComplete =>
+      assetBuiltinExpected > 0 && assetBuiltin.length >= assetBuiltinExpected;
+
   static Future<void>? _ensureBuiltinFlight;
+  static DateTime? _lastBuiltinAttemptAt;
+
+  @visibleForTesting
+  static void resetBuiltinForTest() {
+    assetBuiltin = <LiveSource>[];
+    assetBuiltinExpected = 0;
+    _lastBuiltinAttemptAt = null;
+    _ensureBuiltinFlight = null;
+  }
 
   /// 直播源内置就绪：单飞抽取随包 26 源。失败不抛（原生两源
-  /// 仍可用），下次调用重试自愈。
+  /// 仍可用），下次调用重试自愈。抽齐才算就绪；残缺时下次
+  /// 调用重试（两次重试至少隔 30 秒，防永久残缺时每程重解
+  /// 11MB 资产拖慢直播页；全空时不节流，立即重试）。
   static Future<void> ensureBuiltinLoaded({
     Future<String> Function(String asset)? assetTextLoader,
     Future<List<int>> Function(String asset)? assetBytesLoader,
     Future<Directory> Function()? supportDirProvider,
   }) {
-    if (assetBuiltin.isNotEmpty) return Future.value();
+    if (assetBuiltinComplete) return Future.value();
+    final last = _lastBuiltinAttemptAt;
+    if (assetBuiltin.isNotEmpty &&
+        last != null &&
+        DateTime.now().difference(last) < const Duration(seconds: 30)) {
+      return Future.value();
+    }
+    _lastBuiltinAttemptAt = DateTime.now();
     return _ensureBuiltinFlight ??= _ensureBuiltinLoadedInner(
       assetTextLoader: assetTextLoader,
       assetBytesLoader: assetBytesLoader,
@@ -713,6 +741,7 @@ class LiveSources {
               Map<String, dynamic>.from(r),
       ];
       if (liveRows.isEmpty) return;
+      assetBuiltinExpected = liveRows.length;
       final support =
           await (supportDirProvider ?? getApplicationSupportDirectory)();
       final dir = Directory('${support.path}/live_builtin');
@@ -740,7 +769,10 @@ class LiveSources {
                 break;
               }
               if (src.protocol == LiveProtocol.list &&
-                  !await File(src.endpoint).exists()) {
+                  (!await File(src.endpoint).exists() ||
+                      await File(src.endpoint).length() == 0)) {
+                // 空文件（落盘中途被杀/导入撞写）不算抽好，
+                // 穿落慢路重抽，不拿空清单当内置源。
                 ok = false;
                 break;
               }
@@ -806,10 +838,15 @@ class LiveSources {
         }
       }
       if (sources.isEmpty) return;
-      await manifestFile.writeAsString(
-        jsonEncode({'sources': manifest}),
-        flush: true,
-      );
+      // 残缺抽取不写清单：清单是冷启快路的凭据，残缺清单
+      // 会让缺的源跨重启继续缺席。残缺结果先上屏可用，
+      // 下次 ensure（节流后）重试补齐。
+      if (sources.length >= liveRows.length) {
+        await manifestFile.writeAsString(
+          jsonEncode({'sources': manifest}),
+          flush: true,
+        );
+      }
       assetBuiltin = sources;
     } catch (_) {
       // 抽取失败不掀直播页；assetBuiltin 保持空，下次进页重试。

@@ -11,7 +11,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   tearDown(() {
-    LiveSources.assetBuiltin = [];
+    LiveSources.resetBuiltinForTest();
     LiveSources.sqlSources = [];
     LiveSubscriptionStore.instance.resetForTest();
   });
