@@ -177,7 +177,8 @@ test('不在群：不发注册 ID，claim 不消费 ID；退群 check 不发密�
   await handleRequest(hook({
     message: { text: '/reg', from: { id: 42 }, chat: { id: 42, type: 'private' } },
   }), env, leftDeps);
-  assert.match(sent.at(-1).payload.text, /不在鸿蒙群里/);
+  // 群外一律不回：一条 sendMessage 都不发。
+  assert.equal(sent.filter((s) => s.url.endsWith('/sendMessage')).length, 0);
   assert.equal(await env.TG_AUTH.get('regof:42'), null);
 
   // 已有注册 ID 但 claim 时不在群：回 not_member 且 ID 不消费。
@@ -220,7 +221,7 @@ test('按钮面板：/start 私聊直接发注册 ID+按钮，callback 查状态
     },
   }), env, deps);
   assert.ok(sent.some((s) => s.url.endsWith('/answerCallbackQuery')));
-  assert.match(sent.at(-1).payload.text, /鸿蒙群状态：在鸿蒙群内/);
+  assert.match(sent.filter((x) => x.url.endsWith('/sendMessage')).at(-1).payload.text, /鸿蒙群状态：在鸿蒙群内/);
 });
 
 test('/start panel 深链：回 web_app 面板按钮带身份（群按钮走此路）', async () => {
@@ -462,7 +463,7 @@ test('按钮注册流：面板按钮一键领取+自动复制，机器人按钮�
     callback_query: { id: 'cb2', data: 'reg',
       from: { id: 42 }, message: { chat: { id: 42, type: 'private' } } },
   }), env, deps);
-  assert.match(sent.at(-1).payload.text, /你的注册 ID：[A-Z2-9]{10}/);
+  assert.match(sent.filter((x) => x.url.endsWith('/sendMessage')).at(-1).payload.text, /你的注册 ID：[A-Z2-9]{10}/);
   // 群里点「直接注册」：码私发本人，群里只提示去私聊看、不带码防抢用。
   const sent2 = [];
   const deps2 = { fetch: makeFetch({ sent: sent2 }), now: () => 1_700_000_100 };
@@ -645,12 +646,11 @@ test('备选路：/start 不在群不发码、已绑定不重复发、额度满�
     message: { text: '/start', from: { id }, chat: { id, type: 'private' } },
   }), env, deps);
 
-  { // 不在群：提示进群，不发码。
+  { // 不在群：一律不回信息，不发码不提示。
     const { env } = await makeEnv();
     const sent = [];
     await start(env, { fetch: makeFetch({ memberStatus: 'left', sent }), now });
-    assert.match(sent.at(-1).payload.text, /不在鸿蒙群/);
-    assert.doesNotMatch(sent.at(-1).payload.text, /注册 ID：[A-Z2-9]{10}/);
+    assert.equal(sent.filter((s) => s.url.endsWith('/sendMessage')).length, 0);
   }
   { // 已绑定：显设备+换设备确认，不重复发码。
     const { env } = await makeEnv();
@@ -735,4 +735,46 @@ test('新机器人注册路：/bot2 回复走新 token、面板双 token 验签�
     req('/api/panel', { initData }), env, deps)).json();
   assert.equal(panel.ok, true);
   assert.equal(panel.user.id, 7);
+});
+
+test('群外不回：私聊/深链/旧按钮/群按钮全静默，在群照常回', async () => {
+  const now = () => 1_700_000_000;
+  const { env } = await makeEnv();
+  const sent = [];
+  const deps = { fetch: makeFetch({ memberStatus: 'left', sent }), now };
+  const priv = (text) => hook({
+    message: { text, from: { id: 42 }, chat: { id: 42, type: 'private' } },
+  });
+  // 搜索联系机器人私聊发注册/任意命令：一律不回。
+  for (const text of ['/start', '/reg', '注册', '你好', '/help', '/status',
+    '/download', '/panel', '/mydev', '/start panel',
+    '/start dev_0123456789abcdef0123']) {
+    const res = await handleRequest(priv(text), env, deps);
+    assert.equal(res.status, 200);
+  }
+  // 私聊旧按钮 callback：不回、连 answerCallbackQuery 都不发。
+  await handleRequest(hook({
+    callback_query: {
+      id: 'cb-out', data: 'reg',
+      from: { id: 42 }, message: { chat: { id: 42, type: 'private' } },
+    },
+  }), env, deps);
+  // 别群里点按钮（不在鸿蒙群）：群里私聊都不回。
+  await handleRequest(hook({
+    callback_query: {
+      id: 'cb-out2', data: 'reg',
+      from: { id: 42 },
+      message: { chat: { id: -100999, type: 'supergroup' } },
+    },
+  }), env, deps);
+  assert.equal(
+    sent.filter((s) => s.url.endsWith('/sendMessage') ||
+      s.url.endsWith('/answerCallbackQuery')).length, 0,
+    '群外一条信息都不回');
+  assert.equal(await env.TG_AUTH.get('regof:42'), null, '群外不发码');
+  // 在群照常回：/start 发注册 ID。
+  const sent2 = [];
+  await handleRequest(priv('/start'), env,
+    { fetch: makeFetch({ memberStatus: 'member', sent: sent2 }), now });
+  assert.match(sent2.at(-1).payload.text, /注册 ID：[A-Z2-9]{10}/);
 });

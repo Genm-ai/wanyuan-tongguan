@@ -773,11 +773,12 @@ async function botReply(env, fetchImpl, chatId, text, withPanel = true) {
 /// panel、/start dev_、私聊任意消息、群里点「直接注册」全走这里，
 /// 面板只作展示/下载。未过期码复用同一串省 KV 写；额度满明示
 /// 明早 8 点恢复，不再静默/假装忙。
-async function directRegReply(env, fetchImpl, now, tgId, { rebind = false } = {}) {
+async function directRegReply(env, fetchImpl, now, tgId,
+  { rebind = false, member = null } = {}) {
   let issued;
   try {
     issued = await issueRegId(env, tgId, fetchImpl, now,
-      { rebind, reuse: !rebind });
+      { rebind, reuse: !rebind, member });
   } catch (_) {
     return {
       kind: 'quota',
@@ -819,6 +820,14 @@ async function directRegReply(env, fetchImpl, now, tgId, { rebind = false } = {}
 }
 
 async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
+  // 2026-12-13 用户令「不在鸿蒙群里通过搜索联系方式和机器人发注册
+  // 一律不回信息」：机器人只回确认在鸿蒙群内的人。群外私聊/搜索
+  // 联系/点旧按钮一律静默（不发邀请链接、不提示进群、不回任何
+  // 信息）；查不到在群状态同样不回，稍后再发。返回是否回了话，
+  // callback 据此决定要不要 answerCallbackQuery。
+  const member = await checkMember(env, tgId, fetchImpl,
+    { cachePositive: true });
+  if (!member.ok || !member.inGroup) return false;
   // 群里点按钮：注册 ID 等个人信息一律私发本人，绝不发群里防抢用；
   // 群里只回一句去私聊看的提示（不带码）。
   const originChat = chatId;
@@ -826,7 +835,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
   if (fromGroup) chatId = tgId;
   if (action === 'reg' || action === 'reg_confirm') {
     const reply = await directRegReply(env, fetchImpl, now, tgId,
-      { rebind: action === 'reg_confirm' });
+      { rebind: action === 'reg_confirm', member });
     if (reply.kind === 'already_bound') {
       // 一次性注册：已绑定不常驻发码，换设备须二次确认。
       await tgApi(env, 'sendMessage', {
@@ -845,14 +854,13 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
         }, fetchImpl);
       }
     }
-    return;
+    return true;
   }
   if (action === 'reg_cancel') {
     await botReply(env, fetchImpl, chatId, '好，保持现在的绑定不变。');
-    return;
+    return true;
   }
   if (action === 'status') {
-    const member = await checkMember(env, tgId, fetchImpl);
     const boundRaw = await safeGet(env, `tg:${tgId}`);
     const lines = [
       `TG ID：${tgId}`,
@@ -860,11 +868,11 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
       `绑定状态：${boundRaw ? '已绑定一台设备' : '还没绑定'}`,
     ];
     await botReply(env, fetchImpl, chatId, lines.join('\n'));
-    return;
+    return true;
   }
   if (action === 'help') {
     await botReply(env, fetchImpl, chatId, HELP_TEXT);
-    return;
+    return true;
   }
   if (action === 'mydev') {
     const boundRaw = await safeGet(env, `tg:${tgId}`);
@@ -883,7 +891,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
         `最近验证：${fmt(rec.last_seen ?? rec.bound_at)}（UTC）\n` +
         '一号一设备：换手机走「换设备重新绑定」，旧设备凭证作废。');
     }
-    return;
+    return true;
   }
   if (action === 'download') {
     const rel = await latestRelease(env, fetchImpl, now);
@@ -893,23 +901,24 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
     if (rel.sha256) lines.push(`SHA-256：${rel.sha256}`);
     lines.push(`发布页：${rel.page_url}`);
     await botReply(env, fetchImpl, chatId, lines.join('\n'));
-    return;
+    return true;
   }
   if (action === 'panel') {
     await botReply(env, fetchImpl, chatId,
       '点下面「打开鸿蒙视界面板」进面板：我的绑定 / 站点大厅 / 软件下载。');
-    return;
+    return true;
   }
   if (action === 'channel') {
     await botReply(env, fetchImpl, chatId,
       '鸿蒙群鉴权：在鸿蒙群内即可，无需关注频道；不在群点「进鸿蒙群」，再回来点「直接注册」。');
-    return;
+    return true;
   }
   // /start 与面板入口：欢迎语 + 按钮面板。
   await botReply(env, fetchImpl, chatId,
     '欢迎使用鸿蒙视界鉴权机器人（鸿蒙群鉴权）。\n' +
     '点「直接注册」：在鸿蒙群内直接发注册 ID，回软件填好验证即可；不在群先点「进鸿蒙群」；' +
     '点「打开鸿蒙视界面板」看绑定状态、站点大厅和最新版下载。');
+  return true;
 }
 
 // 额度满/存储异常兜底：KV 写超免费额度时 put 抛错，此前整接口
@@ -1197,11 +1206,15 @@ async function handleRequestInner(request, env, deps = {}) {
     const benv = scopedBotEnv(env, isSecond);
     const callback = body.callback_query;
     if (callback?.from?.id && callback?.message?.chat?.id) {
-      await tgApi(benv, 'answerCallbackQuery',
-        { callback_query_id: callback.id }, fetchImpl);
-      await handleBotAction(benv, fetchImpl, now,
+      // 群外点旧按钮一律不回（连 answerCallbackQuery 都不发）；
+      // 在群回了话再 answer 停转圈。
+      const replied = await handleBotAction(benv, fetchImpl, now,
         String(callback.data ?? 'start'),
         callback.from.id, callback.message.chat.id);
+      if (replied) {
+        await tgApi(benv, 'answerCallbackQuery',
+          { callback_query_id: callback.id }, fetchImpl);
+      }
       return json({ ok: true });
     }
     // 退群立即失效：chat_member 更新（须 webhook allowed_updates
@@ -1258,7 +1271,11 @@ async function handleRequestInner(request, env, deps = {}) {
         // 「没拿到 TG 身份」，一律不走 startapp。
         // 备选路：同一条私聊直接附注册 ID，面板没身份也能注册，
         // 面板只作展示/下载，不再是注册必经之路。
+        // 群外一律不回：不在群/查不到直接静默，连面板按钮都不发。
         const reply = await directRegReply(benv, fetchImpl, now, tgId);
+        if (reply.kind === 'not_member' || reply.kind === 'lookup_failed') {
+          return json({ ok: true });
+        }
         await tgApi(benv, 'sendMessage', {
           chat_id: chatId,
           text: reply.text + '\n\n点下面「打开鸿蒙视界面板」看绑定状态和下载'
@@ -1275,6 +1292,9 @@ async function handleRequestInner(request, env, deps = {}) {
       const autoDevice = /^dev_([A-Za-z0-9_-]{16,128})$/.exec(payloadArg);
       if (autoDevice) {
         const reply = await directRegReply(benv, fetchImpl, now, tgId);
+        if (reply.kind === 'not_member' || reply.kind === 'lookup_failed') {
+          return json({ ok: true });
+        }
         await tgApi(benv, 'sendMessage', {
           chat_id: chatId,
           text: '点下面「打开面板并自动绑定」，新设备就绑好了（在鸿蒙群内即可），'
