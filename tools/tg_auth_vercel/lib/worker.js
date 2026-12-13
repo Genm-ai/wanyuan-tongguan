@@ -12,11 +12,16 @@
 //
 // 密钥只放 Worker secret，绝不进仓、绝不进包：
 //   BOT_TOKEN / SOURCE_KEY / SIGNING_KEY_JWK / WEBHOOK_SECRET
+// 新机器人注册路（2026-12-13 用户令「使用另一个机器人做新的注册」，
+// 旧机器人面板残留旧按钮恒 1027）：BOT_TOKEN_2 / BOT_USERNAME_2 /
+// WEBHOOK_SECRET_2 可选，配了才启用 /bot2；与旧机器人共用同一
+// 存储/绑定/预设池，initData 双 token 验签，查群双机器人互备。
 //
 // 接口：
 //   POST /bind/claim {device_id, reg_id} → {in_group, credential?, source_key?}
 //   POST /check      {device_id}         → {in_group, credential?, source_key?}
 //   POST /bot        Telegram webhook（secret 头校验；消息+callback_query）
+//   POST /bot2       新机器人 webhook（同上，回复走新机器人）
 //   GET  /panel      Mini App 面板页（鸿蒙视界面板）
 //   POST /api/panel  {initData}          → 面板数据（initData HMAC 验签）
 //   POST /api/reg    {initData}          → 面板内要注册 ID
@@ -66,6 +71,25 @@ const DEFAULT_PANEL_URL = 'https://hongmeng-tg-auth.vercel.app/panel';
 function panelUrlOf(env) {
   const u = (env && env.PANEL_URL) || '';
   return u && !u.includes('tgauth.ystv.top') ? u : DEFAULT_PANEL_URL;
+}
+// 双机器人：旧 @minsaav_bot + 新机器人（BOT_TOKEN_2，待用户
+// BotFather 建好给 token 后配 env 启用）。面板 initData 是按
+// 打开它的那个机器人 token 签的，验签必须两个都试；回复/查群
+// 走收到消息的那个机器人，查群失败再换另一个互备（新机器人
+// 还没进鸿蒙群时旧机器人仍能查，不挡注册）。
+function botTokensOf(env) {
+  return [...new Set([env?.BOT_TOKEN, env?.BOT_TOKEN_2].filter(Boolean))];
+}
+function botUsernameOf(env) {
+  return String(env?.BOT_USERNAME || 'minsaav_bot').replace(/^@/, '');
+}
+function scopedBotEnv(env, isSecond) {
+  if (isSecond) {
+    return { ...env, BOT_TOKEN: env.BOT_TOKEN_2,
+      BOT_USERNAME: env.BOT_USERNAME_2 || env.BOT_USERNAME,
+      BOT_TOKEN_ALT: env.BOT_TOKEN };
+  }
+  return { ...env, BOT_TOKEN_ALT: env.BOT_TOKEN_2 };
 }
 const DEFAULT_GROUP_URL = 'https://t.me/+KcwQEM-7SqA0M2Rl'; // 鸿蒙群邀请链接
 const DEFAULT_RELEASE_REPO = 'hoyittvggfh45/wanyuan-tongguan';
@@ -225,6 +249,19 @@ async function checkMember(env, tgId, fetchImpl, { cachePositive = false } = {})
   if (!res.ok) {
     res = await tgApi(
       env,
+      'getChatMember',
+      { chat_id: chatId, user_id: tgId },
+      fetchImpl,
+    );
+  }
+  // 双机器人互备：本机器人查不到（还没进群/被移出）换另一个查，
+  // 任一查到即认；两个都查不到才 lookup_failed。
+  const altToken = env.BOT_TOKEN_ALT ||
+    (env.BOT_TOKEN_2 && env.BOT_TOKEN_2 !== env.BOT_TOKEN
+      ? env.BOT_TOKEN_2 : null);
+  if (!res.ok && altToken && altToken !== env.BOT_TOKEN) {
+    res = await tgApi(
+      { ...env, BOT_TOKEN: altToken },
       'getChatMember',
       { chat_id: chatId, user_id: tgId },
       fetchImpl,
@@ -786,8 +823,8 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
         await tgApi(env, 'sendMessage', {
           chat_id: originChat,
           text: sent?.ok
-            ? '注册 ID 已私发给你，打开与 @minsaav_bot 的私聊查看（10 分钟内有效）。'
-            : '注册 ID 私发不到你：先私聊 @minsaav_bot 点「开始」，再回群里点「直接注册」。',
+            ? `注册 ID 已私发给你，打开与 @${botUsernameOf(env)} 的私聊查看（10 分钟内有效）。`
+            : `注册 ID 私发不到你：先私聊 @${botUsernameOf(env)} 点「开始」，再回群里点「直接注册」。`,
         }, fetchImpl);
       }
     }
@@ -867,7 +904,7 @@ export async function handleRequest(request, env, deps = {}) {
     return await handleRequestInner(request, env, deps);
   } catch (_) {
     const url = new URL(request.url);
-    if (url.pathname === '/bot') return json({ ok: true });
+    if (url.pathname === '/bot' || url.pathname === '/bot2') return json({ ok: true });
     if (url.pathname === '/api/panel' || url.pathname === '/api/reg') {
       return json({ ok: false, reason: 'quota_exceeded' });
     }
@@ -1035,8 +1072,15 @@ async function handleRequestInner(request, env, deps = {}) {
   }
 
   if (url.pathname === '/api/panel' || url.pathname === '/api/reg') {
-    const { user, reason: idReason } =
-      await verifyInitDataDetailed(body.initData, env.BOT_TOKEN, now());
+    // 双机器人验签：面板从哪个机器人打开就按哪个 token 签，
+    // 旧/新 token 逐个试，任一验通即认（伪造全路拒）。
+    let user = null;
+    let idReason = 'empty';
+    for (const token of botTokensOf(env)) {
+      const r = await verifyInitDataDetailed(body.initData, token, now());
+      if (r.user) { user = r.user; idReason = r.reason; break; }
+      idReason = r.reason;
+    }
     if (!user) {
       return json({ ok: false, error: 'bad_init_data', reason: idReason }, 403);
     }
@@ -1119,16 +1163,26 @@ async function handleRequestInner(request, env, deps = {}) {
     });
   }
 
-  if (url.pathname === '/bot') {
+  if (url.pathname === '/bot' || url.pathname === '/bot2') {
+    const isSecond = url.pathname === '/bot2';
+    if (isSecond && !env.BOT_TOKEN_2) {
+      return json({ error: 'bot2_not_configured' }, 503);
+    }
     // webhook 密钥头：setWebhook 时设 secret_token，防伪造更新。
-    if (request.headers.get('x-telegram-bot-api-secret-token') !== env.WEBHOOK_SECRET) {
+    // 新机器人可用独立 WEBHOOK_SECRET_2，未配则与旧机器人同 secret。
+    const hookSecret = isSecond
+      ? (env.WEBHOOK_SECRET_2 || env.WEBHOOK_SECRET)
+      : env.WEBHOOK_SECRET;
+    if (request.headers.get('x-telegram-bot-api-secret-token') !== hookSecret) {
       return json({ error: 'forbidden' }, 403);
     }
+    // 回复走收到消息的机器人；存储/绑定/预设池与旧机器人共用。
+    const benv = scopedBotEnv(env, isSecond);
     const callback = body.callback_query;
     if (callback?.from?.id && callback?.message?.chat?.id) {
-      await tgApi(env, 'answerCallbackQuery',
+      await tgApi(benv, 'answerCallbackQuery',
         { callback_query_id: callback.id }, fetchImpl);
-      await handleBotAction(env, fetchImpl, now,
+      await handleBotAction(benv, fetchImpl, now,
         String(callback.data ?? 'start'),
         callback.from.id, callback.message.chat.id);
       return json({ ok: true });
@@ -1136,17 +1190,17 @@ async function handleRequestInner(request, env, deps = {}) {
     // 退群立即失效：chat_member 更新（须 webhook allowed_updates
     // 含 chat_member、机器人为群管理员）或群消息 left_chat_member，
     // 一旦确认退出鸿蒙群立即删绑定，凭证作废不能续期。
-    const knownChatId = await groupChatId(env);
+    const knownChatId = await groupChatId(benv);
     const cm = body.chat_member;
     if (cm?.chat?.id && cm?.new_chat_member?.user?.id &&
         String(cm.chat.id) === String(knownChatId) &&
         !isInChat(cm.new_chat_member)) {
-      await unbindTg(env, cm.new_chat_member.user.id);
+      await unbindTg(benv, cm.new_chat_member.user.id);
       return json({ ok: true, left: cm.new_chat_member.user.id });
     }
     const leftUser = body.message?.left_chat_member;
     if (leftUser?.id && String(body.message.chat?.id) === String(knownChatId)) {
-      await unbindTg(env, leftUser.id);
+      await unbindTg(benv, leftUser.id);
       return json({ ok: true, left: leftUser.id });
     }
     // 自动识别鸿蒙群号：机器人进群（my_chat_member）或群里有消息，
@@ -1159,8 +1213,8 @@ async function handleRequestInner(request, env, deps = {}) {
       // 是写额度爆掉的主因之一（免费版写仅 1000/日）。
       if (String(discovered) !== String(knownChatId)) {
         try {
-          await env.TG_AUTH.put('config:chat_id', String(discovered));
-          groupIdCache.set(env.TG_AUTH,
+          await benv.TG_AUTH.put('config:chat_id', String(discovered));
+          groupIdCache.set(benv.TG_AUTH,
             { value: String(discovered), at: Date.now() });
         } catch (_) {}
       }
@@ -1187,15 +1241,15 @@ async function handleRequestInner(request, env, deps = {}) {
         // 「没拿到 TG 身份」，一律不走 startapp。
         // 备选路：同一条私聊直接附注册 ID，面板没身份也能注册，
         // 面板只作展示/下载，不再是注册必经之路。
-        const reply = await directRegReply(env, fetchImpl, now, tgId);
-        await tgApi(env, 'sendMessage', {
+        const reply = await directRegReply(benv, fetchImpl, now, tgId);
+        await tgApi(benv, 'sendMessage', {
           chat_id: chatId,
           text: reply.text + '\n\n点下面「打开鸿蒙视界面板」看绑定状态和下载'
             + '（也可以点聊天底部菜单按钮打开）。',
           reply_markup: {
             inline_keyboard: [[{
               text: '打开鸿蒙视界面板',
-              web_app: { url: panelUrlOf(env) },
+              web_app: { url: panelUrlOf(benv) },
             }]],
           },
         }, fetchImpl);
@@ -1203,8 +1257,8 @@ async function handleRequestInner(request, env, deps = {}) {
       }
       const autoDevice = /^dev_([A-Za-z0-9_-]{16,128})$/.exec(payloadArg);
       if (autoDevice) {
-        const reply = await directRegReply(env, fetchImpl, now, tgId);
-        await tgApi(env, 'sendMessage', {
+        const reply = await directRegReply(benv, fetchImpl, now, tgId);
+        await tgApi(benv, 'sendMessage', {
           chat_id: chatId,
           text: '点下面「打开面板并自动绑定」，新设备就绑好了（在鸿蒙群内即可），'
             + '回软件几秒后自动解锁，不用复制注册 ID。\n'
@@ -1213,7 +1267,7 @@ async function handleRequestInner(request, env, deps = {}) {
           reply_markup: {
             inline_keyboard: [[{
               text: '打开面板并自动绑定',
-              web_app: { url: `${panelUrlOf(env)}?startapp=dev_${autoDevice[1]}` },
+              web_app: { url: `${panelUrlOf(benv)}?startapp=dev_${autoDevice[1]}` },
             }]],
           },
         }, fetchImpl);
@@ -1221,22 +1275,22 @@ async function handleRequestInner(request, env, deps = {}) {
       }
       // /start 私聊直接发注册 ID（查鸿蒙群成员），不依赖面板身份；
       // 已绑定显设备+换设备确认，不在群提示进群，额度满明示。
-      await handleBotAction(env, fetchImpl, now, 'reg', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'reg', tgId, chatId);
     } else if (command === '/panel' || text === '面板') {
-      await handleBotAction(env, fetchImpl, now, 'panel', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'panel', tgId, chatId);
     } else if (command === '/mydev' || text.includes('设备')) {
-      await handleBotAction(env, fetchImpl, now, 'mydev', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'mydev', tgId, chatId);
     } else if (command === '/download' || text.includes('下载')) {
-      await handleBotAction(env, fetchImpl, now, 'download', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'download', tgId, chatId);
     } else if (command === '/reg' || text.includes('注册')) {
-      await handleBotAction(env, fetchImpl, now, 'reg', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'reg', tgId, chatId);
     } else if (command === '/status' || text.includes('状态')) {
-      await handleBotAction(env, fetchImpl, now, 'status', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'status', tgId, chatId);
     } else if (command === '/help' || text.includes('说明') || text.includes('帮助')) {
-      await handleBotAction(env, fetchImpl, now, 'help', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'help', tgId, chatId);
     } else {
       // 私聊任意消息：查鸿蒙群成员 → 发注册 ID（用户令流程）。
-      await handleBotAction(env, fetchImpl, now, 'reg', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'reg', tgId, chatId);
     }
     return json({ ok: true });
   }

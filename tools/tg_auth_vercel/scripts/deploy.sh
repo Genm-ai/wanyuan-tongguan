@@ -11,8 +11,10 @@
 # 可选 env：
 #   PANEL_URL（默认 https://hongmeng-tg-auth.vercel.app/panel 直达，
 #              CF 额度满时 tgauth 面板 1027，不许指 CF）
-#   AUTH_BASE_URL（webhook 目标，默认 https://tgauth.ystv.top；
-#                  没迁域名时填 https://<项目>.vercel.app）
+#   AUTH_BASE_URL（webhook 目标，默认 Vercel 直达；指 CF 的
+#                  tgauth 额度满时面板/webhook 全 1027，不许再指）
+#   BOT_TOKEN_2 BOT_USERNAME_2 WEBHOOK_SECRET_2（可选，新机器人
+#                  注册路：配了就一并设 /bot2 webhook+菜单按钮）
 #   CHAT_ID RELEASE_REPO CHANNEL_URL SITES_JSON（同 CF 版 vars）
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -29,15 +31,16 @@ if [ -z "${UPSTASH_REDIS_REST_URL:-}" ] && [ -z "${KV_REST_API_URL:-}" ]; then
   exit 1
 fi
 
-AUTH_BASE_URL="${AUTH_BASE_URL:-https://tgauth.ystv.top}"
+AUTH_BASE_URL="${AUTH_BASE_URL:-https://hongmeng-tg-auth.vercel.app}"
 export PANEL_URL="${PANEL_URL:-https://hongmeng-tg-auth.vercel.app/panel}"
-export CHAT_ID="${CHAT_ID:--1004456248152}"
+export CHAT_ID="${CHAT_ID:--1003922090397}"
 export RELEASE_REPO="${RELEASE_REPO:-hoyittvggfh45/wanyuan-tongguan}"
 export CHANNEL_URL="${CHANNEL_URL:-https://t.me/+KcwQEM-7SqA0M2Rl}"
 
 VC="npx --yes vercel@latest"
 $VC link --yes --token "$VERCEL_TOKEN"
-for v in BOT_TOKEN SOURCE_KEY SIGNING_KEY_JWK WEBHOOK_SECRET \
+for v in BOT_TOKEN BOT_TOKEN_2 BOT_USERNAME BOT_USERNAME_2 \
+         SOURCE_KEY SIGNING_KEY_JWK WEBHOOK_SECRET WEBHOOK_SECRET_2 \
          UPSTASH_REDIS_REST_URL UPSTASH_REDIS_REST_TOKEN \
          KV_REST_API_URL KV_REST_API_TOKEN \
          PANEL_URL CHAT_ID RELEASE_REPO CHANNEL_URL SITES_JSON; do
@@ -59,5 +62,19 @@ curl -fsS "https://api.telegram.org/bot${BOT_TOKEN}/setChatMenuButton" \
   -H 'content-type: application/json' \
   -d "{\"menu_button\":{\"type\":\"web_app\",\"text\":\"鸿蒙视界面板\",\"web_app\":{\"url\":\"$PANEL_URL\"}}}"
 echo
+# 新机器人（可选）：webhook 指 /bot2、菜单按钮同指 Vercel 面板，
+# 与旧机器人共用存储/绑定/预设池；还须把新机器人拉进鸿蒙群设
+# 管理员（退群事件靠它，查群有旧机器人互备不挡注册）。
+if [ -n "${BOT_TOKEN_2:-}" ]; then
+  curl -fsS "https://api.telegram.org/bot${BOT_TOKEN_2}/setWebhook" \
+    -H 'content-type: application/json' \
+    -d "{\"url\":\"$AUTH_BASE_URL/bot2\",\"secret_token\":\"${WEBHOOK_SECRET_2:-$WEBHOOK_SECRET}\",\"allowed_updates\":[\"message\",\"callback_query\",\"my_chat_member\",\"chat_member\"]}"
+  echo
+  curl -fsS "https://api.telegram.org/bot${BOT_TOKEN_2}/setChatMenuButton" \
+    -H 'content-type: application/json' \
+    -d "{\"menu_button\":{\"type\":\"web_app\",\"text\":\"鸿蒙视界面板\",\"web_app\":{\"url\":\"$PANEL_URL\"}}}"
+  echo
+  echo "新机器人 webhook -> $AUTH_BASE_URL/bot2（记得拉进鸿蒙群设管理员）"
+fi
 echo "完成：webhook -> $AUTH_BASE_URL/bot，面板 $PANEL_URL"
-echo "回滚：把 webhook 指回 https://tgauth.ystv.top/bot（CF 版）即可，数据见 migrate_kv.mjs"
+echo "回滚：webhook 指回 CF 版即可（额度恢复后），数据见 migrate_kv.mjs"

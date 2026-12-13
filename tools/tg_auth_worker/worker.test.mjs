@@ -699,3 +699,40 @@ test('面板身份诊断：hash 优先解析、CDN 异步、诊断行、不缓�
     req('/api/panel', { initData: '' }), env, { now: () => 1_700_000_000 })).json();
   assert.equal(bad.reason, 'empty');
 });
+
+test('新机器人注册路：/bot2 回复走新 token、面板双 token 验签、未配 503', async () => {
+  const { env } = await makeEnv();
+  const now = () => 1_700_000_000;
+  // 未配 BOT_TOKEN_2：/bot2 明示未配置，不冒充旧机器人。
+  const unconf = await handleRequest(
+    req('/bot2', { message: { text: '/start', from: { id: 7 }, chat: { id: 7, type: 'private' } } },
+      { 'x-telegram-bot-api-secret-token': 'hook-secret' }),
+    env, { fetch: makeFetch({}), now });
+  assert.equal(unconf.status, 503);
+
+  env.BOT_TOKEN_2 = '999:new-bot-token';
+  env.BOT_USERNAME_2 = 'hongmeng_new_bot';
+  env.WEBHOOK_SECRET_2 = 'hook-secret-2';
+  const sent = [];
+  const deps = { fetch: makeFetch({ sent }), now };
+  // 旧 secret 打 /bot2 被拒。
+  const forged = await handleRequest(
+    req('/bot2', { message: { text: '/start', from: { id: 7 }, chat: { id: 7, type: 'private' } } },
+      { 'x-telegram-bot-api-secret-token': 'hook-secret' }), env, deps);
+  assert.equal(forged.status, 403);
+  // 新机器人 /start：查群+发码回复全走新 token，共用同一存储。
+  const ok = await handleRequest(
+    req('/bot2', { message: { text: '/start', from: { id: 7 }, chat: { id: 7, type: 'private' } } },
+      { 'x-telegram-bot-api-secret-token': 'hook-secret-2' }), env, deps);
+  assert.equal(ok.status, 200);
+  assert.ok(sent.length > 0 && sent.every((s) => s.url.includes('bot999:new-bot-token/')),
+    '回复走新机器人 token');
+  assert.match(sent.at(-1).payload.text, /注册 ID：[A-Z2-9]{10}/);
+  // 面板 initData 按新机器人 token 签也能验通（双 token 验签）。
+  const initData = await makeInitData('999:new-bot-token',
+    { id: 7, first_name: '新' }, now());
+  const panel = await (await handleRequest(
+    req('/api/panel', { initData }), env, deps)).json();
+  assert.equal(panel.ok, true);
+  assert.equal(panel.user.id, 7);
+});

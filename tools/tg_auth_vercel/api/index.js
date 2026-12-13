@@ -15,9 +15,13 @@ export function buildEnv(env = process.env) {
   return {
     TG_AUTH: kvSingleton,
     BOT_TOKEN: env.BOT_TOKEN,
+    BOT_TOKEN_2: env.BOT_TOKEN_2,
+    BOT_USERNAME: env.BOT_USERNAME,
+    BOT_USERNAME_2: env.BOT_USERNAME_2,
     SOURCE_KEY: env.SOURCE_KEY,
     SIGNING_KEY_JWK: env.SIGNING_KEY_JWK,
     WEBHOOK_SECRET: env.WEBHOOK_SECRET,
+    WEBHOOK_SECRET_2: env.WEBHOOK_SECRET_2,
     CHAT_ID: env.CHAT_ID,
     PANEL_URL: env.PANEL_URL,
     RELEASE_REPO: env.RELEASE_REPO,
