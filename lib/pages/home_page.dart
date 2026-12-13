@@ -30,6 +30,7 @@ import '../services/home_continue_preferences.dart';
 import '../services/home_page_affinity.dart';
 import '../services/library_store.dart';
 import '../services/reading_zone_sites.dart';
+import '../services/section_refresh_gate.dart';
 import '../services/video_category_tags.dart';
 import '../services/zone_source_gate.dart';
 import '../widgets/home/drama_site_grid.dart';
@@ -206,11 +207,33 @@ class _HomePageState extends ConsumerState<HomePage> {
     }
     if (_engineCategoriesSiteId == siteId) return;
     _engineCategoriesSiteId = siteId;
+    // 分类条按站 24 小时缓存（2026-12-14 用户令）：24 小时内切回
+    // 该站直接出落盘分类，不现拉；满 24 小时才真拉重新计时。
+    final cateKey = SectionRefreshGate.categoriesKey(
+      scope: 'drama',
+      siteId: siteId,
+    );
+    final cachedCate = await SectionRefreshGate.instance.freshCategories(
+      cateKey,
+    );
+    if (!mounted || _dramaSiteId != siteId) return;
+    if (cachedCate != null) {
+      setState(() {
+        _engineCategories = cachedCate;
+        _dramaCategoryId = cachedCate.first.id;
+      });
+      return;
+    }
     try {
       final client = await SourceRegistry.instance.clientFor(siteId);
       if (!mounted || _dramaSiteId != siteId || client == null) return;
       final categories = await client.categories();
       if (!mounted || _dramaSiteId != siteId) return;
+      if (categories.isNotEmpty) {
+        unawaited(
+          SectionRefreshGate.instance.saveCategories(cateKey, categories),
+        );
+      }
       setState(() {
         _engineCategories = categories;
         _dramaCategoryId = categories.first.id;
@@ -289,7 +312,22 @@ class _HomePageState extends ConsumerState<HomePage> {
     if (_novelCategories != null || _loadingNovelCategories) return;
     _loadingNovelCategories = true;
     try {
-      final categories = await loadCoreNovelCategories();
+      // 合并分类条 24 小时缓存（2026-12-14 用户令）：命中不现拉
+      // 各核心站分类，满 24 小时才真拉重新计时。
+      const mergedKey = 'cate:novel-merged';
+      var categories = await SectionRefreshGate.instance
+          .freshMergedNovelCategories(mergedKey);
+      if (categories == null) {
+        categories = await loadCoreNovelCategories();
+        if (categories.isNotEmpty) {
+          unawaited(
+            SectionRefreshGate.instance.saveMergedNovelCategories(
+              mergedKey,
+              categories,
+            ),
+          );
+        }
+      }
       if (!mounted) return;
       setState(() {
         _novelCategories = categories;
@@ -424,10 +462,17 @@ class _HomePageState extends ConsumerState<HomePage> {
         _comicSiteCategoriesSiteId = siteId;
     }
     List<DramaSiteCategory>? categories;
+    // 分类条按源 24 小时缓存（2026-12-14 用户令），同影视 / 短剧。
+    final cateKey = SectionRefreshGate.categoriesKey(
+      scope: 'reading-${zone.name}',
+      siteId: siteId,
+    );
+    categories = await SectionRefreshGate.instance.freshCategories(cateKey);
     try {
-      final client =
-          readingSiteContentClient(siteId) ??
-          await SourceRegistry.instance.clientFor(siteId);
+      final client = categories != null
+          ? null
+          : readingSiteContentClient(siteId) ??
+                await SourceRegistry.instance.clientFor(siteId);
       if (client != null) {
         final fetched = await client.categories();
         // 只拿「真有分类」的返回覆盖登记分类：客户端只回一颗「全部」
@@ -436,7 +481,12 @@ class _HomePageState extends ConsumerState<HomePage> {
         final real = fetched.where(
           (c) => c.id != 'all' || c.displayName.trim() != '全部',
         );
-        if (real.isNotEmpty) categories = fetched;
+        if (real.isNotEmpty) {
+          categories = fetched;
+          unawaited(
+            SectionRefreshGate.instance.saveCategories(cateKey, fetched),
+          );
+        }
       }
     } catch (_) {}
     if (!mounted || _readingSiteIdOf(zone) != siteId) return;
@@ -838,15 +888,33 @@ class _HomePageState extends ConsumerState<HomePage> {
     if (allDramaSites.any((site) => site.id == siteId)) {
       categories = dramaSiteById(siteId).categories;
     }
-    try {
-      final client =
-          dramaSiteContentClient(siteId) ??
-          await SourceRegistry.instance.clientFor(siteId);
-      if (client != null) {
-        final fetched = await client.categories();
-        if (fetched.isNotEmpty) categories = fetched;
-      }
-    } catch (_) {}
+    // 分类条按站 24 小时缓存（2026-12-14 用户令）：命中直接用
+    // 落盘分类，不现拉；没命中真拉后落盘重新计时。
+    final cateKey = SectionRefreshGate.categoriesKey(
+      scope: 'film',
+      siteId: siteId,
+    );
+    final cachedCate = await SectionRefreshGate.instance.freshCategories(
+      cateKey,
+    );
+    if (cachedCate != null) {
+      categories = cachedCate;
+    } else {
+      try {
+        final client =
+            dramaSiteContentClient(siteId) ??
+            await SourceRegistry.instance.clientFor(siteId);
+        if (client != null) {
+          final fetched = await client.categories();
+          if (fetched.isNotEmpty) {
+            categories = fetched;
+            unawaited(
+              SectionRefreshGate.instance.saveCategories(cateKey, fetched),
+            );
+          }
+        }
+      } catch (_) {}
+    }
     if (!mounted || _filmSiteId != siteId) return;
     final usable = (categories ?? const <DramaSiteCategory>[])
         .where((c) => c.id.isNotEmpty)
@@ -2016,6 +2084,8 @@ class _HomePageState extends ConsumerState<HomePage> {
           siteId: _dramaSiteId,
           categoryId: _dramaCategoryId,
           gridWidth: gridWidth,
+          // 短剧区按站 24 小时缓存（2026-12-14 用户令）。
+          sectionCacheScope: 'drama',
         ),
         _bottomSpacer(context),
       ];
@@ -2051,6 +2121,8 @@ class _HomePageState extends ConsumerState<HomePage> {
           siteId: filmSiteId,
           categoryId: _filmCategoryId,
           gridWidth: gridWidth,
+          // 影视区按站 24 小时缓存（2026-12-14 用户令）。
+          sectionCacheScope: 'film',
         ),
         _bottomSpacer(context),
       ];

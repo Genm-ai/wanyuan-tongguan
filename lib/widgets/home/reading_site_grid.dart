@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../pages/home_provider.dart' show coreReadingRecommendItem;
 import '../../services/drama_site_content.dart';
 import '../../services/drama_site_play.dart';
+import '../../services/section_refresh_gate.dart';
 import '../../services/source_registry.dart';
 import '../../services/zone_source_gate.dart';
 import '../series_detail/moyi_detail_theme.dart';
@@ -87,7 +88,16 @@ class _ReadingSiteGridState extends State<ReadingSiteGrid> {
     return client;
   }
 
-  Future<void> _loadFirst() async {
+  /// 24 小时缓存键：区 + 站 + 分类（2026-12-14 用户令，六板块
+  /// 节流）：每个源第一次切过去真加载，24 小时内再切回来出该源
+  /// 落盘缓存，满 24 小时才真刷新；各源计时互不影响。
+  String get _sectionCacheKey => SectionRefreshGate.gridKey(
+    scope: 'reading-${widget.zone.name}',
+    siteId: widget.siteId,
+    categoryId: widget.categoryId,
+  );
+
+  Future<void> _loadFirst({bool manual = false}) async {
     setState(() {
       _loading = true;
       _error = null;
@@ -106,6 +116,26 @@ class _ReadingSiteGridState extends State<ReadingSiteGrid> {
         });
         return;
       }
+      // 24 小时节流命中直接出缓存不拉网络；手动重试不进这里；
+      // 缓存空 / 损坏 / 过期回 null 往下真加载兜底。
+      if (!manual) {
+        final cached = await SectionRefreshGate.instance.freshGrid(
+          _sectionCacheKey,
+        );
+        if (!mounted) return;
+        if (cached != null) {
+          _seenIds
+            ..clear()
+            ..addAll(cached.items.map((item) => item.id));
+          setState(() {
+            _items = cached.items;
+            _page = 1;
+            _hasMore = cached.hasMore;
+            _loading = false;
+          });
+          return;
+        }
+      }
       final page = await client
           .catalog(widget.categoryId, 1)
           .timeout(const Duration(seconds: 45));
@@ -119,6 +149,14 @@ class _ReadingSiteGridState extends State<ReadingSiteGrid> {
         _hasMore = page.hasMore;
         _loading = false;
       });
+      // 真加载成功落盘并（重新）计时，空回包内部不存。
+      unawaited(
+        SectionRefreshGate.instance.saveGrid(
+          _sectionCacheKey,
+          page.items,
+          hasMore: page.hasMore,
+        ),
+      );
     } on TimeoutException {
       if (!mounted) return;
       setState(() {
@@ -180,7 +218,7 @@ class _ReadingSiteGridState extends State<ReadingSiteGrid> {
           headline: '故事还在路上',
           message: _errorIsTimeout ? '加载超时，请重试。' : '暂时无法加载该站源，稍后再试一次。',
           detail: _error!,
-          onRetry: _loadFirst,
+          onRetry: () => _loadFirst(manual: true),
         ),
       );
     }
@@ -190,7 +228,7 @@ class _ReadingSiteGridState extends State<ReadingSiteGrid> {
           title: '暂无内容',
           message: '换个分类，或刷新发现新故事',
           actionLabel: '重新加载',
-          onRefresh: _loadFirst,
+          onRefresh: () => _loadFirst(manual: true),
         ),
       );
     }

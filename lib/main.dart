@@ -71,6 +71,7 @@ import 'services/connectivity_status.dart';
 import 'services/builtin_core_mode.dart';
 import 'services/builtin_site_modules.dart';
 import 'services/home_feed_cache.dart';
+import 'services/section_refresh_gate.dart';
 import 'services/hongguo_identity.dart';
 import 'services/hongguo_route_sync.dart';
 import 'services/library_store.dart';
@@ -300,6 +301,11 @@ Future<void> _initializeLocalData() async {
       HomeFeedCache.hiveReady = true;
       await HomeFeedCache.instance.warmUp();
       // HomeFeedCache 自己把「不可用」当成「没有缓存」处理。
+    }),
+    // 六板块 24 小时节流闸同理：开箱失败只是退化为每次真加载。
+    optional(() async {
+      SectionRefreshGate.hiveReady = true;
+      await SectionRefreshGate.instance.warmUp();
     }),
     // 榜单缓存同理：开箱失败只是退化为每次现拉。
     optional(() async {

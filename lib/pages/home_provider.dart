@@ -12,6 +12,7 @@ import '../services/drama_site_content.dart';
 import '../services/home_feed_cache.dart';
 import '../services/home_page_affinity.dart';
 import '../services/midnight_gate.dart';
+import '../services/section_refresh_gate.dart';
 import '../services/source_registry.dart';
 import '../services/user_facing_error.dart';
 import '../widgets/home/home_tab_bar.dart';
@@ -505,6 +506,27 @@ class HomeNotifier extends Notifier<HomeState> {
   /// 列表也不参与去重，随机洗牌就直接决定首卡。
   final bool resumeFeedCache;
 
+  /// 六板块 24 小时刷新节流开关（2026-12-14 用户令）：只有首页
+  /// homeProvider 打开。打开时短剧 / 影视 / 漫画 / 漫剧 / 小说 /
+  /// 听书六个板块第一次真加载，24 小时内再打开 / 切回直接出
+  /// 落盘快照不刷新，满 24 小时才真刷新重新计时；手动刷新照常
+  /// 真拉并重新计时。底栏短剧区 dramaProvider 保持关闭——它有
+  /// 「每次打开随机显示」的旧令（2026-11-29），不被本令覆盖。
+  final bool sectionRefresh24h;
+
+  final SectionRefreshGate _sectionGate;
+
+  /// 受 24 小时节流的六个板块（顶栏名）。推荐 / 网盘不在内：
+  /// 推荐照旧每次打开刷新，网盘不拉书城流。
+  static const throttledSections = {'短剧', '影视', '漫画', '漫剧', '小说', '听书'};
+
+  /// 本板块的节流键；不在六板块内返回 null（不节流）。
+  String? _sectionGateKey(int tabIndex) {
+    if (!sectionRefresh24h) return null;
+    final name = identityOf(tabIndex).name;
+    return throttledSections.contains(name) ? 'feed:$tabIndex:$name' : null;
+  }
+
   /// 洗牌种子来源（测试缝）：缺省用系统随机源，每次 [load] 新起一个
   /// [Random]；测试注入固定/序列种子即可断言两次打开顺序不同。
   final int Function()? _shuffleSeedSource;
@@ -539,8 +561,11 @@ class HomeNotifier extends Notifier<HomeState> {
     this.panTabEnabled = false,
     this.shuffleOnLoad = false,
     this.resumeFeedCache = true,
+    this.sectionRefresh24h = false,
+    SectionRefreshGate? sectionGate,
     int Function()? shuffleSeedSource,
   }) : _feedCache = feedCache ?? HomeFeedCache.instance,
+       _sectionGate = sectionGate ?? SectionRefreshGate.instance,
        _shuffleSeedSource = shuffleSeedSource, // ignore: prefer_initializing_formals
        _adultRecommendationsLoader = adultRecommendationsLoader, // ignore: prefer_initializing_formals
        // 注入的 loader 只认 `tabType`；生产路径要额外带上顶栏下标，所以
@@ -675,6 +700,47 @@ class HomeNotifier extends Notifier<HomeState> {
       );
       return;
     }
+    // 六板块 24 小时节流（2026-12-14 用户令）：非手动打开时，24 小时
+    // 内真刷新过且落盘快照还在，直接出快照不拉网络；满 24 小时 /
+    // 没记录 / 快照空或损坏才往下真加载。手动刷新不进这里，真拉后
+    // 在成功落地处重新计时。
+    final gateKey = manualRefresh ? null : _sectionGateKey(tabIndex);
+    if (gateKey != null) {
+      final cached = _feedCache?.load(tabIndex);
+      if (cached != null &&
+          cached.items.isNotEmpty &&
+          await _sectionGate.isFresh(gateKey)) {
+        if (!ref.mounted ||
+            generation != _generation ||
+            state.tabIndex != tabIndex) {
+          return;
+        }
+        feed.items = cached.items;
+        feed.cells = cached.cells;
+        feed.hasMore = cached.hasMore;
+        feed.loaded = true;
+        feed.lastVid = cached.lastVid;
+        // 快照卡计入已见：之后滑到底 loadMore 拉回的第一页同卡
+        // 去重掉，不重复出卡（游标没恢复，追加从第一页续）。
+        final tabKind = identityOf(tabIndex).kind;
+        for (final item in cached.items) {
+          if (item.id.isEmpty) continue;
+          feed.seen.add('${item.kind}:${item.id}');
+          feed.seen.add('$tabKind:${item.id}');
+        }
+        state = state.copyWith(
+          items: feed.items,
+          cells: feed.cellsForView(),
+          cellsTabIndex: tabIndex,
+          isLoading: false,
+          isLoadMore: false,
+          hasMore: feed.hasMore,
+          clearError: true,
+        );
+        AppLog.d('home', '24小时节流命中 tab=$tabIndex items=${feed.items.length}');
+        return;
+      }
+    }
     // Stale-while-revalidate: show the last rendered cards while the network
     // refresh runs. The cursors stay reset, so the response replaces page one.
     final snapshot = (manualRefresh || !resumeFeedCache)
@@ -787,6 +853,12 @@ class HomeNotifier extends Notifier<HomeState> {
       _dirtySaveTabs.clear();
       _autoRetries = 0;
       _writeSnapshot(tabIndex);
+      // 六板块真刷新成功（首次 / 满 24 小时 / 手动）重新计时；
+      // 拉回空列表不计时，下次打开仍真加载重试。
+      final refreshedKey = _sectionGateKey(tabIndex);
+      if (refreshedKey != null && feed.items.isNotEmpty) {
+        unawaited(_sectionGate.markRefreshed(refreshedKey));
+      }
       AppLog.d(
         'home',
         '整页落地 tab=$tabIndex resume=$resume items=${feed.items.length} '
@@ -1644,7 +1716,12 @@ final homeProvider = NotifierProvider<HomeNotifier, HomeState>(
   // 漫剧/漫画/听书），不用服务端下发的 11 项——服务端表里没有「短剧/漫剧」，
   // 过滤不出这套组合，所以身份口径整条走本地表（同 dramaProvider 的
   // usesLocalTabs 机制）。
-  () => HomeNotifier(usesLocalTabs: true, panTabEnabled: true),
+  () => HomeNotifier(
+    usesLocalTabs: true,
+    panTabEnabled: true,
+    // 六板块 24 小时刷新节流（2026-12-14 用户令），只首页开。
+    sectionRefresh24h: true,
+  ),
 );
 
 // Note: 底部导航的短剧目的地用第二个 HomeNotifier 实例而不是复用 homeProvider，

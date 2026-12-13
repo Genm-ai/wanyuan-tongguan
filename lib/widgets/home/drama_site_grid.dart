@@ -13,6 +13,7 @@ import '../../services/m3u_export.dart';
 import '../../services/mixed_layout.dart';
 import '../../services/m3u_export_db.dart';
 import '../../services/midnight_gate.dart';
+import '../../services/section_refresh_gate.dart';
 import '../../services/site_health_tracking_client.dart';
 import '../../services/xbpq_content.dart';
 import '../../services/source_registry.dart';
@@ -38,6 +39,7 @@ class DramaSiteGrid extends StatefulWidget {
     this.columns = 3,
     this.mixedLayout = false,
     this.ruleColType = '',
+    this.sectionCacheScope,
   });
 
   final String siteId;
@@ -54,6 +56,13 @@ class DramaSiteGrid extends StatefulWidget {
 
   /// 规则级 col_type：条目自己没声明版式时用它分段。
   final String ruleColType;
+
+  /// 六板块 24 小时节流的区名（2026-12-14 用户令）：给了才启用
+  /// 按站缓存——本区每个站第一次切过去真加载，24 小时内再切回
+  /// 来直接出该站（该分类）落盘缓存不重新拉，满 24 小时才真
+  /// 刷新重新计时，各站计时互不影响；手动重试 / 刷新真拉并
+  /// 重新计时。浏览页（site_browse）不给，保持每次真加载。
+  final String? sectionCacheScope;
 
   /// 测试注入的客户端；为空时走登记表取客户端。
   final DramaSiteContentClient? client;
@@ -289,7 +298,24 @@ class _DramaSiteGridState extends State<DramaSiteGrid> {
   /// （海阔规则取数慢时旧分类结果回填，看着像每分类都一样）。
   int _loadGen = 0;
 
-  Future<void> _loadFirst({bool keepItems = false}) async {
+  /// 本网格的 24 小时缓存键：区 + 站 + 分类 + 筛选，换站 / 换
+  /// 分类 / 换筛选各记各的。没给区名（浏览页）返回 null 不节流。
+  String? get _sectionCacheKey {
+    final scope = widget.sectionCacheScope;
+    if (scope == null) return null;
+    final filters = _filters.entries
+        .where((e) => e.value.isNotEmpty)
+        .map((e) => '${e.key}=${e.value}')
+        .join('&');
+    return SectionRefreshGate.gridKey(
+      scope: scope,
+      siteId: widget.siteId,
+      categoryId: widget.categoryId,
+      extra: filters,
+    );
+  }
+
+  Future<void> _loadFirst({bool keepItems = false, bool manual = false}) async {
     final gen = ++_loadGen;
     await MidnightGate.ensureLoaded();
     if (!mounted || gen != _loadGen) return;
@@ -330,6 +356,26 @@ class _DramaSiteGridState extends State<DramaSiteGrid> {
           _haikuoOf(client)?.filterGroups(widget.categoryId) ??
           <XbpqFilterGroup>[];
     });
+    // 24 小时节流命中：直接出该站落盘缓存，不拉网络、不预取
+    // 下一页；手动刷新（manual）不进这里。缓存空 / 损坏 / 过期
+    // freshGrid 回 null，往下真加载兜底。
+    final cacheKey = manual ? null : _sectionCacheKey;
+    if (cacheKey != null) {
+      final cached = await SectionRefreshGate.instance.freshGrid(cacheKey);
+      if (!mounted || gen != _loadGen) return;
+      if (cached != null) {
+        setState(() {
+          _items = cached.items;
+          _seenIds
+            ..clear()
+            ..addAll(cached.items.map((item) => item.id));
+          _page = 1;
+          _hasMore = cached.hasMore;
+          _loading = false;
+        });
+        return;
+      }
+    }
     try {
       final page = await _catalog(client, widget.categoryId, 1);
       if (!mounted || gen != _loadGen) return;
@@ -343,6 +389,18 @@ class _DramaSiteGridState extends State<DramaSiteGrid> {
         _loading = false;
       });
       _autoSave(page.items);
+      // 真加载成功落盘并（重新）计时：首次 / 满 24 小时 / 手动
+      // 刷新都走这里，空回包 saveGrid 内部不存。
+      final saveKey = _sectionCacheKey;
+      if (saveKey != null) {
+        unawaited(
+          SectionRefreshGate.instance.saveGrid(
+            saveKey,
+            page.items,
+            hasMore: page.hasMore,
+          ),
+        );
+      }
       if (page.hasMore) _prefetchNext(2);
     } catch (e) {
       if (!mounted || gen != _loadGen) return;
@@ -447,7 +505,7 @@ class _DramaSiteGridState extends State<DramaSiteGrid> {
           // 不是站解析失效，别跟回空/解析失败混成一句。
           message: _errorIsTimeout ? '加载超时，请重试。' : '暂时无法加载该站点，稍后再试一次。',
           detail: _error!,
-          onRetry: _loadFirst,
+          onRetry: () => _loadFirst(manual: true),
         ),
       );
     }
@@ -461,7 +519,7 @@ class _DramaSiteGridState extends State<DramaSiteGrid> {
               title: '暂无内容',
               message: '换个分类，或刷新发现新故事',
               actionLabel: '刷新推荐',
-              onRefresh: _loadFirst,
+              onRefresh: () => _loadFirst(manual: true),
             ),
           ),
         ],

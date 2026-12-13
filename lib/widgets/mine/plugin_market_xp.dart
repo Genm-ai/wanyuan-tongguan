@@ -977,12 +977,14 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
       );
   }
 
-  /// 一键安装的图标按钮（2026-12-08 用户令）。
+  /// 一键安装大按钮（2026-12-14 用户令：明显一点、图标大一点、
+  /// 写上一键安装）。
   ///
-  /// 以前是 Header 里一颗低调的 download_done 图标、点了先弹确认框再弹
-  /// 进度窗，装的时候还挡着页面。现在：⚡ 图标按钮带底色描边、一眼能认；
-  /// 点一下直接在后台开装，按钮原地变成「已装/总数」的小转圈，不弹窗、
-  /// 不拦操作；装完才弹结果窗。
+  /// 以前只是 Header 里一颗 15px 闪电小图标，没文字、用户认不出。
+  /// 现在：40 高大按钮、24px 闪电图标 +「一键安装」粗体字、粉底
+  /// 描边一眼能认；点一下直接在后台开装，按钮原地变成转圈 +
+  /// 「安装中 已装/总数」，不弹窗、不拦操作；装完才弹结果窗
+  /// （2026-12-08 口径不变）。
   Widget _installAllButton() {
     final busy = _bulkBusy;
     final disabled = _loading || _busyId.isNotEmpty || busy;
@@ -990,20 +992,21 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
       message: busy ? '后台安装中：$_bulkLabel' : '一键安装站点（后台自动装完再提示）',
       child: InkWell(
         key: const Key('mine-market-install-all'),
-        borderRadius: BorderRadius.circular(9),
+        borderRadius: BorderRadius.circular(12),
         onTap: disabled ? null : () => unawaited(_installAll()),
         child: Container(
-          height: 26,
-          padding: EdgeInsets.symmetric(horizontal: busy ? 6 : 7),
+          height: 40,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
           decoration: BoxDecoration(
             color: busy
                 ? moyiInkNow.withValues(alpha: 0.08)
-                : moyiPink.withValues(alpha: 0.24),
-            borderRadius: BorderRadius.circular(9),
+                : moyiPink.withValues(alpha: 0.32),
+            borderRadius: BorderRadius.circular(12),
             border: Border.all(
+              width: 1.4,
               color: busy
                   ? moyiInkNow.withValues(alpha: 0.16)
-                  : moyiPink.withValues(alpha: 0.55),
+                  : moyiPink.withValues(alpha: 0.8),
             ),
           ),
           child: Row(
@@ -1011,27 +1014,31 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
             children: [
               if (busy)
                 SizedBox(
-                  width: 12,
-                  height: 12,
+                  width: 20,
+                  height: 20,
                   child: CircularProgressIndicator(
-                    strokeWidth: 1.6,
+                    strokeWidth: 2.2,
                     valueColor: AlwaysStoppedAnimation<Color>(moyiMutedNow),
                   ),
                 )
               else
                 Icon(
                   Icons.bolt,
-                  size: 15,
+                  size: 24,
                   color: disabled ? moyiMutedNow : moyiPink,
                 ),
-              if (busy) ...[
-                const SizedBox(width: 4),
-                Text(
-                  '$_bulkDone/$_bulkTotal',
-                  key: const Key('mine-market-install-all-progress'),
-                  style: TextStyle(fontSize: 10.5, color: moyiMutedNow),
+              const SizedBox(width: 6),
+              Text(
+                busy ? '安装中 $_bulkDone/$_bulkTotal' : '一键安装',
+                key: busy
+                    ? const Key('mine-market-install-all-progress')
+                    : const Key('mine-market-install-all-label'),
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                  color: busy || disabled ? moyiMutedNow : moyiPink,
                 ),
-              ],
+              ),
             ],
           ),
         ),

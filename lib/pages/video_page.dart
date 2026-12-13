@@ -859,6 +859,8 @@ class _VideoPageState extends State<VideoPage> with WidgetsBindingObserver {
                       gridWidth: width,
                       showFilterBar: false,
                       columns: 3,
+                      // 影视区按站 24 小时缓存（2026-12-14 用户令）。
+                      sectionCacheScope: 'film',
                     ),
                   ],
                   SliverToBoxAdapter(
@@ -901,6 +903,7 @@ class _VideoPageState extends State<VideoPage> with WidgetsBindingObserver {
                       categoryId: 'all',
                       gridWidth: width,
                       columns: 3,
+                      sectionCacheScope: 'film',
                     ),
                   if (remoteJson.isNotEmpty)
                     SliverToBoxAdapter(

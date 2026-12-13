@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../models/media_item.dart';
 import '../services/drama_site_content.dart';
 import '../services/drama_site_play.dart';
+import '../services/section_refresh_gate.dart';
 import '../services/source_registry.dart';
 import '../widgets/home/home_cell_blocks.dart';
 import '../widgets/home/home_design.dart';
@@ -327,6 +328,20 @@ class _AdultCardRailSliverState extends State<AdultCardRailSliver> {
       }
       return;
     }
+    // 六板块 24 小时节流（2026-12-14 用户令）：轨道是小说 / 漫画 /
+    // 听书板块的一部分，24 小时内直接出落盘缓存不扇出取数，满
+    // 24 小时才真拉并重新计时。原内存 5 分钟缓存只管聚合页，
+    // 轨道以本闸为准（覆盖关系见报告）。
+    final railKey = 'rail:${widget.type.name}';
+    final cachedRail = await SectionRefreshGate.instance.freshMedia(railKey);
+    if (!mounted) return;
+    if (cachedRail != null) {
+      setState(() {
+        _items = cachedRail.take(12).toList();
+        _loading = false;
+      });
+      return;
+    }
     // 流式取数：每站回来立刻画一波，不等最慢的站；之前这里走
     // loadAdultReadingItems 的 Future.wait，冷启动要等 60 秒帽下
     // 最慢的那站才出第一张卡，缓存共用修好了、轨道仍在等。
@@ -343,6 +358,8 @@ class _AdultCardRailSliverState extends State<AdultCardRailSliver> {
       setState(() {
         _loading = false;
       });
+      // 真拉完成落盘并（重新）计时，空结果内部不存。
+      unawaited(SectionRefreshGate.instance.saveMedia(railKey, _items));
     } catch (_) {
       if (!mounted) return;
       setState(() {

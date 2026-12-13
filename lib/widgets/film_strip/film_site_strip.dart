@@ -6,6 +6,7 @@ import '../../services/drama_site_content.dart';
 import '../../services/drama_site_play.dart';
 import '../../services/drama_sites.dart';
 import '../../services/midnight_gate.dart';
+import '../../services/section_refresh_gate.dart';
 import '../../services/source_registry.dart';
 import 'film_strip_preview.dart';
 import 'hourly_rotation.dart';
@@ -165,7 +166,7 @@ class _FilmSiteStripState extends State<FilmSiteStrip> {
     if (old.siteId != widget.siteId) _load();
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool manual = false}) async {
     final generation = ++_generation;
     if (mounted) {
       setState(() {
@@ -174,11 +175,39 @@ class _FilmSiteStripState extends State<FilmSiteStrip> {
       });
     }
     try {
-      final loader = widget.loader ?? loadFilmSiteStripItems;
-      final items = await loader(widget.siteId, widget.categoryId);
+      // 胶片带按站 24 小时缓存（2026-12-14 用户令）：24 小时内
+      // 切回该站出落盘排名池不重拉（小时轮换只对池子换批，
+      // 不取数）；满 24 小时才真拉重新计时。注入 loader 的测试
+      // 不走缓存。点占位重试是手动动作，走 _load(manual: true)。
+      final stripKey = SectionRefreshGate.gridKey(
+        scope: 'film-strip',
+        siteId: widget.siteId,
+        categoryId: 'all',
+      );
+      List<DramaSiteItem>? items;
+      if (widget.loader == null && !manual) {
+        items = (await SectionRefreshGate.instance.freshGrid(
+          stripKey,
+        ))?.items;
+        if (!mounted || generation != _generation) return;
+      }
+      if (items == null) {
+        final loader = widget.loader ?? loadFilmSiteStripItems;
+        items = await loader(widget.siteId, widget.categoryId);
+        if (widget.loader == null && items.isNotEmpty) {
+          unawaited(
+            SectionRefreshGate.instance.saveGrid(
+              stripKey,
+              items,
+              hasMore: false,
+            ),
+          );
+        }
+      }
       if (!mounted || generation != _generation) return;
+      final loadedItems = items;
       setState(() {
-        _pool = pickFilmStripRankingItems(items, limit: 24);
+        _pool = pickFilmStripRankingItems(loadedItems, limit: 24);
         _resample();
         _loading = false;
         _failed = _items.isEmpty;
@@ -200,7 +229,7 @@ class _FilmSiteStripState extends State<FilmSiteStrip> {
       // 海报先行占位：与真带同高（卡 176 + 圆点行），版式不跳。
       return GestureDetector(
         key: const ValueKey('film-site-strip-placeholder'),
-        onTap: _failed ? _load : null,
+        onTap: _failed ? () => _load(manual: true) : null,
         child: SizedBox(
           height: kFilmStripPreviewHeight,
           child: ListView(
