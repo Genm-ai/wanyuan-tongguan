@@ -939,7 +939,8 @@ test('签到保活：连签计数/积分等级/榜单，重复签到不重写不
   assert.equal(groupCards().length, 1);
   env.TG_AUTH.put = origPut;
 
-  // 第二天连签 2、积分累加；断签一天后连签清零重计。
+  // 第二天连签 2、积分累加；漏签 1 天（限流/故障签不了）自动
+  // 补签连签不断，漏 2 天才清零重计。
   now += 24 * 3600;
   initData = await makeInitData('test-bot-token', user, now);
   res = await (await handleRequest(
@@ -951,8 +952,16 @@ test('签到保活：连签计数/积分等级/榜单，重复签到不重写不
   initData = await makeInitData('test-bot-token', user, now);
   res = await (await handleRequest(
     req('/api/checkin', { initData }), env, deps)).json();
-  assert.equal(res.checkin.streak, 1);
+  assert.equal(res.checkin.streak, 3);
+  assert.equal(res.checkin.makeup, true);
   assert.equal(res.checkin.total_days, 3);
+  now += 3 * 24 * 3600;
+  initData = await makeInitData('test-bot-token', user, now);
+  res = await (await handleRequest(
+    req('/api/checkin', { initData }), env, deps)).json();
+  assert.equal(res.checkin.streak, 1);
+  assert.equal(res.checkin.makeup, false);
+  assert.equal(res.checkin.total_days, 4);
 
   // 面板显已签到+榜单。
   panel = await (await handleRequest(

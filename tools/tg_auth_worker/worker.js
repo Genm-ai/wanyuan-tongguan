@@ -471,6 +471,10 @@ async function unbindTg(env, tgId) {
 //   isolate 内存缓存/读记录回执，不重复写、不重复发群防刷屏。
 // - /check 与 claim 成功回执带 checkin 今日状态供壳判定盖不盖
 //   签到提示页；字段缺失（旧服务端）壳不盖，不把人锁死。
+// - 抗限流：签到走 Vercel 主路、CF 只是兜底（tgauth 反代 Vercel，
+//   同一份存储，签到记录只有一份、按天幂等不双记）；任一路限流/
+//   连不上时壳签到门不锁人（状态未知不盖页，凭证有效期内放行）；
+//   整天签不了漏签 1 天自动补签不断连签（见 checkinStreakAliveDay）。
 // ---------------------------------------------------------------------------
 
 const CHECKIN_TZ_OFFSET_SECONDS = 8 * 3600; // 按北京时间算「今天」。
@@ -488,9 +492,19 @@ export function checkinDay(nowSeconds) {
     .toISOString().slice(0, 10);
 }
 
-function checkinPrevDay(day) {
-  const t = Date.parse(`${day}T00:00:00Z`) - 24 * 3600 * 1000;
+function checkinPrevDay(day, back = 1) {
+  const t = Date.parse(`${day}T00:00:00Z`) - back * 24 * 3600 * 1000;
   return new Date(t).toISOString().slice(0, 10);
+}
+
+// 抗限流宽限（2026-12-14 用户问「万一CF又限流别人签到不了呢」）：
+// 任一路限流/故障整天签不了，不该把连签清零——漏签 1 天下次签到
+// 自动补上、连签不断（makeup 标记）；漏 2 天及以上才清零重计。
+// 服务端无法区分「故障漏签」与「忘了签」，宽限一视同仁只宽 1 天，
+// 积分只给签到当天一份，补签不补发漏掉那天的积分。
+function checkinStreakAliveDay(day, today) {
+  return day === today || day === checkinPrevDay(today) ||
+    day === checkinPrevDay(today, 2);
 }
 
 export function checkinLevel(points) {
@@ -526,7 +540,7 @@ async function checkinStatus(env, tgId, now) {
   const today = checkinDay(now());
   const rec = await checkinRecord(env, tgId);
   const signedToday = rec?.day === today;
-  const streakAlive = rec && (signedToday || rec.day === checkinPrevDay(today));
+  const streakAlive = rec && checkinStreakAliveDay(rec.day, today);
   return {
     day: today,
     signed_today: signedToday,
@@ -724,7 +738,8 @@ async function doCheckin(env, fetchImpl, now, user,
     perKv.set(String(tgId), card);
     return card;
   }
-  const streak = prev?.day === checkinPrevDay(today)
+  const makeup = prev?.day === checkinPrevDay(today, 2);
+  const streak = (prev?.day === checkinPrevDay(today) || makeup)
     ? (prev.streak ?? 0) + 1 : 1;
   const gained = checkinPointsFor(streak);
   const name = String(user.first_name || user.username || prev?.name || '')
@@ -735,6 +750,7 @@ async function doCheckin(env, fetchImpl, now, user,
     gained,
     points: (prev?.points ?? 0) + gained,
     total_days: (prev?.total_days ?? 0) + 1,
+    makeup,
     last_at: now(),
     name,
   };
@@ -745,7 +761,7 @@ async function doCheckin(env, fetchImpl, now, user,
   const keepalive = await keepaliveOnCheckin(env, tgId, now);
   const rank = await updateCheckinBoard(env, tgId, name, rec);
   const card = {
-    ok: true, already: false, day: today, streak, gained,
+    ok: true, already: false, day: today, streak, gained, makeup,
     points: rec.points, total_days: rec.total_days,
     level: checkinLevel(rec.points),
     achievement: checkinAchievement(rec), rank, keepalive,
