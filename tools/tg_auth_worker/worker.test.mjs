@@ -422,6 +422,17 @@ test('按钮注册流：面板按钮一键领取+自动复制，机器人按钮�
       from: { id: 42 }, message: { chat: { id: 42, type: 'private' } } },
   }), env, deps);
   assert.match(sent.at(-1).payload.text, /你的注册 ID：[A-Z2-9]{10}/);
+  // 群里点「直接注册」：码私发本人，群里只提示去私聊看、不带码防抢用。
+  const sent2 = [];
+  const deps2 = { fetch: makeFetch({ sent: sent2 }), now: () => 1_700_000_100 };
+  await handleRequest(hook({
+    callback_query: { id: 'cb3', data: 'reg',
+      from: { id: 43 }, message: { chat: { id: -1003922090397, type: 'supergroup' } } },
+  }), env, deps2);
+  const priv = sent2.find((s) => s.payload.chat_id === 43);
+  const grp = sent2.find((s) => s.payload.chat_id === -1003922090397);
+  assert.match(priv.payload.text, /你的注册 ID：[A-Z2-9]{10}/);
+  assert.ok(grp && !/[A-Z2-9]{10}/.test(grp.payload.text.replace('minsaav_bot', '')));
 });
 
 test('鸿蒙群号自动识别：my_chat_member 存 KV；未识别不锁已绑定', async () => {

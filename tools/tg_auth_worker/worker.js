@@ -405,10 +405,15 @@ const HELP_TEXT =
 async function botReply(env, fetchImpl, chatId, text, withPanel = true) {
   const payload = { chat_id: chatId, text };
   if (withPanel) payload.reply_markup = panelKeyboard(env);
-  await tgApi(env, 'sendMessage', payload, fetchImpl);
+  return tgApi(env, 'sendMessage', payload, fetchImpl);
 }
 
 async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
+  // 群里点按钮：注册 ID 等个人信息一律私发本人，绝不发群里防抢用；
+  // 群里只回一句去私聊看的提示（不带码）。
+  const originChat = chatId;
+  const fromGroup = String(chatId) !== String(tgId);
+  if (fromGroup) chatId = tgId;
   if (action === 'reg' || action === 'reg_confirm') {
     const issued = await issueRegId(env, tgId, fetchImpl, now,
       { rebind: action === 'reg_confirm' });
@@ -433,10 +438,18 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
       await botReply(env, fetchImpl, chatId,
         '暂时查不到鸿蒙群状态，稍后再试。');
     } else {
-      await botReply(env, fetchImpl, chatId,
+      const sent = await botReply(env, fetchImpl, chatId,
         `你的注册 ID：${issued.regId}\n` +
         '10 分钟内有效、只能用一次。回软件「TG 鉴权」页填好点验证。' +
         (issued.rebound ? '\n旧设备绑定已作废。' : ''));
+      if (fromGroup) {
+        await tgApi(env, 'sendMessage', {
+          chat_id: originChat,
+          text: sent?.ok
+            ? '注册 ID 已私发给你，打开与 @minsaav_bot 的私聊查看（10 分钟内有效）。'
+            : '注册 ID 私发不到你：先私聊 @minsaav_bot 点「开始」，再回群里点「直接注册」。',
+        }, fetchImpl);
+      }
     }
     return;
   }
