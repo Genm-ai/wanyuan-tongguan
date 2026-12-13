@@ -110,7 +110,9 @@ void main() {
   tearDown(() => auth.resetForTest());
 
   test('三处常量已填（服务器/公钥/机器人）', () {
-    expect(kTgAuthServerUrl, 'https://tgauth.ystv.top');
+    expect(kTgAuthServerUrl, 'https://hongmeng-tg-auth.vercel.app');
+    expect(kTgAuthServerUrls.first, 'https://hongmeng-tg-auth.vercel.app');
+    expect(kTgAuthServerUrls.last, 'https://tgauth.ystv.top');
     expect(kTgAuthBotUsername, '@minsaav_bot');
     final jwk = jsonDecode(kTgAuthPublicKeyJwk) as Map<String, dynamic>;
     expect(jwk['crv'], 'P-256');

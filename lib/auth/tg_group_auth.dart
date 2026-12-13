@@ -240,24 +240,27 @@ class TgGroupAuth {
     // 会在服务器已消费注册码后重试、把成功误报成无效（群反馈
     // 注册没反应/填了无效根因）。15 秒/次最多 2 次，claim 服务
     // 端幂等回放，重试安全；失败回 null 由上层明示。
-    for (var attempt = 0; attempt < 2; attempt++) {
-      try {
-        final res = await http
-            .post(
-              Uri.parse('$kTgAuthServerUrl$path'),
-              headers: const {'content-type': 'application/json'},
-              body: jsonEncode(body),
-            )
-            .timeout(const Duration(seconds: 15));
-        if (res.statusCode == 200) {
-          return jsonDecode(res.body) as Map<String, dynamic>;
+    // 三路：Vercel 直达主路 → CF 兜底，一路连不上/5xx 切下一路。
+    for (final base in kTgAuthServerUrls) {
+      for (var attempt = 0; attempt < 2; attempt++) {
+        try {
+          final res = await http
+              .post(
+                Uri.parse('$base$path'),
+                headers: const {'content-type': 'application/json'},
+                body: jsonEncode(body),
+              )
+              .timeout(const Duration(seconds: 15));
+          if (res.statusCode == 200) {
+            return jsonDecode(res.body) as Map<String, dynamic>;
+          }
+          if (res.statusCode < 500) return null;
+        } catch (_) {
+          // 网络失败走重试上限，耗尽切下一路。
         }
-        if (res.statusCode < 500) return null;
-      } catch (_) {
-        // 网络失败走重试上限，耗尽回 null。
-      }
-      if (attempt == 0) {
-        await Future<void>.delayed(const Duration(seconds: 1));
+        if (attempt == 0) {
+          await Future<void>.delayed(const Duration(seconds: 1));
+        }
       }
     }
     return null;
@@ -358,10 +361,12 @@ class TgGroupAuth {
     Uint8List sourceKey,
     String deviceId,
   ) {
-    final payload = verifyCredential(
-      credential,
-      debugPublicKeyJwkOverride ?? kTgAuthPublicKeyJwk,
-    );
+    // 双公钥：Vercel 新钥主路 / CF 旧钥兜底与缓存凭证，任一验通。
+    final override = debugPublicKeyJwkOverride;
+    final payload = override != null
+        ? verifyCredential(credential, override)
+        : verifyCredential(credential, kTgAuthPublicKeyJwkV2) ??
+            verifyCredential(credential, kTgAuthPublicKeyJwk);
     if (payload == null) return null;
     final exp = (payload['exp'] as num?)?.toInt() ?? 0;
     if (DateTime.now().millisecondsSinceEpoch ~/ 1000 > exp) return null;

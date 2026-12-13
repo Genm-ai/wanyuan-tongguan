@@ -7,8 +7,16 @@
 /// 鉴权常量与承重启动链绑死，不是可随手摘掉的开关。
 library;
 
-/// TG 鉴权 Worker 地址（机器人 Token 只在 Worker secret 里，不进包）。
-const String kTgAuthServerUrl = 'https://tgauth.ystv.top';
+/// TG 鉴权服务器地址三路（2026-12-13 用户令三路鉴权）：Vercel
+/// 直达主路（不经 CF、不用改 DNS）、CF 兜底。顺序即尝试顺序，
+/// 一路连不上/5xx 自动切下一路。
+const List<String> kTgAuthServerUrls = <String>[
+  'https://hongmeng-tg-auth.vercel.app',
+  'https://tgauth.ystv.top',
+];
+
+/// 兼容旧引用：主路地址。
+const String kTgAuthServerUrl = 'https://hongmeng-tg-auth.vercel.app';
 
 /// 凭证签名公钥 JWK（ECDSA P-256）。私钥只在 Worker secret。
 /// 同时参与鉴权核心三路派生（自身签名 + 本公钥指纹 + 种子分片）。
@@ -16,6 +24,15 @@ const String kTgAuthPublicKeyJwk =
     '{"kty":"EC","crv":"P-256",'
     '"x":"wtk-gK4fGSAxLnilRllOZw4uVZpmZMroY51zYHr-8QI",'
     '"y":"ve1Tr8jNVkWCE06yfCYPkvegU27oqORHf5EKWkcrSUc"}';
+
+/// Vercel 主路签名公钥（2026-12-13）：CF 私钥读不出、额度满时
+/// 签名代理回 429 壳连不上。Vercel 用新钥本地签名脱 CF，壳双
+/// 公钥验签（新钥 Vercel / 旧钥 CF 兜底与缓存凭证）。旧公钥
+/// 常量不动，核心三路派生不断裂。
+const String kTgAuthPublicKeyJwkV2 =
+    '{"kty":"EC","crv":"P-256",'
+    '"x":"9fM-vePdGIqX-JrG-_sN3CE8q6_wnyZOi4VJ176aF58",'
+    '"y":"nhGsbXoFGJXphcoQjqGqQrn6LTKxU0Fq1MaaGV8z1Yw"}';
 
 /// 绑定引导里给用户看的机器人用户名：私聊它要注册 ID。
 const String kTgAuthBotUsername = '@minsaav_bot';
