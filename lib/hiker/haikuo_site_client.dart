@@ -467,7 +467,17 @@ String haikuoSubstituteTemplate(
   out = out.replaceAll(RegExp(r'\bfyarea\b'), area);
   out = out.replaceAll(RegExp(r'\bfyyear\b'), year);
   out = out.replaceAll(RegExp(r'\bfysort\b'), sort);
-  out = out.replaceAll('fyAll', cls);
+  // fyAll 官方语义是四行筛选的合并槽：吃瓜类规则四行都是完整
+  // category/ 路径互为备选，点哪行 fyAll 就是哪行的值；只代
+  // fyclass 时点地区/年份/排序行列表永远不变（官方 App 正常）。
+  final fyAll = area.isNotEmpty
+      ? area
+      : year.isNotEmpty
+      ? year
+      : sort.isNotEmpty
+      ? sort
+      : cls;
+  out = out.replaceAll('fyAll', fyAll);
   out = out.replaceAll('%%', '**');
   if (out.contains('**')) out = out.split('**').join(keyword);
   out = out.replaceAllMapped(RegExp(r'\{([A-Za-z_][\w]*)\}'), (m) {
@@ -828,8 +838,17 @@ List<DramaSiteItem> haikuoMapCatalogItems(
     'pic_1',
     'pic_1_full',
     'pic_1_center',
+    'pic_1_card',
     'pic_2',
+    'pic_2_card',
     'pic_3',
+    'pic_3_square',
+    'movie_3_marquee',
+    'video_1',
+    'video_2',
+    'card_pic_1',
+    'card_pic_2',
+    'card_pic_3',
     'pic_4',
     'pic_5',
     'image_1',
@@ -1523,7 +1542,11 @@ class HaikuoSiteContentClient extends DramaSiteContentClient {
     final year = filters['year'] ?? '';
     var sort = filters['sort'] ?? '';
     // 运行时口径：排序有声明时缺省取第一个值。
-    if (sort.isEmpty && rule.sorts.isNotEmpty) {
+    // fyAll 规则四行互为备选，排序默认首项会冒充用户点了排序行，
+    // 把分类行盖掉；这类规则排序缺省留空（界面显「全部」）。
+    if (sort.isEmpty &&
+        rule.sorts.isNotEmpty &&
+        !rule.url.contains('fyAll')) {
       sort = rule.sorts.first.value;
     }
     final vars = await _varsStore.read();

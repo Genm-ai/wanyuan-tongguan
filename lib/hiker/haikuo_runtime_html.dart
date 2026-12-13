@@ -286,7 +286,7 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
   var ruleAreas = parseRulePairs('area_name', 'area_url');
   var ruleYears = parseRulePairs('year_name', 'year_url');
   var selectedCls = '';
-  var selectedSort = ruleSorts.length ? ruleSorts[0].value : '';
+  var selectedSort = (ruleSorts.length && String((PROGRAM.rule || {}).url || '').indexOf('fyAll') < 0) ? ruleSorts[0].value : '';
   var selectedArea = '';
   var selectedYear = '';
   function parseRulePairs(nameKey, urlKey) {
@@ -323,6 +323,7 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     }
     if (ruleSorts.length > 0) {
       html += '<div class="cats sub">';
+      html += '<button type="button" class="cat' + (selectedSort === '' ? ' on' : '') + '" onclick="__haikuoSelectSort(-1)">全部</button>';
       ruleSorts.forEach(function (s, i) {
         html += '<button type="button" class="cat' + (selectedSort === s.value ? ' on' : '') + '" onclick="__haikuoSelectSort(' + i + ')">' + escapeHtml(s.name) + '</button>';
       });
@@ -466,7 +467,7 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     out = out.replace(/\bfyarea\b/g, String(selectedArea || ''));
     out = out.replace(/\bfyyear\b/g, String(selectedYear || ''));
     out = out.replace(/\bfysort\b/g, String(selectedSort || ''));
-    out = out.replace(/fyAll/g, String(selectedCls || ''));
+    out = out.replace(/fyAll/g, String(selectedArea || selectedYear || selectedSort || selectedCls || ''));
     return out;
   }
   function reloadHome() {
@@ -510,7 +511,7 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     reloadHome();
   };
   window.__haikuoSelectSort = function (index) {
-    selectedSort = ruleSorts[index] ? ruleSorts[index].value : '';
+    selectedSort = index < 0 ? '' : (ruleSorts[index] ? ruleSorts[index].value : '');
     reloadHome();
   };
   window.__haikuoSelectArea = function (index) {
@@ -1086,7 +1087,7 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     out = out.replace(/\bfyarea\b/g, String(selectedArea || ''));
     out = out.replace(/\bfyyear\b/g, String(selectedYear || ''));
     out = out.replace(/\bfysort\b/g, String(selectedSort || ''));
-    out = out.replace(/fyAll/g, String(selectedCls || ''));
+    out = out.replace(/fyAll/g, String(selectedArea || selectedYear || selectedSort || selectedCls || ''));
     out = out.replace(/%%/g, '**');
     if (out.indexOf('**') >= 0) out = out.split('**').join(searchKeyword || '');
     out = out.replace(/\{([A-Za-z_][\w]*)\}/g, function (m, name) {
@@ -6369,7 +6370,7 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     if (searchUrl) {
       myUrl = searchUrl.split('**').join(kw);
       myUrl = myUrl.replace(/\bfypage\b/g, String(page || 1));
-      myUrl = myUrl.replace(/fyAll/g, String(selectedCls || ''));
+      myUrl = myUrl.replace(/fyAll/g, String(selectedArea || selectedYear || selectedSort || selectedCls || ''));
       myUrl = myUrl.replace(/\bfyclass\b/g, String(selectedCls || ''));
     } else {
       myUrl = 'hiker://empty?word=' + encodeURIComponent(kw) + '&page=' + (page || 1);

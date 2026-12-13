@@ -299,7 +299,7 @@ function __hkSubstituteFetchUrl(url) {
   out = out.replace(/\bfyarea\b/g, String(ctx.area || ''));
   out = out.replace(/\bfyyear\b/g, String(ctx.year || ''));
   out = out.replace(/\bfysort\b/g, String(ctx.sort || ''));
-  out = out.replace(/fyAll/g, String(ctx.cls || ''));
+  out = out.replace(/fyAll/g, String(ctx.area || ctx.year || ctx.sort || ctx.cls || ''));
   out = out.replace(/%%/g, '**');
   if (out.indexOf('**') >= 0) out = out.split('**').join(String(ctx.keyword || ''));
   // ##分类##页 是壳内分段标记，永远不许发给服务器：声明链
