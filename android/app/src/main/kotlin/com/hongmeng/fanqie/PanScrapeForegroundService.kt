@@ -18,7 +18,8 @@ import androidx.core.app.ServiceCompat
  * 网盘刮削前台服务（12.88 后台刮削批）：刮削队列在 Dart 侧跑，
  * 本服务只做承载——常驻「网盘刮削中」低优先级通知 + PARTIAL_WAKE_LOCK，
  * 用户退后台/从最近任务划掉时进程不被轻易回收，刮削继续。
- * 刮完/撞限流/关开关由 Dart 侧 stop：换一条可划除的结果通知后撤前台身份。
+ * 刮完/关开关由 Dart 侧 stop：换一条可划除的结果通知后撤前台身份。
+ * 撞限流退避等待期间不 stop，保活到自动续跑。
  * 与数据库导入前台服务分开，避免两边通知互相顶掉。
  */
 class PanScrapeForegroundService : Service() {

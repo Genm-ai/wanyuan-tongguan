@@ -95,9 +95,7 @@ PanScrapeSettings testSettings() {
     },
     enabledSites: const {'fake'},
     fieldPriority: d.fieldPriority,
-    siteRate: const {
-      'fake': (minInterval: Duration.zero, maxRetries: 0),
-    },
+    siteRate: const {'fake': (minInterval: Duration.zero, maxRetries: 0)},
     successNeedsCoverAndTitle: d.successNeedsCoverAndTitle,
     preferHdCover: d.preferHdCover,
     preferVerticalPoster: d.preferVerticalPoster,
@@ -169,7 +167,11 @@ class Rig {
         return this.moverResult();
       },
       adRestorer:
-          ({required providerId, required fileId, required targetFolderId}) async {
+          ({
+            required providerId,
+            required fileId,
+            required targetFolderId,
+          }) async {
             restorerCalls.add('$providerId|$fileId|$targetFolderId');
             return this.restorerResult();
           },
@@ -288,7 +290,10 @@ void main() {
         pages: {
           'pan115|root': {
             1: (
-              files: [file('dA', '文件夹A', folder: true), file('v1', 'IPX-001.mp4')],
+              files: [
+                file('dA', '文件夹A', folder: true),
+                file('v1', 'IPX-001.mp4'),
+              ],
               hasMore: true,
             ),
             2: (files: const <CloudDriveFile>[], hasMore: false),
@@ -437,8 +442,11 @@ void main() {
           return true;
         },
         adRestorer:
-            ({required providerId, required fileId, required targetFolderId}) async =>
-                true,
+            ({
+              required providerId,
+              required fileId,
+              required targetFolderId,
+            }) async => true,
         sleeper: (_) async {},
         nowMs: () => 2000000,
       );
@@ -471,17 +479,11 @@ void main() {
         handler: (_) async => metaOk,
         pages: {
           'pan115|root': {
-            1: (
-              files: [file('d1', 'IPX-123', folder: true)],
-              hasMore: false,
-            ),
+            1: (files: [file('d1', 'IPX-123', folder: true)], hasMore: false),
           },
           'pan115|d1': {
             1: (
-              files: [
-                otherFile('t1', '先看我.txt'),
-                file('v1', 'IPX-123.mp4'),
-              ],
+              files: [otherFile('t1', '先看我.txt'), file('v1', 'IPX-123.mp4')],
               hasMore: false,
             ),
           },
@@ -607,10 +609,7 @@ void main() {
         moverResult: () => false,
         pages: {
           'pan115|root': {
-            1: (
-              files: [file('d1', 'IPX-123', folder: true)],
-              hasMore: false,
-            ),
+            1: (files: [file('d1', 'IPX-123', folder: true)], hasMore: false),
           },
           'pan115|d1': {
             1: (files: [otherFile('t1', '点我.apk')], hasMore: false),
@@ -641,10 +640,7 @@ void main() {
         restorerResult: () => restorerOk,
         pages: {
           'pan115|root': {
-            1: (
-              files: [file('d1', 'IPX-123', folder: true)],
-              hasMore: false,
-            ),
+            1: (files: [file('d1', 'IPX-123', folder: true)], hasMore: false),
           },
           'pan115|d1': {
             1: (files: [otherFile('t1', '点我.exe')], hasMore: false),
@@ -710,8 +706,11 @@ void main() {
         stateStore: PanAutoQueueMemoryStore(),
         adMover: ({required providerId, required fileId}) async => true,
         adRestorer:
-            ({required providerId, required fileId, required targetFolderId}) async =>
-                true,
+            ({
+              required providerId,
+              required fileId,
+              required targetFolderId,
+            }) async => true,
         sleeper: (duration) async {
           sleeps.add(duration);
         },
@@ -768,10 +767,7 @@ void main() {
         nowMs: () => 1000000,
         listerImpl: (folderId, page) async {
           if (folderId == 'root') {
-            return (
-              files: [file('f1', 'JAV合集', folder: true)],
-              hasMore: false,
-            );
+            return (files: [file('f1', 'JAV合集', folder: true)], hasMore: false);
           }
           return (files: [file('v1', 'IPX-001.mp4')], hasMore: false);
         },
@@ -790,14 +786,15 @@ void main() {
       expect(queue.progress.value['pan115']!.rateLimited, isFalse);
     });
 
-    test('撞限流：停下报错、不自动重试、不自动续跑；手动继续后跑完', () async {
+    test('撞限流：退避等待不撞墙、到点自动续跑跑完（12.117 不停死）', () async {
       final events = <String>[];
       final sleeps = <Duration>[];
       var listCalls = 0;
+      var now = 2000000;
       final queue = noPauseQueue(
         events: events,
         sleeps: sleeps,
-        nowMs: () => 2000000,
+        nowMs: () => now,
         listerImpl: (folderId, page) async {
           listCalls++;
           if (listCalls == 1) {
@@ -809,42 +806,64 @@ void main() {
       await queue.restore();
       queue.onLoggedInProviders({'pan115'});
       await settle();
-      // 只列了一次：没重试、没休息后重列。
+      // 撞限流不立刻重试：退避等待态，截止时刻已落账。
       expect(listCalls, 1);
-      expect(events, ['list:root:1']);
-      expect(sleeps.every((d) => d < const Duration(minutes: 1)), isTrue);
-      // 停下报错：进度如实标限流、不再是发现中。
-      final stopped = queue.progress.value['pan115']!;
-      expect(stopped.rateLimited, isTrue);
-      expect(stopped.discovering, isFalse);
-      expect(stopped.scrapeDone, 0);
-      // 30 秒定时器同路（泵＋续跑）也不许自动续跑。
+      final waiting = queue.progress.value['pan115']!;
+      expect(waiting.rateLimited, isTrue);
+      expect(waiting.discovering, isFalse);
+      expect(waiting.active, isTrue); // 保活口径：等待也算在跑
+      expect(waiting.rateLimitedUntilMs, greaterThan(now));
+      // 没到点：30 秒定时器同路也不许去撞限流。
       queue.pumpNow();
       queue.resumeUnfinished();
       await settle();
       expect(listCalls, 1);
-      expect(queue.progress.value['pan115']!.rateLimited, isTrue);
-      // 手动继续：重列同一页、刮完、限流标志清掉。
-      queue.resumeRateLimited('pan115');
+      // 到点：不用手动点，自动续跑重列同一页并刮完。
+      now = waiting.rateLimitedUntilMs;
+      queue.resumeUnfinished();
       await settle();
       expect(listCalls, 2);
-      expect(events, [
-        'list:root:1',
-        'list:root:1',
-        'scrape:IPX-001.mp4',
-      ]);
+      expect(events, ['list:root:1', 'list:root:1', 'scrape:IPX-001.mp4']);
       expect(queue.progress.value['pan115']!.scrapeDone, 1);
       expect(queue.progress.value['pan115']!.rateLimited, isFalse);
     });
 
-    test('普通列取失败仍放弃本夹、不判限流', () async {
+    test('撞限流点「继续」立即续跑，不等退避到点', () async {
       final events = <String>[];
       final sleeps = <Duration>[];
       var listCalls = 0;
       final queue = noPauseQueue(
         events: events,
         sleeps: sleeps,
-        nowMs: () => 3000000,
+        nowMs: () => 2000000,
+        listerImpl: (folderId, page) async {
+          listCalls++;
+          if (listCalls == 1) {
+            throw Exception('HTTP 429');
+          }
+          return (files: [file('v1', 'IPX-001.mp4')], hasMore: false);
+        },
+      );
+      await queue.restore();
+      queue.onLoggedInProviders({'pan115'});
+      await settle();
+      expect(queue.progress.value['pan115']!.rateLimited, isTrue);
+      queue.resumeRateLimited('pan115');
+      await settle();
+      expect(listCalls, 2);
+      expect(queue.progress.value['pan115']!.scrapeDone, 1);
+      expect(queue.progress.value['pan115']!.rateLimited, isFalse);
+    });
+
+    test('普通列取失败放弃本夹不判限流、到点自动续轮（12.117）', () async {
+      final events = <String>[];
+      final sleeps = <Duration>[];
+      var listCalls = 0;
+      var now = 3000000;
+      final queue = noPauseQueue(
+        events: events,
+        sleeps: sleeps,
+        nowMs: () => now,
         listerImpl: (folderId, page) async {
           listCalls++;
           throw StateError('网络炸了');
@@ -853,10 +872,18 @@ void main() {
       await queue.restore();
       queue.onLoggedInProviders({'pan115'});
       await settle();
-      // 非限流错误：普通重试一次后放弃本夹，不标限流、不自动续跑。
+      // 非限流错误：普通重试一次后放弃本夹，不标限流。
       expect(listCalls, 2);
       expect(queue.progress.value['pan115']!.rateLimited, isFalse);
       expect(queue.progress.value['pan115']!.discovering, isFalse);
+      // 没到续轮时刻不重列；到点自动续轮（不停死等回页）。
+      queue.resumeUnfinished();
+      await settle();
+      expect(listCalls, 2);
+      now += const Duration(minutes: 3).inMilliseconds;
+      queue.resumeUnfinished();
+      await settle();
+      expect(listCalls, 4);
     });
   });
 
@@ -998,10 +1025,7 @@ void main() {
       expect(frozen.active, isFalse);
     }
 
-    PanScrapeService serviceWithAutoScrape(
-      Rig rig, {
-      required bool enabled,
-    }) =>
+    PanScrapeService serviceWithAutoScrape(Rig rig, {required bool enabled}) =>
         PanScrapeService(
           settings: testSettings().copyWith(autoScrape: enabled),
           adapters: {'fake': rig.adapter},
@@ -1039,9 +1063,7 @@ void main() {
     test('手动停：autoScrape 关时不续跑、不新起轮，开关重开后续跑', () async {
       final rig = failingThenOkRig();
       await exhaustErrors(rig);
-      rig.queue.reloadSettings(
-        serviceWithAutoScrape(rig, enabled: false),
-      );
+      rig.queue.reloadSettings(serviceWithAutoScrape(rig, enabled: false));
       final listerBefore = rig.listerCalls.length;
       rig.queue.resumeUnfinished();
       await settle();
@@ -1050,9 +1072,7 @@ void main() {
       await settle();
       expect(rig.listerCalls.length, listerBefore);
       // 开关重开：续跑立刻起轮，掉队任务终能刮完。
-      rig.queue.reloadSettings(
-        serviceWithAutoScrape(rig, enabled: true),
-      );
+      rig.queue.reloadSettings(serviceWithAutoScrape(rig, enabled: true));
       rig.queue.resumeUnfinished();
       await rig.tick();
       await settle();
@@ -1077,15 +1097,11 @@ void main() {
       rig.queue.onLoggedInProviders({'pan115'});
       await settle();
       expect(rig.adapter.calls, 1); // 首跑抛错，退避 10ms 待跑
-      rig.queue.reloadSettings(
-        serviceWithAutoScrape(rig, enabled: false),
-      );
+      rig.queue.reloadSettings(serviceWithAutoScrape(rig, enabled: false));
       await rig.tick(); // 假时钟过了退避点，但泵被开关挡住
       await settle();
       expect(rig.adapter.calls, 1);
-      rig.queue.reloadSettings(
-        serviceWithAutoScrape(rig, enabled: true),
-      );
+      rig.queue.reloadSettings(serviceWithAutoScrape(rig, enabled: true));
       await rig.tick();
       await settle();
       expect(rig.adapter.calls, 2);
@@ -1157,4 +1173,5 @@ void main() {
       expect(record!.meta, isNotNull);
       expect(record.meta!.actresses, contains('瀬戸環奈'));
     });
-  });}
+  });
+}

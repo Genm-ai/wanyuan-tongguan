@@ -8,10 +8,10 @@
 /// - 发现与刮削两阶段文案区分：发现中＝「正在翻页查找…」
 ///   （计数作「已找到 N · done/total」、进度条不定值，因
 ///   为总数还在涨）；刮削中＝「正在刮削」（done/total 定
-///   值）；处置中＝「正在移走广告…」；撞限流停下＝「请求
-///   太频繁，已停下」（计数作「已完成 done/total」，普通
-///   文字色、不是故障，右侧给「继续」按钮手动续跑，不自
-///   动续跑）；
+///   值）；处置中＝「正在移走广告…」；撞限流退避＝「请求
+///   太频繁，稍后自动继续」（计数作「已完成 done/total」，
+///   普通文字色、不是故障，右侧给「继续」按钮立即续跑，
+///   不点退避到点也自动续）；
 /// - 聚焦了具体网盘就显示那家，停在「全部网盘」显示汇总。
 library;
 
@@ -108,8 +108,8 @@ class _PanScrapeProgressBarState extends State<PanScrapeProgressBar> {
         widget.focusProviderId;
   }
 
-  /// 手动继续：聚焦了具体网盘只续那家，汇总视图续所有
-  /// 限流停下的网盘。只由用户点「继续」调。
+  /// 立即继续：聚焦了具体网盘只续那家，汇总视图续所有
+  /// 限流退避中的网盘。不点也会退避到点自动续跑。
   void _resumeRateLimited() {
     final snapshot = widget.queue.progress.value;
     if (widget.focusProviderId.isNotEmpty) {
@@ -138,9 +138,9 @@ class _PanScrapeProgressBarState extends State<PanScrapeProgressBar> {
       count = '${shown.scrapeDone}/${shown.scrapeTotal}';
       value = 1;
     } else if (shown.rateLimited) {
-      // 限流停下态（2026-12-11 起）：如实显停下、不自动
+      // 限流退避态（12.117 起）：如实显等待、到点自动
       // 续跑、不报错色，右侧给已完成计数与「继续」按钮。
-      label = '$_focusName 请求太频繁，已停下';
+      label = '$_focusName 请求太频繁，稍后自动继续';
       count = '已完成 ${shown.scrapeDone}/${shown.scrapeTotal}';
       value = null;
     } else if (shown.scrapeDone < shown.scrapeTotal) {
@@ -154,7 +154,8 @@ class _PanScrapeProgressBarState extends State<PanScrapeProgressBar> {
           : shown.scrapeDone / shown.scrapeTotal;
     } else if (shown.discovering) {
       label = '$_focusName 正在翻页查找…';
-      count = '已找到 ${shown.discovered} · ${shown.scrapeDone}/${shown.scrapeTotal}';
+      count =
+          '已找到 ${shown.discovered} · ${shown.scrapeDone}/${shown.scrapeTotal}';
       value = null; // 总数还在涨，不定值
     } else {
       label = '$_focusName 正在移走广告…';

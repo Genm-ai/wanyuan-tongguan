@@ -283,6 +283,9 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   /// 已试判死的线路 flag（取址失败自动换备选线路用，防循环）。
   final Set<String> _triedLineFlags = <String>{};
 
+  /// 已试判死的集下标（无 flag 直链集换备选记账，防来回弹）。
+  final Set<int> _triedEpisodeIndexes = <int>{};
+
   /// 首帧看门狗（F1）：create 后 arm、首帧到即解除；到期未出首帧
   /// 以 FirstFrameTimeoutException 走 _fail。此前这一段完全无界：
   /// 源已拿到、播放器既不出首帧也不发错误事件时，加载浮层会无限
@@ -2339,10 +2342,12 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // 就切过去同序号集再试（网盘/avdb 线被盾时不卡死在一条线）。
     if (!_hasDisplayed && !_switchingSeries) {
       _triedLineFlags.add(episodeLineFlag(widget.eps[_index].itemId));
+      _triedEpisodeIndexes.add(_index);
       final alternate = alternateLineEpisodeIndex(
         [for (final ep in widget.eps) ep.itemId],
         _index,
         _triedLineFlags,
+        triedIndexes: _triedEpisodeIndexes,
       );
       if (alternate != null) {
         unawaited(_selectEpisode(alternate));

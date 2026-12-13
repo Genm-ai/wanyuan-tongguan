@@ -22,10 +22,7 @@ void main() {
         classifyPlaybackFailureText('MediaCodec decoder_init_failed'),
         PlaybackFailureKind.decode,
       );
-      expect(
-        classifyPlaybackFailureText('视频解码失败'),
-        PlaybackFailureKind.decode,
-      );
+      expect(classifyPlaybackFailureText('视频解码失败'), PlaybackFailureKind.decode);
     });
 
     test('解码优先于网络：解码文案带 http 仍判解码', () {
@@ -37,7 +34,9 @@ void main() {
 
     test('网络类', () {
       expect(
-        classifyPlaybackFailureText('SocketException: connection reset by peer'),
+        classifyPlaybackFailureText(
+          'SocketException: connection reset by peer',
+        ),
         PlaybackFailureKind.network,
       );
       expect(
@@ -201,8 +200,32 @@ void main() {
       expect(alternateLineEpisodeIndex(ids, 2, {'VIP', '在线'}), 4);
       expect(alternateLineEpisodeIndex(ids, 4, {'VIP', '在线', '网盘'}), null);
     });
-    test('无 flag 集不换线', () {
+    test('无 flag 单集无备选回 null', () {
       expect(alternateLineEpisodeIndex(['plain'], 0, {}), null);
+    });
+    test('无 flag 直链集失败换带 flag 备选线（JUNY-117 MemoJav）', () {
+      const mixed = [
+        'https://cdn.example.com/juny-117.m3u8',
+        '在线\u0001site:juny-117',
+        '网盘\u0001pan:juny-117',
+      ];
+      expect(alternateLineEpisodeIndex(mixed, 0, {''}, triedIndexes: {0}), 1);
+      expect(
+        alternateLineEpisodeIndex(mixed, 1, {'', '在线'}, triedIndexes: {0, 1}),
+        2,
+      );
+    });
+    test('无 flag 多集逐个试不来回弹', () {
+      const plain = ['a.m3u8', 'b.m3u8', 'c.m3u8'];
+      expect(alternateLineEpisodeIndex(plain, 0, {''}, triedIndexes: {0}), 1);
+      expect(
+        alternateLineEpisodeIndex(plain, 1, {''}, triedIndexes: {0, 1}),
+        2,
+      );
+      expect(
+        alternateLineEpisodeIndex(plain, 2, {''}, triedIndexes: {0, 1, 2}),
+        null,
+      );
     });
   });
 }

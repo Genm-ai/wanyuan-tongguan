@@ -146,29 +146,29 @@ Future<(ActressPyLineProbeStatus, ActressPyLineHit?)> actressPyLineProbe({
   // 批）。区作用域只罩住本探活的异步链：同链的 search/
   // detail/resolve 三步都吃长值，链外一切调用（含并发的
   // 快源探活与竞速）仍是默认 70 秒。
-  return PyBridge.withStepTimeout(timeout, run).timeout(
+  return PyBridge.withStepTimeout(
     timeout,
-    onTimeout: () => (ActressPyLineProbeStatus.failed, null),
-  );
+    run,
+  ).timeout(timeout, onTimeout: () => (ActressPyLineProbeStatus.failed, null));
 }
 
-Future<(ActressPyLineProbeStatus, ActressPyLineHit?)>
-_actressPyLineProbeRun({
+Future<(ActressPyLineProbeStatus, ActressPyLineHit?)> _actressPyLineProbeRun({
   required AppRepository repository,
   required String sourceId,
   required String code,
 }) async {
   final target = actressCodeKey(code);
   if (target.isEmpty) return (ActressPyLineProbeStatus.empty, null);
+  final candidates = <Drama>[];
+  var anyError = false;
   try {
-    Drama? drama;
     if (sourceId == 'missav') {
-      drama = Drama(id: code.trim(), source: 'missav', title: code.trim());
+      candidates.add(
+        Drama(id: code.trim(), source: 'missav', title: code.trim()),
+      );
     } else if (sourceId == 'chaoliu') {
-      drama = Drama(
-        id: 'code_${code.trim()}',
-        source: 'chaoliu',
-        title: code.trim(),
+      candidates.add(
+        Drama(id: 'code_${code.trim()}', source: 'chaoliu', title: code.trim()),
       );
     } else {
       final page = await repository.searchProgress(sourceId, code.trim());
@@ -179,27 +179,42 @@ _actressPyLineProbeRun({
         if (actressCodeKey(item.title).contains(target) ||
             actressCodeKey(item.id).contains(target) ||
             (hitCode != null && avCodeKeysOverlap(hitCode, code))) {
-          drama = item;
-          break;
+          candidates.add(item);
         }
       }
-      if (drama == null) return (ActressPyLineProbeStatus.empty, null);
     }
-    final detail = await repository.detail(drama);
-    if (detail.episodes.isEmpty) {
-      return (ActressPyLineProbeStatus.empty, null);
-    }
-    final plan = await repository.resolve(drama, detail.episodes.first);
-    if (plan.needsParse || plan.url.trim().isEmpty) {
-      return (ActressPyLineProbeStatus.empty, null);
-    }
-    return (
-      ActressPyLineProbeStatus.found,
-      ActressPyLineHit(drama: drama, detail: detail, plan: plan),
-    );
   } catch (_) {
     return (ActressPyLineProbeStatus.failed, null);
   }
+  if (candidates.isEmpty) return (ActressPyLineProbeStatus.empty, null);
+  // 首个命中取流失败不判整线死（JUNY-117 MemoJav 诊断）：
+  // 同番号多命中（分段/镜像条目）逐个试详情+各集解析，
+  // 首个出真直链的胜出；全灭才按有无抛错分 failed/empty。
+  for (final drama in candidates) {
+    final DramaDetail detail;
+    try {
+      detail = await repository.detail(drama);
+    } catch (_) {
+      anyError = true;
+      continue;
+    }
+    for (final episode in detail.episodes) {
+      try {
+        final plan = await repository.resolve(drama, episode);
+        if (plan.needsParse || plan.url.trim().isEmpty) continue;
+        return (
+          ActressPyLineProbeStatus.found,
+          ActressPyLineHit(drama: drama, detail: detail, plan: plan),
+        );
+      } catch (_) {
+        anyError = true;
+      }
+    }
+  }
+  return (
+    anyError ? ActressPyLineProbeStatus.failed : ActressPyLineProbeStatus.empty,
+    null,
+  );
 }
 
 /// 按番号在 py 链里查一条可播线路：探活的兼容包装，命中
@@ -237,16 +252,12 @@ DramaDetail actressPyLineDetail({
     cover: hit.drama.cover,
     tags: [code],
   );
-  return DramaDetail(
-    drama,
-    [
-      Episode({
-        'id': hit.plan.url,
-        'title': '正片',
-        'direct': true,
-        'headers': hit.plan.headers,
-      }, 1),
-    ],
-    backdrop: hit.drama.cover,
-  );
+  return DramaDetail(drama, [
+    Episode({
+      'id': hit.plan.url,
+      'title': '正片',
+      'direct': true,
+      'headers': hit.plan.headers,
+    }, 1),
+  ], backdrop: hit.drama.cover);
 }

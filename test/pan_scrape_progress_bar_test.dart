@@ -259,13 +259,13 @@ void main() {
     await tester.pump();
     expect(listCalls, 1);
     expect(find.byKey(const ValueKey('pan-scrape-progress-bar')), findsOneWidget);
-    expect(find.text('115网盘 请求太频繁，已停下'), findsOneWidget);
+    expect(find.text('115网盘 请求太频繁，稍后自动继续'), findsOneWidget);
     expect(find.text('已完成 0/0'), findsOneWidget);
     expect(find.text('继续'), findsOneWidget);
     // 不是故障：文案颜色是普通副文字色，不是报错色。
     final context = tester.element(find.byKey(const ValueKey('pan-scrape-progress-bar')));
     final theme = Theme.of(context);
-    final label = tester.widget<Text>(find.text('115网盘 请求太频繁，已停下'));
+    final label = tester.widget<Text>(find.text('115网盘 请求太频繁，稍后自动继续'));
     expect(label.style?.color, theme.colorScheme.onSurfaceVariant);
     expect(label.style?.color, isNot(theme.colorScheme.error));
     // 点「继续」：重列同一页、停下文案消失、进入刮削中。
@@ -277,7 +277,7 @@ void main() {
     });
     await tester.pump();
     expect(listCalls, 2);
-    expect(find.text('115网盘 请求太频繁，已停下'), findsNothing);
+    expect(find.text('115网盘 请求太频繁，稍后自动继续'), findsNothing);
     expect(find.textContaining('115网盘 正在刮削'), findsOneWidget);
     scrapeGate.complete(null);
   });

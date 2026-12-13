@@ -2392,7 +2392,9 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
           attempts.add(line);
         }
       }
-      // ③ 池序第一条还没试过的可播线路。
+      // ③ 池序全部还没试过的可播线路（JUNY-117 定根：此前
+      // 只挑第一条，它取流失败就收场，后面能播的备选从不
+      // 试）：逐条试到出画为止，试过的记账防循环。
       for (final line in _lines) {
         if (_autoTried.contains(line.id)) continue;
         if (attempts.any((row) => row.id == line.id)) continue;
@@ -2405,7 +2407,6 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
         }
         if (line.target != null || line.resolver != null) {
           attempts.add(line);
-          break;
         }
       }
       for (final candidate in attempts) {

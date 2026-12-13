@@ -263,28 +263,41 @@ String episodeLineFlag(String itemId) {
 /// 诊断：avdb 线 playrandom 被盾，静默重试同线 4 次全灭后直接
 /// 报错，其余线路没试）：在集表里找另一条线路（flag 不同、
 /// 未试过）的同序号集——同 flag 内的序号对位到新 flag 同序号，
-/// 新 flag 集数不够退它第一集。找不到回 null。
+/// 新 flag 集数不够退它第一集。当前集无 flag（直链集，如
+/// MemoJav 点播的 direct 集，JUNY-117 诊断）时此前直接回
+/// null 不换线：改认集表里未试过的带 flag 线、再认未试过的
+/// 无 flag 集（靠 [triedIndexes] 记账防来回弹）。找不到回 null。
 int? alternateLineEpisodeIndex(
   List<String> itemIds,
   int currentIndex,
-  Set<String> triedFlags,
-) {
+  Set<String> triedFlags, {
+  Set<int> triedIndexes = const {},
+}) {
   if (currentIndex < 0 || currentIndex >= itemIds.length) return null;
   final currentFlag = episodeLineFlag(itemIds[currentIndex]);
-  if (currentFlag.isEmpty) return null;
   var ordinal = 0;
-  for (var i = 0; i < currentIndex; i++) {
-    if (episodeLineFlag(itemIds[i]) == currentFlag) ordinal++;
+  if (currentFlag.isNotEmpty) {
+    for (var i = 0; i < currentIndex; i++) {
+      if (episodeLineFlag(itemIds[i]) == currentFlag) ordinal++;
+    }
   }
   final byFlag = <String, List<int>>{};
   for (var i = 0; i < itemIds.length; i++) {
+    if (i == currentIndex || triedIndexes.contains(i)) continue;
     final flag = episodeLineFlag(itemIds[i]);
     if (flag.isEmpty || flag == currentFlag || triedFlags.contains(flag)) {
       continue;
     }
     byFlag.putIfAbsent(flag, () => []).add(i);
   }
-  if (byFlag.isEmpty) return null;
-  final indexes = byFlag.values.first;
-  return indexes[ordinal < indexes.length ? ordinal : 0];
+  if (byFlag.isNotEmpty) {
+    final indexes = byFlag.values.first;
+    return indexes[ordinal < indexes.length ? ordinal : 0];
+  }
+  // 无带 flag 备选：未试过的无 flag 集也算一条备选线。
+  for (var i = 0; i < itemIds.length; i++) {
+    if (i == currentIndex || triedIndexes.contains(i)) continue;
+    if (episodeLineFlag(itemIds[i]).isEmpty) return i;
+  }
+  return null;
 }

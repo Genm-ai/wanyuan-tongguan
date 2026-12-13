@@ -59,8 +59,7 @@ class _FakeRepository extends AppRepository {
   Future<String> cover(Drama drama, {bool force = false}) async => drama.cover;
 
   @override
-  Future<DramaDetail> detail(Drama drama) async =>
-      DramaDetail(drama, const []);
+  Future<DramaDetail> detail(Drama drama) async => DramaDetail(drama, const []);
 
   @override
   Future<PlaybackPlan> resolve(
@@ -101,6 +100,33 @@ class _ProbeRepository extends _FakeRepository {
   }) async => const PlaybackPlan(url: 'https://cdn.example.com/x.m3u8');
 }
 
+/// 多命中假仓库：首个命中详情取流抛错、第二个命中出直链。
+class _MultiHitRepository extends _FakeRepository {
+  @override
+  Future<CatalogPage> searchProgress(String source, String query) async =>
+      CatalogPage([
+        Drama(id: 'first', source: source, title: 'JUNY-117'),
+        Drama(id: 'second', source: source, title: 'JUNY-117'),
+      ]);
+
+  @override
+  Future<DramaDetail> detail(Drama drama) async {
+    if (drama.id == 'first') throw StateError('取流失败');
+    return DramaDetail(drama, [
+      Episode({'id': 'ep2', 'title': '正片'}, 1),
+    ]);
+  }
+
+  @override
+  Future<PlaybackPlan> resolve(
+    Drama drama,
+    Episode episode, {
+    int quality = 0,
+    int route = 0,
+    bool adBlock = true,
+  }) async => const PlaybackPlan(url: 'https://cdn.example.com/juny-117.m3u8');
+}
+
 /// 关联作品页记录型假仓库：按站给预置行、记目录调用。
 class _RecordingRepository extends _FakeRepository {
   _RecordingRepository(this.rowsBySource);
@@ -118,7 +144,9 @@ class _RecordingRepository extends _FakeRepository {
     Map<String, String> filters = const {},
   }) async {
     calls.add((source, page, category));
-    final rows = page == 1 ? (rowsBySource[source] ?? const <Drama>[]) : const <Drama>[];
+    final rows = page == 1
+        ? (rowsBySource[source] ?? const <Drama>[])
+        : const <Drama>[];
     return CatalogPage(rows, page: page, hasMore: false);
   }
 }
@@ -246,6 +274,18 @@ void main() {
       expect(repository.searchProgressCalls, 0);
       expect(repository.detailDrama?.id, 'code_SSIS-123');
       expect(repository.detailDrama?.source, 'chaoliu');
+    });
+
+    test('首个命中取流失败试下一个命中（JUNY-117 MemoJav）', () async {
+      final repository = _MultiHitRepository();
+      final (status, hit) = await actressPyLineProbe(
+        repository: repository,
+        sourceId: 'memojav',
+        code: 'JUNY-117',
+      );
+      expect(status, ActressPyLineProbeStatus.found);
+      expect(hit?.drama.id, 'second');
+      expect(hit?.plan.url, 'https://cdn.example.com/juny-117.m3u8');
     });
 
     test('missav 探活口径不变：直达详情吃番号本身', () async {
@@ -424,7 +464,8 @@ void main() {
     });
 
     test('javpk 搜索认亲：跳过近似番号、认准目标文章', () {
-      final html = '<a href="/article/aaa.html">[SSIS-124 别的片]</a>'
+      final html =
+          '<a href="/article/aaa.html">[SSIS-124 别的片]</a>'
           '<a href="/article/bbb.html">[SSIS-123 目标片]</a>';
       expect(javpkArticlePathOf(html, 'SSIS-123'), '/article/bbb.html');
       expect(javpkArticlePathOf(html, 'SSIS-999'), isNull);
@@ -447,7 +488,8 @@ void main() {
     });
 
     test('1wk 搜索认亲：帖子卡时间行番号命中才认', () {
-      final html = '<div class="post grid">'
+      final html =
+          '<div class="post grid">'
           '<a href="/c/xyz123">图</a><span class="time">SSIS-123</span></div>'
           '<div class="post grid">'
           '<a href="/c/other">图</a><span class="time">SSIS-124</span></div>';
