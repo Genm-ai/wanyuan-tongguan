@@ -29,10 +29,12 @@ const Duration kTgAuthVerifyWindow = Duration(minutes: 2);
 const String kTgGroupInviteUrl = 'https://t.me/+KcwQEM-7SqA0M2Rl';
 
 /// 一键自动注册链接（2026-12-13 用户令「机器人注册自动注册」）：
-/// 带着本机 device_id 直接打开机器人面板（Mini App startapp 参数），
-/// Worker 收到后在面板里就把 device <-> tg 绑好，用户不用复制注册 ID、
-/// 不用回软件粘贴——软件这边轮询 /check，绑上就自动解锁。
+/// 带着本机 device_id 深链进机器人私聊（?start=dev_<id>），机器人回
+/// 一个 web_app 面板按钮，点开带 initData 身份，Worker 在面板里把
+/// device <-> tg 绑好，用户不用复制注册 ID、不用回软件粘贴——软件
+/// 这边轮询 /check，绑上就自动解锁。不走 ?startapp= 直达：未配
+/// Main Mini App 时 startapp 打开不带身份，新号面板「没拿到 TG 身份」。
 Uri tgAuthAutoBindUri(String deviceId) => Uri.parse(
       'https://t.me/${kTgAuthBotUsername.replaceFirst('@', '')}'
-      '?startapp=dev_${Uri.encodeComponent(deviceId)}',
+      '?start=dev_${Uri.encodeComponent(deviceId)}',
     );

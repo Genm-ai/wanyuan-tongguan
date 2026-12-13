@@ -941,6 +941,24 @@ async function handleRequestInner(request, env, deps = {}) {
       // 这里拿到 payload 就直接给一个带 device 的面板按钮：点一下面板
       // 自动绑定，用户不用复制注册 ID。
       const payloadArg = text.split(/\s+/)[1] || '';
+      if (payloadArg === 'panel') {
+        // 群里 web_app 按钮 Telegram 不让发，群按钮走 t.me/bot?start=panel
+        // 深链进私聊，这里回一个 web_app 按钮：点开面板带 initData 身份。
+        // startapp 直达未配 Main Mini App 时不带身份，新号打开就是
+        // 「没拿到 TG 身份」，一律不走 startapp。
+        await tgApi(env, 'sendMessage', {
+          chat_id: chatId,
+          text: '点下面「打开鸿蒙视界面板」，打开自动检测在不在鸿蒙群，'
+            + '在群自动注册绑定（也可以点聊天底部菜单按钮打开）。',
+          reply_markup: {
+            inline_keyboard: [[{
+              text: '打开鸿蒙视界面板',
+              web_app: { url: env.PANEL_URL || DEFAULT_PANEL_URL },
+            }]],
+          },
+        }, fetchImpl);
+        return json({ ok: true });
+      }
       const autoDevice = /^dev_([A-Za-z0-9_-]{16,128})$/.exec(payloadArg);
       if (autoDevice) {
         await tgApi(env, 'sendMessage', {
@@ -1053,6 +1071,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
       <button class="btn hide" id="claim-btn" onclick="claimReg(false)">重新领取</button>
       <button class="btn ghost hide" id="rebind-btn" onclick="confirmRebind()">换设备重新绑定</button>
       <button class="btn ghost" onclick="copyReg()">复制注册 ID</button>
+      <a class="btn hide" id="bot-btn" href="https://t.me/minsaav_bot?start=panel" target="_blank" rel="noopener">私聊机器人打开面板（带身份）</a>
       <a class="btn ghost" href="https://t.me/+KcwQEM-7SqA0M2Rl" target="_blank" rel="noopener">进鸿蒙群</a>
     </div>
     <div class="card muted">
@@ -1143,7 +1162,10 @@ export const PANEL_HTML = `<!DOCTYPE html>
       document.getElementById('u-name').textContent = '没拿到 TG 身份';
       document.getElementById('reg-id').textContent = '自动检测失败';
       document.getElementById('reg-hint').textContent =
-        '这种打开方式没带身份：关掉本页，从机器人聊天底部菜单按钮「鸿蒙视界面板」打开，或点群里「直接注册」。';
+        '这种打开方式没带 TG 身份（新号直达链接常见）：点下面「私聊机器人打开面板」，'
+        + '进私聊点机器人发的面板按钮或聊天底部菜单按钮打开，就带身份自动注册；'
+        + '也可以回群里点「直接注册」。';
+      document.getElementById('bot-btn').classList.remove('hide');
       var cb = document.getElementById('claim-btn');
       cb.textContent = '重新检测';
       cb.onclick = function () { window.location.reload(); };

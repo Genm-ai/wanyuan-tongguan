@@ -221,6 +221,18 @@ test('按钮面板：/start 欢迎语+按钮，callback 查状态/说明', async
   assert.match(sent.at(-1).payload.text, /鸿蒙群状态：在鸿蒙群内/);
 });
 
+test('/start panel 深链：回 web_app 面板按钮带身份（群按钮走此路）', async () => {
+  const { env } = await makeEnv();
+  const sent = [];
+  const deps = { fetch: makeFetch({ sent }), now: () => 1_700_000_000 };
+  await handleRequest(hook({
+    message: { text: '/start panel', from: { id: 42 }, chat: { id: 42, type: 'private' } },
+  }), env, deps);
+  const kb = sent.at(-1).payload.reply_markup.inline_keyboard.flat();
+  assert.ok(kb.some((b) => b.web_app?.url.endsWith('/panel')));
+  assert.ok(!kb.some((b) => (b.url || '').includes('startapp')));
+});
+
 test('一号一设备：新绑顶旧绑', async () => {
   const { env } = await makeEnv();
   const deps = { fetch: makeFetch(), now: () => 1_700_000_000 };
