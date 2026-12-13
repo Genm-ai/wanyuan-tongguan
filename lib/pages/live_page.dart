@@ -768,8 +768,11 @@ class _LivePageState extends State<LivePage> {
     // 装载无界等待会让弹窗永远打不开（装载卡住时用户点切源没反应）：
     // 最多等 3 秒，超时先按现有源表开弹窗，装载在后台继续、下次
     // 打开即齐。
+    // 直播源还没组出来（只剩原生两源）时多等：慢机装载/自愈
+    // 超过 3 秒就开弹窗，用户看到的正是「直播源没了」，
+    // 有人快有人慢（2026-12-13 定根）。已齐时 3 秒足够。
     await SiteLibraryService.instance.ensureLoadedForRead().timeout(
-      const Duration(seconds: 3),
+      Duration(seconds: LiveSources.sqlSources.isEmpty ? 30 : 3),
       onTimeout: () {},
     );
     if (!mounted) return;

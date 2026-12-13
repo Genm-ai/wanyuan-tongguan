@@ -221,4 +221,48 @@ void main() {
     );
     expect(LiveSources.sqlSources, isEmpty);
   });
+
+  test('站表整表无直播行（覆盖装残留）ensure 自愈找回 26 源口径', () async {
+    await File('${libDir.path}/site_library.db').writeAsString('DB');
+    var healed = false;
+    final service = SiteLibraryService(
+      supportDirectoryProvider: () async => root,
+      readExecutorFactory: (_) async => _FakeExecutor(
+        healed
+            ? stationRows()
+            : [
+                {
+                  'site_id': 'video1',
+                  'canon_id': 'video1',
+                  'name': '影视站一',
+                  'kind': 'pyImport',
+                  'zone': 'video',
+                  'content_type': null,
+                  'is_adult': 0,
+                  'sort_order': 1,
+                  'verify_note': null,
+                },
+              ],
+        healed ? codeRows() : const [],
+      ),
+      assetLoader: (_) async => '[]',
+      assetBytesLoader: (_) async =>
+          ByteData.view(Uint8List.fromList(utf8.encode('x')).buffer),
+    );
+    await service.load();
+    expect(service.hasLiveStations, isFalse);
+    expect(LiveSources.sqlSources, isEmpty);
+    // 无直播站表不得写 DB 索引缓存毒化冷启。
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(
+      await File('${libDir.path}/stations_index_db.json').exists(),
+      isFalse,
+    );
+    healed = true;
+    await service.ensureLoadedForRead();
+    expect(
+      LiveSources.sqlSources.map((s) => s.id),
+      containsAll(['livem3u1', 'liveplat1']),
+    );
+  });
 }
