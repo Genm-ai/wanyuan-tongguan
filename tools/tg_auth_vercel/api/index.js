@@ -6,12 +6,12 @@
 // 这里按原路径重建 Request，worker.js 路由表一行不用改。
 
 import { handleRequest } from '../lib/worker.js';
-import { makeRedisKv } from '../lib/store.js';
+import { makeKv } from '../lib/store.js';
 
 let kvSingleton = null;
 
 export function buildEnv(env = process.env) {
-  if (!kvSingleton) kvSingleton = makeRedisKv(env);
+  if (!kvSingleton) kvSingleton = makeKv(env);
   return {
     TG_AUTH: kvSingleton,
     BOT_TOKEN: env.BOT_TOKEN,
@@ -23,6 +23,8 @@ export function buildEnv(env = process.env) {
     RELEASE_REPO: env.RELEASE_REPO,
     CHANNEL_URL: env.CHANNEL_URL,
     SITES_JSON: env.SITES_JSON,
+    SIGN_PROXY_URL: env.SIGN_PROXY_URL,
+    INTERNAL_SECRET: env.INTERNAL_SECRET,
   };
 }
 

@@ -6,7 +6,7 @@
 //   CF_TOKEN CF_ACCOUNT_ID CF_KV_NAMESPACE_ID
 //   UPSTASH_REDIS_REST_URL UPSTASH_REDIS_REST_TOKEN（或 KV_REST_API_*）
 // 用法：node scripts/migrate_kv.mjs [--dry-run]
-import { makeRedisKv } from '../lib/store.js';
+import { makeKv } from '../lib/store.js';
 
 const dryRun = process.argv.includes('--dry-run');
 const { CF_TOKEN, CF_ACCOUNT_ID, CF_KV_NAMESPACE_ID } = process.env;
@@ -14,7 +14,7 @@ if (!CF_TOKEN || !CF_ACCOUNT_ID || !CF_KV_NAMESPACE_ID) {
   console.error('缺 CF_TOKEN / CF_ACCOUNT_ID / CF_KV_NAMESPACE_ID');
   process.exit(1);
 }
-const kv = makeRedisKv();
+const kv = makeKv();
 const base = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}` +
   `/storage/kv/namespaces/${CF_KV_NAMESPACE_ID}`;
 const headers = { authorization: `Bearer ${CF_TOKEN}` };

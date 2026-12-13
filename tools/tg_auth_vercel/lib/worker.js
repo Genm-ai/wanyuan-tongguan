@@ -31,6 +31,9 @@
 //                    一号一设备；已绑定再要注册 ID 须走换设备重绑
 //                    （二次确认），发码即作废旧绑定，旧凭证不能续期
 //   cache:release  → 最新 Release 缓存（10 分钟，防 GitHub 限流）
+//   preset:pool    → {exp, ids:{<ID>:0|tg_id|-1}, assigned:{<ID>:exp}}
+//                    预设注册 ID 池 2000 个单 key（只写 1 次）；注册时
+//                    随机抽一个私发本人，用过作废不重复，未发放不可抢。
 
 const REG_TTL_SECONDS = 600;
 // KV 多留 1 小时：过期码能明示 expired、已用码能幂等回放/明示 used，
@@ -223,7 +226,28 @@ async function checkMember(env, tgId, fetchImpl, { cachePositive = false } = {})
   return value;
 }
 
-async function issueUnlock(env, deviceId, tgId, now) {
+async function issueUnlock(env, deviceId, tgId, now, fetchImpl = fetch) {
+  // 2026-12-13 迁 Vercel 混合口径：SIGNING_KEY_JWK/SOURCE_KEY 只在
+  // CF secret 里读不出来、壳内嵌公钥验签换钥必断旧版。Vercel 版
+  // （面板/注册/存储，节流全保留）签凭证时代理回 CF 内部端点
+  // /internal/issue，CF 只签名不写 KV（写额度不再卡注册）。
+  // CF 版不设 SIGN_PROXY_URL，走本地签名原路。
+  if (env.SIGN_PROXY_URL && env.INTERNAL_SECRET) {
+    const res = await fetchImpl(env.SIGN_PROXY_URL, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-internal-secret': env.INTERNAL_SECRET,
+        'user-agent': 'hongmeng-vercel/1.0',
+      },
+      body: JSON.stringify({ device_id: deviceId, tg_id: tgId }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.credential) {
+      throw new Error(`sign proxy failed: ${res.status}`);
+    }
+    return data;
+  }
   const exp = now() + CREDENTIAL_TTL_SECONDS;
   const credential = await signCredential(env, {
     tg_id: tgId,
@@ -344,6 +368,11 @@ async function issueRegId(env, tgId, fetchImpl, now,
   // 面板自动发码：已有未过期码直接复用同一串，重开面板不作废
   // 用户正在软件里填的码；手动领取/重绑仍发新码作废旧码。
   if (reuse && oldId) {
+    const pool0 = await presetPool(env);
+    if (pool0 && pool0.ids[oldId] === tgId &&
+        (pool0.assigned?.[oldId] ?? 0) > now()) {
+      return { regId: oldId, expiresIn: pool0.assigned[oldId] - now(), rebound: false };
+    }
     const raw = await env.TG_AUTH.get(`reg:${oldId}`);
     if (raw) {
       try {
@@ -355,6 +384,16 @@ async function issueRegId(env, tgId, fetchImpl, now,
     }
   }
   if (oldId) await env.TG_AUTH.delete(`reg:${oldId}`);
+  // 预设池优先：随机抽一个未用 ID 私发本人（用户令「用户注册从帖子
+  // 上随机发ID」），抽中即绑定 tg、用过作废不重复；池空/无池回落
+  // 原随机生成。旧预设码同时作废，防一人数码。
+  const presetId = await drawPresetId(env, tgId, oldId, now);
+  if (presetId) {
+    await env.TG_AUTH.put(`regof:${tgId}`, presetId, {
+      expirationTtl: REG_KV_TTL_SECONDS,
+    });
+    return { regId: presetId, expiresIn: REG_TTL_SECONDS, rebound: Boolean(bound && rebind) };
+  }
   const regId = randomRegId();
   await env.TG_AUTH.put(
     `reg:${regId}`,
@@ -365,6 +404,77 @@ async function issueRegId(env, tgId, fetchImpl, now,
     expirationTtl: REG_KV_TTL_SECONDS,
   });
   return { regId, expiresIn: REG_TTL_SECONDS, rebound: Boolean(bound && rebind) };
+}
+
+
+// ---------------------------------------------------------------------------
+// 预设注册 ID 池（2026-12-13 用户令：鉴权频道预设 2000 个 ID，
+// 「用户注册从帖子上随机发ID」）
+// 口径：2000 个 ID 预生成存单 key preset:pool（只写 1 次，今日 KV
+// 写额度满逐个写必爆）；频道帖只公告不公布清单——用户注册时机器人
+// 从池里随机抽一个未用 ID 私发本人，抽中即绑 tg_id、用过作废不
+// 重复，未发放的 ID 填了也不认（防抢用）。claim 后绑真实 tg，
+// 退群失效/一号一设备口径与正常注册完全一致。池抽空回落原随机
+// 生成发码。ids 值：0 未用 / tg_id 已发放 / -1 已用或作废；
+// assigned 记发放过期时间（10 分钟，同正常码）。
+// ---------------------------------------------------------------------------
+
+async function presetPool(env) {
+  const raw = await env.TG_AUTH.get('preset:pool');
+  if (!raw) return null;
+  try {
+    const pool = JSON.parse(raw);
+    if (!pool || typeof pool.ids !== 'object' || !pool.ids) return null;
+    return pool;
+  } catch (_) { return null; }
+}
+
+// 随机抽一个未用预设 ID 发给 tgId；无池/池空/池过期回 null 走原路。
+export async function drawPresetId(env, tgId, oldId, now) {
+  // 三路鉴权单抽口径：Vercel 主路抽池，CF 兜底设 PRESET_DRAW=0
+  // 不抽（两边各存一份池、都抽会同 ID 双发两人）；CF 兜底走原
+  // 随机发码，池数据以 Vercel/Upstash 为准。
+  if (env.PRESET_DRAW === '0') return null;
+  const pool = await presetPool(env);
+  if (!pool || (pool.exp && pool.exp < now())) return null;
+  const free = Object.keys(pool.ids).filter((id) => pool.ids[id] === 0);
+  if (!free.length) return null;
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  const regId = free[buf[0] % free.length];
+  pool.ids[regId] = tgId;
+  pool.assigned = pool.assigned || {};
+  pool.assigned[regId] = now() + REG_TTL_SECONDS;
+  if (oldId && pool.ids[oldId] === tgId) {
+    pool.ids[oldId] = -1;
+    delete pool.assigned[oldId];
+  }
+  await env.TG_AUTH.put('preset:pool', JSON.stringify(pool));
+  return regId;
+}
+
+// 返回 null=不是预设 ID（走原 invalid 口径）；否则 {ok,tgId} / {error}
+async function claimPreset(env, deviceId, regId, deviceName, now, fetchImpl) {
+  const pool = await presetPool(env);
+  if (!pool || !(regId in pool.ids)) return null;
+  const v = pool.ids[regId];
+  if (v === -1) return { error: 'used_reg' };
+  if (v === 0) return { error: 'invalid_reg' }; // 未发放不可抢填
+  const tgId = v;
+  if ((pool.assigned?.[regId] ?? 0) < now()) return { error: 'expired_reg' };
+  const member = await checkMember(env, tgId, fetchImpl);
+  if (!member.ok) return { error: 'lookup_failed' };
+  if (!member.inGroup) return { error: 'not_member', tg_id: tgId };
+  await safePut(env, `regdone:${regId}`,
+    JSON.stringify({ device_id: deviceId, tg_id: tgId }),
+    { expirationTtl: REG_KV_TTL_SECONDS });
+  const wrote = await bindDevice(env, deviceId, tgId, now, deviceName);
+  if (!wrote) return { error: 'quota_exceeded' };
+  pool.ids[regId] = -1;
+  if (pool.assigned) delete pool.assigned[regId];
+  await safePut(env, 'preset:pool', JSON.stringify(pool));
+  await safeDelete(env, `regof:${tgId}`);
+  return { ok: true, tgId };
 }
 
 // ---------------------------------------------------------------------------
@@ -400,35 +510,53 @@ export async function verifyInitDataDetailed(initData, botToken, nowSeconds) {
   if (typeof initData !== 'string' || !initData) {
     return { user: null, reason: 'empty' };
   }
-  const params = new URLSearchParams(initData);
-  const hash = params.get('hash');
-  if (!hash) return { user: null, reason: 'no_hash' };
-  const pairs = [];
-  for (const [k, v] of params.entries()) {
-    if (k !== 'hash' && k !== 'signature') pairs.push(`${k}=${v}`);
-  }
-  pairs.sort();
-  const secret = await hmacSha256(
-    new TextEncoder().encode('WebAppData'),
-    botToken,
-  );
-  const expected = hex(await hmacSha256(secret, pairs.join('\n')));
-  if (expected !== hash.toLowerCase()) {
-    return { user: null, reason: 'bad_signature' };
-  }
-  const authDate = Number(params.get('auth_date') ?? 0);
-  if (!authDate || nowSeconds - authDate > INITDATA_MAX_AGE_SECONDS) {
-    return { user: null, reason: 'expired' };
-  }
+  // 2026-12-13 bad_signature 定根：官方算法自构造 initData 线上实测
+  // 验通（排除 signature），用户真机 hash 来源 initData 长度 544 却
+  // bad_signature——个别客户端 hash 里 tgWebAppData 多一层编码，
+  // 前端解一层后仍是 %3D/%26 形态，或旧客户端 hash 把 signature
+  // 计入 data-check-string。服务端多路兜底：原文/再解一层 ×
+  // 排除/计入 signature，任一验通即认；伪造仍全路拒。
+  const candidates = [initData];
   try {
-    const user = JSON.parse(params.get('user') ?? 'null');
-    if (!user || typeof user.id !== 'number') {
-      return { user: null, reason: 'no_user' };
+    const decoded = decodeURIComponent(initData);
+    if (decoded !== initData) candidates.push(decoded);
+  } catch (_) { /* 非法编码只走原文 */ }
+  let sawHash = false;
+  for (const candidate of candidates) {
+    const params = new URLSearchParams(candidate);
+    const hash = params.get('hash');
+    if (!hash) continue;
+    sawHash = true;
+    for (const excludeSignature of [true, false]) {
+      const pairs = [];
+      for (const [k, v] of params.entries()) {
+        if (k === 'hash') continue;
+        if (excludeSignature && k === 'signature') continue;
+        pairs.push(`${k}=${v}`);
+      }
+      pairs.sort();
+      const secret = await hmacSha256(
+        new TextEncoder().encode('WebAppData'),
+        botToken,
+      );
+      const expected = hex(await hmacSha256(secret, pairs.join('\n')));
+      if (expected !== hash.toLowerCase()) continue;
+      const authDate = Number(params.get('auth_date') ?? 0);
+      if (!authDate || nowSeconds - authDate > INITDATA_MAX_AGE_SECONDS) {
+        return { user: null, reason: 'expired' };
+      }
+      try {
+        const user = JSON.parse(params.get('user') ?? 'null');
+        if (!user || typeof user.id !== 'number') {
+          return { user: null, reason: 'no_user' };
+        }
+        return { user, reason: null };
+      } catch (_) {
+        return { user: null, reason: 'no_user' };
+      }
     }
-    return { user, reason: null };
-  } catch (_) {
-    return { user: null, reason: 'no_user' };
   }
+  return { user: null, reason: sawHash ? 'bad_signature' : 'no_hash' };
 }
 
 export async function verifyInitData(initData, botToken, nowSeconds) {
@@ -738,6 +866,22 @@ async function handleRequestInner(request, env, deps = {}) {
   const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
   const url = new URL(request.url);
 
+  // 2026-12-13 迁 Vercel：CF 令牌无 DNS 权限改不了 tgauth 解析，
+  // CF 版退为反向代理（只转发不写 KV，Workers 请求额度远未满），
+  // 面板/注册/存储全在 Vercel；/internal/issue 签名端点不代理。
+  if (env.PROXY_TO && url.pathname !== '/internal/issue') {
+    const headers = new Headers(request.headers);
+    headers.delete('host');
+    const body = request.method === 'GET' || request.method === 'HEAD'
+      ? undefined
+      : await request.text();
+    return fetchImpl(`${env.PROXY_TO}${url.pathname}${url.search}`, {
+      method: request.method,
+      headers,
+      body: body || undefined,
+    });
+  }
+
   if (request.method === 'GET') {
     if (url.pathname === '/panel') {
       // 不缓存：旧页面残留曾致自动注册/身份逻辑不生效，用户关掉
@@ -761,6 +905,21 @@ async function handleRequestInner(request, env, deps = {}) {
     return json({ error: 'bad_json' }, 400);
   }
 
+  // CF 侧内部签名端点（Vercel 版代理调用）：只签名不写 KV。
+  // 群成员/绑定判定已在 Vercel 侧做完，这里只认 INTERNAL_SECRET。
+  if (url.pathname === '/internal/issue') {
+    if (!env.INTERNAL_SECRET ||
+        request.headers.get('x-internal-secret') !== env.INTERNAL_SECRET) {
+      return json({ error: 'forbidden' }, 403);
+    }
+    if (!validDeviceId(body.device_id) || !body.tg_id) {
+      return json({ error: 'bad_request' }, 400);
+    }
+    // 防代理环：CF 侧永不再往外代理。
+    const localEnv = { ...env, SIGN_PROXY_URL: undefined };
+    return json(await issueUnlock(localEnv, body.device_id, body.tg_id, now, fetchImpl));
+  }
+
   if (url.pathname === '/bind/claim') {
     if (!validDeviceId(body.device_id)) return json({ error: 'device_id' }, 400);
     const regId = normalizeRegId(body.reg_id);
@@ -782,9 +941,19 @@ async function handleRequestInner(request, env, deps = {}) {
           }
           const wrote = await bindDevice(env, body.device_id, done.tg_id, now, body.device_name);
           if (!wrote) return json({ in_group: false, reason: 'quota_exceeded' });
-          return json(await issueUnlock(env, body.device_id, done.tg_id, now));
+          return json(await issueUnlock(env, body.device_id, done.tg_id, now, fetchImpl));
         }
         return json({ in_group: false, reason: 'used_reg' });
+      }
+      // 预设 ID 池（频道公开先行通道）：命中即一次性绑设备发凭证。
+      const preset = await claimPreset(
+        env, body.device_id, regId, body.device_name, now, fetchImpl);
+      if (preset?.ok) {
+        return json(await issueUnlock(
+          env, body.device_id, preset.tgId, now, fetchImpl));
+      }
+      if (preset?.error) {
+        return json({ in_group: false, reason: preset.error, tg_id: preset.tg_id });
       }
       return json({ in_group: false, reason: 'invalid_reg' });
     }
@@ -811,7 +980,7 @@ async function handleRequestInner(request, env, deps = {}) {
     }
     await safeDelete(env, `reg:${regId}`);
     await safeDelete(env, `regof:${rec.tg_id}`);
-    return json(await issueUnlock(env, body.device_id, rec.tg_id, now));
+    return json(await issueUnlock(env, body.device_id, rec.tg_id, now, fetchImpl));
   }
 
   if (url.pathname === '/check') {
@@ -847,7 +1016,7 @@ async function handleRequestInner(request, env, deps = {}) {
         }));
       }
     } catch (_) {}
-    return json(await issueUnlock(env, body.device_id, tg_id, now));
+    return json(await issueUnlock(env, body.device_id, tg_id, now, fetchImpl));
   }
 
   if (url.pathname === '/api/panel' || url.pathname === '/api/reg') {
@@ -1201,7 +1370,9 @@ export const PANEL_HTML = `<!DOCTYPE html>
       if (initData) diag.source = 'search';
     } catch (e) { initData = ''; }
   }
-  if (!initData && tg && tg.initData) {
+  if (tg && tg.initData) {
+    // 官方对象给的 initData 是规范形态，优先于 hash 自解析
+    // （hash 多一层编码正是 bad_signature 来源之一）。
     initData = tg.initData;
     diag.source = 'webapp';
   }
