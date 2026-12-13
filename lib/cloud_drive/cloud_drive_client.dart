@@ -40,6 +40,7 @@ import 'cloud_drive_engine.dart';
 import 'cloud_drive_factory.dart';
 import 'cloud_drive_models.dart';
 import 'cloud_drive_types.dart';
+import 'pan_scrape_cache.dart';
 
 /// 引擎接缝：客户端只依赖这三个方法，单测注入假实现，
 /// 不把网络打进测试。
@@ -294,6 +295,15 @@ class CloudDriveContentClient implements DramaSiteContentClient {
     }
     final drama = _dramaFor(seriesId);
     final result = await _gateway.detail(drama);
+    // 刮削文件夹位置带进详情：无视频自动离线保存到这个文件
+    // 夹路径，落盘即在原文件夹马上可播。
+    PanScrapeCacheRecord? scrapeRecord;
+    try {
+      final cache = PanScrapePrefsCache();
+      scrapeRecord =
+          await cache.byItem(seriesId) ??
+          await cache.byItem(CloudDriveEngine.fileIdOf(seriesId));
+    } catch (_) {}
     final detailDrama = result.drama;
     final synopsisParts = <String>[
       if (detailDrama.description.isNotEmpty) detailDrama.description,
@@ -310,6 +320,10 @@ class CloudDriveContentClient implements DramaSiteContentClient {
         // 是哪个网盘在播（HEYZO-2821 实报）。
         'vod_play_from': providerDisplayName,
         'source': providerDisplayName,
+        if ((scrapeRecord?.folderId ?? '').isNotEmpty)
+          'folder_id': scrapeRecord!.folderId,
+        if ((scrapeRecord?.folderPath ?? '').isNotEmpty)
+          'folder_path': scrapeRecord!.folderPath,
         if (result.tags.isNotEmpty)
           '标签': result.tags.map((tag) => tag.name).join(' · '),
       },

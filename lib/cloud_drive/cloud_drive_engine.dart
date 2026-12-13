@@ -281,11 +281,11 @@ class CloudDriveEngine {
 
   /// 115 离线客户端：未登录返回 null（复用既有 qandroid
   /// 会话 cookie，不另起登录）。
-  Pan115OfflineClient? pan115OfflineClient() {
+  Pan115OfflineClient? pan115OfflineClient({String wpPathId = ''}) {
     final creds = _credentialStore.load('pan115');
     final cookie = creds?.fields['cookie'] ?? '';
     if (cookie.isEmpty) return null;
-    return Pan115OfflineClient(client: _httpClient, cookie: cookie);
+    return Pan115OfflineClient(client: _httpClient, cookie: cookie, wpPathId: wpPathId);
   }
 
   /// PikPak 是否已登录（存有 refresh_token 凭证）。

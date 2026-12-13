@@ -18,6 +18,12 @@ import '../actress/jav_code_meta.dart';
 import '../actress/actress_magnet_web_sources.dart'
     show MagnetWebHit, WebMagnetSupplement;
 import '../actress/javdb_detail_sections.dart';
+import '../cloud_drive/auto_offline.dart' show SubmittedOfflineLinks;
+import '../cloud_drive/cloud_115_offline.dart'
+    show pan115CodeKeyOf, pan115ExtractCode;
+import '../cloud_drive/cloud_drive_factory.dart';
+import '../cloud_drive/drive_code_play.dart';
+import '../cloud_drive/magnet_play.dart';
 import '../models/media_item.dart';
 import '../models/playlet_comment.dart';
 import '../models/series_detail.dart'
@@ -435,6 +441,15 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
   bool _webMagnetStarted = false;
   bool _webMagnetSettled = false;
 
+  /// 刮削无视频自动离线（2026-12-13 用户令）：无可播集但有
+  /// 磁力时自动离线一条（115 优先、查重闸防重复占额度），
+  /// 进度明示，离线成功实时注入网盘集内联起播。
+  bool _autoOfflineStarted = false;
+  String _autoOfflineNote = '';
+  Chapter? _offlineEpisode;
+  String _offlinePlayUrl = '';
+  Map<String, String> _offlinePlayHeaders = const {};
+
   /// JavDB 三件客户端：注入优先，否则现建（本页此前没有现成实例）。
   late final JavdbApiClient _javdb = widget.javdbClient ?? JavdbApiClient();
 
@@ -726,8 +741,116 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
         _webMagnets = hits;
         _webMagnetSettled = true;
       });
+      unawaited(_maybeAutoOfflineMagnet());
     } catch (_) {
       if (mounted) setState(() => _webMagnetSettled = true);
+    }
+  }
+
+
+  /// 无视频自动离线一条：无可播集+有磁力才跑一次。115 优先
+  /// （查重闸：指纹/任务命中不重交不占新额度）；进度帧落磁力
+  /// 区状态行；就绪注入「115网盘」集并内联起播，实时可播。
+  Future<void> _maybeAutoOfflineMagnet() async {
+    if (_autoOfflineStarted || !_isFilmSite) return;
+    if (widget.filmFillLoader != null) return;
+    if (_episodes.any((e) => !e.disabled)) return;
+    final dbMagnets = _fill?.magnets ?? const <String>[];
+    final magnets = dbMagnets.isNotEmpty
+        ? dbMagnets
+        : [for (final hit in _webMagnets) hit.link.url];
+    if (magnets.isEmpty) return;
+    final code = _resolveFillCode();
+    if (code.isEmpty) return;
+    final picked = pickBestMagnetPlayLink([
+      for (final url in magnets) (name: code, url: url),
+    ]);
+    if (picked == null) return;
+    _autoOfflineStarted = true;
+    // 刮削文件夹路径：离线保存到这个文件夹里，落盘即在原
+    // 文件夹马上可播（2026-12-13 用户补令）。
+    final folderId = _filmExtra('folder_id').isNotEmpty
+        ? _filmExtra('folder_id')
+        : (_filmExtra('dir').isNotEmpty
+              ? _filmExtra('dir')
+              : _filmExtra('cid'));
+    final folderPath = _filmExtra('folder_path').isNotEmpty
+        ? _filmExtra('folder_path')
+        : _filmExtra('path');
+    if (mounted) {
+      setState(
+        () => _autoOfflineNote = folderPath.isNotEmpty
+            ? '无视频，已自动离线一条磁力到 115 文件夹：$folderPath'
+            : '无视频，已自动离线一条磁力到 115…',
+      );
+    }
+    final finder = DriveCodePlayFinder(
+      isLoggedIn: () async =>
+          (await CloudDriveFactory.engine()).pan115LoggedIn,
+      search: (keyword) async =>
+          (await CloudDriveFactory.engine()).searchPan115Files(keyword),
+      directLink: (file) async =>
+          (await CloudDriveFactory.engine()).pan115DirectLink(file),
+    );
+    final waiter = MagnetPlayWaiter(
+      isLoggedIn: () async =>
+          (await CloudDriveFactory.engine()).pan115LoggedIn,
+      findInDrive: finder.find,
+      wasSubmitted: SubmittedOfflineLinks.contains,
+      markSubmitted: SubmittedOfflineLinks.add,
+      taskExists: (code, infoHash) async {
+        final engine = await CloudDriveFactory.engine();
+        final client = engine.pan115OfflineClient();
+        if (client == null) return false;
+        final key = pan115CodeKeyOf(code);
+        for (final task in await client.listTasks()) {
+          if (infoHash.isNotEmpty && task.infoHash == infoHash) return true;
+          final extracted = pan115ExtractCode(task.name);
+          if (extracted != null && pan115CodeKeyOf(extracted) == key) {
+            return true;
+          }
+        }
+        return false;
+      },
+      submit: (url) async {
+        final engine = await CloudDriveFactory.engine();
+        final client = engine.pan115OfflineClient(wpPathId: folderId);
+        if (client == null) throw StateError('未登录 115 网盘');
+        return client.submitOffline(url);
+      },
+      listTasks: () async {
+        final engine = await CloudDriveFactory.engine();
+        final client = engine.pan115OfflineClient();
+        if (client == null) return const [];
+        return client.listTasks();
+      },
+    );
+    final result = await waiter.run(
+      code: code,
+      url: picked.url,
+      onProgress: (progress) {
+        if (!mounted || progress.message.isEmpty) return;
+        setState(() => _autoOfflineNote = progress.message);
+      },
+    );
+    if (!mounted) return;
+    if (result.phase == MagnetPlayPhase.ready && result.hit != null) {
+      setState(() {
+        _offlinePlayUrl = result.hit!.url;
+        _offlinePlayHeaders = result.hit!.headers;
+        _offlineEpisode = Chapter(
+          itemId: '115-offline:$code',
+          title: '115网盘 · $code',
+          volumeName: '115网盘',
+        );
+        _currentIndex = 0;
+        _autoOfflineNote = '离线成功，正在播放';
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _playInline(0);
+      });
+    } else {
+      setState(() => _autoOfflineNote = result.message);
     }
   }
 
@@ -736,6 +859,7 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
   /// 与演员都提不到就不取（短剧/非 JAV 不硬凑关联）。
   Future<void> _loadDbRelated() async {
     unawaited(_maybeLoadWebMagnets());
+    unawaited(_maybeAutoOfflineMagnet());
     if (_dbRelatedStarted || !_isFilmSite) return;
     // 测试缝对称：注入了假补全却没注入假关联时不跑真关联
     // 取数（真链路带联网/库定时器，会污染假时钟用例）。
@@ -1212,8 +1336,14 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
   }
 
   /// 生效剧集：宿主带的优先，否则用自拉的。
-  List<Chapter> get _episodes =>
-      widget.episodes.isNotEmpty ? widget.episodes : _loadedEpisodes;
+  List<Chapter> get _episodes {
+    final base = widget.episodes.isNotEmpty
+        ? widget.episodes
+        : _loadedEpisodes;
+    if (base.any((e) => !e.disabled)) return base;
+    final offline = _offlineEpisode;
+    return offline == null ? base : [offline];
+  }
 
   String get _titleText =>
       _detail.title.isNotEmpty ? _detail.title : widget.title;
@@ -2021,7 +2151,17 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
     coverUrl: ApiClient.instance.absoluteUrl(_coverText),
     episodes: _episodes,
     episodeIndex: _currentIndex,
-    contentLoader: widget.contentLoader,
+    contentLoader: (itemId, tab) async {
+      if (itemId.startsWith('115-offline:') && _offlinePlayUrl.isNotEmpty) {
+        return {
+          'video_url': _offlinePlayUrl,
+          'headers': _offlinePlayHeaders,
+        };
+      }
+      final loader = widget.contentLoader;
+      if (loader == null) return const <String, dynamic>{};
+      return loader(itemId, tab);
+    },
     playerFactory: widget.playerFactory,
     onBack: () => Navigator.of(context).maybePop(),
     onFullscreen: _openInlineFullscreen,
@@ -2439,10 +2579,17 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
                 color: Colors.white,
               ),
             ),
+            if (_autoOfflineNote.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                _autoOfflineNote,
+                key: const ValueKey('film-detail-auto-offline-note'),
+                style: const TextStyle(fontSize: 12.5, color: Colors.white70),
+              ),
+            ],
             const SizedBox(height: 4),
             const Text(
-              '这个番号在女优库里挂有磁力，点按任意一条复制链接；'
-              '要走 115 网盘播放，去演员库打开这部作品。',
+              '无视频时已自动离线一条到 115，离线成功实时播放；点按磁力复制链接。',
               style: TextStyle(
                 fontSize: 12,
                 height: 1.5,
