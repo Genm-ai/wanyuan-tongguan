@@ -2,7 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 
 enum LiveProtocol { pingtai, list, api }
 
@@ -667,14 +669,284 @@ class LiveSources {
   /// ext JSON 还原。未导入站点库时为空表。
   static List<LiveSource> sqlSources = <LiveSource>[];
 
-  /// 全部内置直播源＝原生行＋站点库行。顺序保持站点库改造前的出厂序：
-  /// 内置片库第一、站点库供数的 26 源居中、哔哩哔哩殿后——默认源
-  /// （第一个非片库源）与选择器排布都不因改造变样。
-  static List<LiveSource> get builtin => [
-    if (_nativeBuiltin.isNotEmpty) _nativeBuiltin.first,
-    ...sqlSources,
-    ..._nativeBuiltin.skip(1),
-  ];
+  /// 随包内置直播源（2026-12-13 用户反馈「直播源没有内置」
+  /// 「市场全部安装站点也没有直播源」）：26 源数据本就在随包
+  /// assets/site_library/site_library.sql.gz 里，但此前只靠
+  /// 站点库装载链组装——没装合集/覆盖装残留/市场直播包不可装
+  /// 的人整表缺席。改由 [ensureBuiltinLoaded] 直读随包资产抽取
+  /// 落盘，不依赖站点库导入、市场安装与鉴权，常驻显示；
+  /// 落盘清单损坏/缺失时下次进页自愈重抽。
+  static List<LiveSource> assetBuiltin = <LiveSource>[];
+
+  static Future<void>? _ensureBuiltinFlight;
+
+  /// 直播源内置就绪：单飞抽取随包 26 源。失败不抛（原生两源
+  /// 仍可用），下次调用重试自愈。
+  static Future<void> ensureBuiltinLoaded({
+    Future<String> Function(String asset)? assetTextLoader,
+    Future<List<int>> Function(String asset)? assetBytesLoader,
+    Future<Directory> Function()? supportDirProvider,
+  }) {
+    if (assetBuiltin.isNotEmpty) return Future.value();
+    return _ensureBuiltinFlight ??= _ensureBuiltinLoadedInner(
+      assetTextLoader: assetTextLoader,
+      assetBytesLoader: assetBytesLoader,
+      supportDirProvider: supportDirProvider,
+    ).whenComplete(() => _ensureBuiltinFlight = null);
+  }
+
+  static Future<void> _ensureBuiltinLoadedInner({
+    Future<String> Function(String asset)? assetTextLoader,
+    Future<List<int>> Function(String asset)? assetBytesLoader,
+    Future<Directory> Function()? supportDirProvider,
+  }) async {
+    try {
+      final loadText = assetTextLoader ?? (a) => rootBundle.loadString(a);
+      final rosterText = await loadText('assets/site_library/roster.json');
+      final roster = jsonDecode(rosterText);
+      final rows = roster is Map ? roster['stations'] : null;
+      final liveRows = <Map<String, dynamic>>[
+        if (rows is List)
+          for (final r in rows)
+            if (r is Map &&
+                (r['kind'] == 'liveM3u' || r['kind'] == 'livePlatform'))
+              Map<String, dynamic>.from(r),
+      ];
+      if (liveRows.isEmpty) return;
+      final support =
+          await (supportDirProvider ?? getApplicationSupportDirectory)();
+      final dir = Directory('${support.path}/live_builtin');
+      await dir.create(recursive: true);
+      // 快路：上次抽取的清单齐全且 m3u 文件都在，直接还原。
+      final manifestFile = File('${dir.path}/manifest.json');
+      if (await manifestFile.exists()) {
+        try {
+          final cached = jsonDecode(await manifestFile.readAsString());
+          final list = cached is Map ? cached['sources'] : null;
+          if (list is List && list.length == liveRows.length) {
+            final restored = <LiveSource>[];
+            var ok = true;
+            for (final e in list) {
+              if (e is! Map) {
+                ok = false;
+                break;
+              }
+              final src = _liveSourceFromManifest(
+                Map<String, dynamic>.from(e),
+                dir.path,
+              );
+              if (src == null) {
+                ok = false;
+                break;
+              }
+              if (src.protocol == LiveProtocol.list &&
+                  !await File(src.endpoint).exists()) {
+                ok = false;
+                break;
+              }
+              restored.add(src);
+            }
+            if (ok) {
+              assetBuiltin = restored;
+              return;
+            }
+          }
+        } catch (_) {}
+      }
+      // 慢路/自愈：直读随包站点库资产，只抽直播行。
+      final loadBytes =
+          assetBytesLoader ??
+          (a) async => (await rootBundle.load(a)).buffer.asUint8List();
+      final gz = await loadBytes('assets/site_library/site_library.sql.gz');
+      final sql = utf8.decode(gzip.decode(gz));
+      final sources = <LiveSource>[];
+      final manifest = <Map<String, dynamic>>[];
+      for (final row in liveRows) {
+        final id = '${row['siteId'] ?? row['id'] ?? ''}';
+        final name = '${row['name'] ?? id}';
+        final adult = row['adult'] == true;
+        final parsed = parseStationCodeRow(sql, id);
+        if (parsed == null) continue;
+        if (row['kind'] == 'livePlatform') {
+          final ext = parsed.ext;
+          if (ext == null) continue;
+          final src = _liveSourceFromExt(id, name, adult, ext);
+          if (src == null) continue;
+          sources.add(src);
+          manifest.add({
+            'id': id,
+            'name': name,
+            'kind': 'livePlatform',
+            'adult': adult,
+            'ext': ext,
+          });
+        } else {
+          final code = parsed.code;
+          if (code == null || code.isEmpty) continue;
+          final file = File('${dir.path}/$id.m3u');
+          await file.writeAsString(code, flush: true);
+          sources.add(
+            LiveSource(
+              id: id,
+              name: name,
+              description: '内置直播清单 · 点开即播',
+              protocol: LiveProtocol.list,
+              endpoints: [file.path],
+              group: name,
+              adult: adult,
+            ),
+          );
+          manifest.add({
+            'id': id,
+            'name': name,
+            'kind': 'liveM3u',
+            'adult': adult,
+            'file': '$id.m3u',
+          });
+        }
+      }
+      if (sources.isEmpty) return;
+      await manifestFile.writeAsString(
+        jsonEncode({'sources': manifest}),
+        flush: true,
+      );
+      assetBuiltin = sources;
+    } catch (_) {
+      // 抽取失败不掀直播页；assetBuiltin 保持空，下次进页重试。
+    }
+  }
+
+  static LiveSource? _liveSourceFromManifest(
+    Map<String, dynamic> e,
+    String dirPath,
+  ) {
+    final id = '${e['id'] ?? ''}';
+    final name = '${e['name'] ?? id}';
+    final adult = e['adult'] == true;
+    if (e['kind'] == 'livePlatform') {
+      final ext = e['ext'];
+      return ext is String ? _liveSourceFromExt(id, name, adult, ext) : null;
+    }
+    final file = '${e['file'] ?? ''}';
+    if (id.isEmpty || file.isEmpty) return null;
+    return LiveSource(
+      id: id,
+      name: name,
+      description: '内置直播清单 · 点开即播',
+      protocol: LiveProtocol.list,
+      endpoints: ['$dirPath/$file'],
+      group: name,
+      adult: adult,
+    );
+  }
+
+  static LiveSource? _liveSourceFromExt(
+    String id,
+    String name,
+    bool adult,
+    String extJson,
+  ) {
+    Object? decoded;
+    try {
+      decoded = jsonDecode(extJson);
+    } catch (_) {
+      return null;
+    }
+    if (decoded is! Map) return null;
+    final map = Map<String, dynamic>.from(decoded);
+    final endpoints = (map['endpoints'] as List?)
+        ?.whereType<String>()
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (endpoints == null || endpoints.isEmpty) return null;
+    final protocol = LiveProtocol.values.firstWhere(
+      (p) => p.name == '${map['protocol'] ?? 'pingtai'}',
+      orElse: () => LiveProtocol.pingtai,
+    );
+    final headersRaw = map['headers'];
+    return LiveSource(
+      id: id,
+      name: '${map['name'] ?? name}',
+      description: '${map['description'] ?? ''}',
+      protocol: protocol,
+      endpoints: endpoints,
+      script: '${map['script'] ?? ''}',
+      headers: headersRaw is Map
+          ? headersRaw.map((k, v) => MapEntry(k.toString(), v.toString()))
+          : const {},
+      epg: '${map['epg'] ?? ''}',
+      proxies:
+          (map['proxies'] as List?)?.whereType<String>().toList() ?? const [],
+      group: '${map['group'] ?? ''}',
+      adult: map['adult'] == true || adult,
+    );
+  }
+
+  /// 从站点库 SQL 文本抽一行 station_code（file/code/ext）。
+  /// SQL 字符串字面量 '' 转义按标准解析；找不到回 null。
+  @visibleForTesting
+  static ({String? file, String? code, String? ext})? parseStationCodeRow(
+    String sql,
+    String siteId,
+  ) {
+    final marker = 'INSERT INTO "station_code" VALUES(\'$siteId\',';
+    var i = sql.indexOf(marker);
+    if (i < 0) return null;
+    i += marker.length;
+    final values = <String?>[];
+    while (values.length < 5) {
+      if (sql.startsWith('NULL', i)) {
+        values.add(null);
+        i += 4;
+      } else if (i < sql.length && sql[i] == "'") {
+        i++;
+        final buf = StringBuffer();
+        while (true) {
+          final j = sql.indexOf("'", i);
+          if (j < 0) return null;
+          buf.write(sql.substring(i, j));
+          if (j + 1 < sql.length && sql[j + 1] == "'") {
+            buf.write("'");
+            i = j + 2;
+          } else {
+            i = j + 1;
+            break;
+          }
+        }
+        values.add(buf.toString());
+      } else {
+        var j = i;
+        while (j < sql.length && sql[j] != ',' && sql[j] != ')') {
+          j++;
+        }
+        values.add(sql.substring(i, j));
+        i = j;
+      }
+      if (i < sql.length && sql[i] == ',') {
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (values.length < 5) return null;
+    return (file: values[0], code: values[1], ext: values[3]);
+  }
+
+  /// 全部内置直播源＝原生行＋随包内置 26 源＋站点库额外行。
+  /// 顺序保持出厂序：内置片库第一、26 源居中、哔哩哔哩殿后；
+  /// 同 id 以随包内置为准（不依赖装载状态），站点库只补新行。
+  static List<LiveSource> get builtin {
+    final seen = <String>{};
+    final middle = <LiveSource>[];
+    for (final src in [...assetBuiltin, ...sqlSources]) {
+      if (seen.add(src.id)) middle.add(src);
+    }
+    return [
+      if (_nativeBuiltin.isNotEmpty) _nativeBuiltin.first,
+      ...middle,
+      ..._nativeBuiltin.skip(1),
+    ];
+  }
 
   static LiveSource? byId(String id) {
     for (final source in builtin) {

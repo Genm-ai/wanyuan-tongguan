@@ -19,6 +19,7 @@ import '../builtin_site_modules.dart';
 import '../enc_plugin_store.dart';
 import '../idj_plugin_store.dart';
 import '../jar_bridge.dart';
+import '../live_subscriptions.dart';
 import '../site_library.dart';
 import '../source_registry.dart';
 import 'fxp_package.dart';
@@ -35,8 +36,8 @@ import 'fxp_package.dart';
 ///   [SourceRegistry.addJarImportFromFile] 登记成本地 jar 站，装完
 ///   同样进站点列表（JarBridge 吃本地路径，内置 jar 同口径）。
 /// - `.idjplugin`（JSON 脚本包）→ idj 插件仓库，装完由 idj 运行时接管。
-/// - 直播/模块载荷：本树没有对应消费端，条目级判定就给中文原因，
-///   不让用户下载完才撞墙，更不装完假活。
+/// - 直播载荷（liveM3u/livePlatform）→ 登记进直播订阅，直播页显示。
+/// - 模块载荷无消费端时条目级判定给中文原因，不装完假活。
 ///
 /// 索引缓存落 SharedPreferences，断网时用上一次的；下载按条目 sha256
 /// 校验，哈希不符拒装（损坏包不落盘）。
@@ -163,6 +164,9 @@ class MarketPluginEntry {
       'jar' => true,
       // 海阔规则包：载荷进海阔仓库，站表零回落同路。
       'hiker' => true,
+      // 直播包：liveM3u/livePlatform 行登记进直播订阅（2026-12-13
+      // 用户反馈市场全部安装也没有直播源，此前判不可装整类跳过）。
+      'live' => true,
       // 空壳版演员库走市场模块包安装。
       'module' => kShellOnly,
       _ => false,
@@ -173,11 +177,9 @@ class MarketPluginEntry {
   String get unsupportedReason {
     if (installable) return '';
     return switch (fxpKind) {
-      'live' => '直播包需要在「直播源管理」里导入 m3u，市场这里不代装',
       'module' => '这是模块包（演员库/海阔），本版没有对应页面',
       'idj' => '包里是 JS 载荷，本版暂不支持随包 JS 插件',
       _ => switch (category) {
-        '直播' => '直播包需要在「直播源管理」里导入 m3u，市场这里不代装',
         '模块' => '这是模块包（演员库/海阔），本版没有对应页面',
         _ => '这类插件本版没有对应的运行入口',
       },
@@ -230,7 +232,6 @@ String shellVersionNameOf(int code) {
 String marketUpgradeMessage(int minShellVersion) =>
     '已绑定最新版：需升级到 v${shellVersionNameOf(minShellVersion)} '
     '才能使用，当前版本过旧，请先升级到最新版';
-
 
 /// 解析条目 updatedAt（`2026-12-09` 或完整 ISO 时间）；解析不了返回
 /// null，排序时沉底、不打「新」标签，不拿坏日期冒充新。
@@ -468,9 +469,8 @@ class PluginMarketStore {
     }
   }
 
-  ({String name, List<MarketPluginEntry> plugins, int minShellVersion})? _parseIndexText(
-    String text,
-  ) {
+  ({String name, List<MarketPluginEntry> plugins, int minShellVersion})?
+  _parseIndexText(String text) {
     try {
       final decoded = jsonDecode(text);
       if (decoded is! Map) return null;
@@ -842,8 +842,15 @@ class PluginMarketStore {
         }
         continue;
       }
-      // 格式层里 py 站点行的 kind 值就是 pyImport（不是 py）；
-      // 直播等其余行本版没有消费端，按不支持跳过并如实计数。
+      if (row.kind == 'liveM3u' || row.kind == 'livePlatform') {
+        if (await _installFxpLiveRow(files, row)) {
+          added++;
+        } else {
+          skipped.add(row.name);
+        }
+        continue;
+      }
+      // 格式层里 py 站点行的 kind 值就是 pyImport（不是 py）。
       if (row.kind != 'pyImport' || row.file.isEmpty) {
         skipped.add(row.name);
         continue;
@@ -885,6 +892,60 @@ class PluginMarketStore {
           : '已装好 $added 个站点，${skipped.length} 个跳过',
       addedSites: added,
     );
+  }
+
+  /// FXPK 直播行分发：登记进直播订阅，直播页「导入源」组常驻
+  /// 显示（同 id 覆盖不重复）。liveM3u 包内载荷存快照、远程
+  /// 地址只登记；livePlatform 登记平台地址。
+  Future<bool> _installFxpLiveRow(
+    Map<String, List<int>> files,
+    FxpStationRow row,
+  ) async {
+    try {
+      final uaEpg = fxpLiveUaEpgOf(row);
+      final store = LiveSubscriptionStore.instance;
+      final id = 'market_${row.id}';
+      if (row.kind == 'livePlatform') {
+        if (row.homeUrl.isEmpty) return false;
+        await store.upsertMarket(
+          id: id,
+          name: row.name,
+          kind: LiveSubscription.kindPlatform,
+          url: row.homeUrl,
+          epg: uaEpg.epg,
+          adult: row.adult,
+          ua: uaEpg.ua,
+        );
+        return true;
+      }
+      if (row.file.isNotEmpty) {
+        final payload = files['$fxpLiveDir/${row.file}'];
+        if (payload == null) return false;
+        await store.upsertMarket(
+          id: id,
+          name: row.name,
+          kind: LiveSubscription.kindFile,
+          content: utf8.decode(payload, allowMalformed: true),
+          epg: uaEpg.epg,
+          adult: row.adult,
+          ua: uaEpg.ua,
+        );
+        return true;
+      }
+      if (row.homeUrl.isEmpty) return false;
+      await store.upsertMarket(
+        id: id,
+        name: row.name,
+        kind: LiveSubscription.kindUrl,
+        url: row.homeUrl,
+        epg: uaEpg.epg,
+        adult: row.adult,
+        ua: uaEpg.ua,
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// FXPK jar 行分发：jar 载荷落盘到包目录 jars/（与模块同根

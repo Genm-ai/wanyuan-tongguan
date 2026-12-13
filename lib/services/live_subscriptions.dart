@@ -30,10 +30,13 @@ class LiveSubscription {
     this.groupCount = 0,
     this.updatedAtMs = 0,
     this.legacyChannels = const [],
+    this.adult = false,
+    this.ua = '',
   });
 
   static const kindFile = 'file';
   static const kindUrl = 'url';
+  static const kindPlatform = 'platform';
 
   /// 订阅自身 id（不带前缀）；对外源 id 是 `m3u:<id>`。
   final String id;
@@ -57,9 +60,12 @@ class LiveSubscription {
   /// 转存时把频道原样带进这条订阅，[LiveSubscriptionStore]
   /// 取频道时 content 为空就用它。正常导入恒为空。
   final List<LiveChannel> legacyChannels;
+  final bool adult;
+  final String ua;
 
   String get sourceId => 'm3u:$id';
   bool get isUrl => kind == kindUrl;
+  bool get isPlatform => kind == kindPlatform;
 
   LiveSubscription copyWith({
     String? name,
@@ -69,6 +75,8 @@ class LiveSubscription {
     int? groupCount,
     int? updatedAtMs,
     List<LiveChannel>? legacyChannels,
+    bool? adult,
+    String? ua,
   }) => LiveSubscription(
     id: id,
     name: name ?? this.name,
@@ -80,6 +88,8 @@ class LiveSubscription {
     groupCount: groupCount ?? this.groupCount,
     updatedAtMs: updatedAtMs ?? this.updatedAtMs,
     legacyChannels: legacyChannels ?? this.legacyChannels,
+    adult: adult ?? this.adult,
+    ua: ua ?? this.ua,
   );
 
   Map<String, dynamic> toJson() => {
@@ -92,6 +102,8 @@ class LiveSubscription {
     'channelCount': channelCount,
     'groupCount': groupCount,
     'updatedAtMs': updatedAtMs,
+    'adult': adult,
+    'ua': ua,
     if (legacyChannels.isNotEmpty)
       'channels': [for (final channel in legacyChannels) channel.toJson()],
   };
@@ -107,10 +119,11 @@ class LiveSubscription {
       channelCount: json['channelCount'] as int? ?? 0,
       groupCount: json['groupCount'] as int? ?? 0,
       updatedAtMs: json['updatedAtMs'] as int? ?? 0,
+      adult: json['adult'] == true,
+      ua: json['ua'] as String? ?? '',
       legacyChannels: [
         for (final row in json['channels'] as List? ?? const [])
-          if (row is Map)
-            LiveChannel.fromJson(Map<String, dynamic>.from(row)),
+          if (row is Map) LiveChannel.fromJson(Map<String, dynamic>.from(row)),
       ].whereType<LiveChannel>().toList(),
     );
   }
@@ -121,9 +134,16 @@ class LiveSubscription {
 LiveSource liveSourceForSubscription(LiveSubscription sub) => LiveSource(
   id: sub.sourceId,
   name: sub.name,
-  description: sub.isUrl ? '远程订阅' : '本地导入',
-  protocol: LiveProtocol.list,
+  description: sub.isPlatform
+      ? '平台直播 · 实时开播'
+      : sub.isUrl
+      ? '远程订阅'
+      : '本地导入',
+  protocol: sub.isPlatform ? LiveProtocol.pingtai : LiveProtocol.list,
+  endpoints: sub.isPlatform && sub.url.isNotEmpty ? [sub.url] : const [],
+  headers: sub.ua.isEmpty ? const {} : {'User-Agent': sub.ua},
   epg: sub.epg,
+  adult: sub.adult,
   builtin: false,
 );
 
@@ -387,12 +407,57 @@ class LiveSubscriptionStore extends ChangeNotifier {
       updatedAtMs: DateTime.now().millisecondsSinceEpoch,
       legacyChannels: const [],
     );
-    _items = [
-      for (final item in _items) item.id == sub.id ? updated : item,
-    ];
+    _items = [for (final item in _items) item.id == sub.id ? updated : item];
     await _persist();
     notifyListeners();
     return updated;
+  }
+
+  /// 市场直播包登记（同 id 覆盖更新，不重复堆条目）：liveM3u
+  /// 包内载荷存内容快照、远程地址只登记地址首次打开现拉、
+  /// livePlatform 登记平台地址。内容快照非空时先解析验真，
+  /// 0 频道抛错不落盘。
+  Future<LiveSubscription> upsertMarket({
+    required String id,
+    required String name,
+    required String kind,
+    String url = '',
+    String content = '',
+    String epg = '',
+    bool adult = false,
+    String ua = '',
+  }) async {
+    await load();
+    var channelCount = 0;
+    var groupCount = 0;
+    var epgOut = epg;
+    if (content.trim().isNotEmpty) {
+      final report = parseLivePlaylist(content, sourceId: 'm3u:$id');
+      channelCount = report.channels.length;
+      groupCount = report.channels.map((c) => c.group).toSet().length;
+      if (epgOut.isEmpty) epgOut = report.epg;
+    }
+    final sub = LiveSubscription(
+      id: id,
+      name: name.trim().isEmpty ? '未命名直播源' : name.trim(),
+      kind: kind,
+      url: url,
+      content: content,
+      epg: epgOut,
+      channelCount: channelCount,
+      groupCount: groupCount,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+      adult: adult,
+      ua: ua,
+    );
+    _items = [
+      for (final item in _items)
+        if (item.id != id) item,
+      sub,
+    ];
+    await _persist();
+    notifyListeners();
+    return sub;
   }
 
   /// 删一条订阅（记录与快照都在同一条 JSON 里，一并消失）。

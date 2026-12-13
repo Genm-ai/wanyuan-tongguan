@@ -1,0 +1,110 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fqapp/services/fxp/plugin_market_store.dart';
+import 'package:fqapp/services/live_sources.dart';
+import 'package:fqapp/services/live_subscriptions.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  tearDown(() {
+    LiveSources.assetBuiltin = [];
+    LiveSources.sqlSources = [];
+    LiveSubscriptionStore.instance.resetForTest();
+  });
+
+  test('parseStationCodeRow 解析转义引号与 ext', () {
+    const sql =
+        "INSERT INTO \"station_code\" VALUES('a','a.m3u','#EXTM3U\n"
+        "#EXTINF:-1,it''s\nhttp://x/1.m3u8','sha',NULL,NULL,0);"
+        "INSERT INTO \"station_code\" VALUES('b',NULL,NULL,'sha2',"
+        "'{\"protocol\":\"pingtai\",\"endpoints\":[\"http://h/mf\"]}',NULL,0);";
+    final a = LiveSources.parseStationCodeRow(sql, 'a');
+    expect(a?.file, 'a.m3u');
+    expect(a?.code, contains("it's"));
+    final b = LiveSources.parseStationCodeRow(sql, 'b');
+    expect(b?.ext, contains('pingtai'));
+    expect(LiveSources.parseStationCodeRow(sql, 'zzz'), isNull);
+  });
+
+  test('ensureBuiltinLoaded 直读随包资产抽 26 源且自愈', () async {
+    final dir = await Directory.systemTemp.createTemp('live_builtin_test');
+    addTearDown(() => dir.delete(recursive: true));
+    Future<String> textLoader(String asset) => File(asset).readAsString();
+    Future<List<int>> bytesLoader(String asset) => File(asset).readAsBytes();
+
+    await LiveSources.ensureBuiltinLoaded(
+      assetTextLoader: textLoader,
+      assetBytesLoader: bytesLoader,
+      supportDirProvider: () async => dir,
+    );
+    expect(LiveSources.assetBuiltin, hasLength(26));
+    expect(LiveSources.builtin, hasLength(28));
+    expect(LiveSources.defaultSource.id, 'xiuguo');
+    final m3u = LiveSources.assetBuiltin.firstWhere(
+      (s) => s.protocol == LiveProtocol.list,
+    );
+    final channels = await LiveSources.loadBuiltinListChannels(m3u);
+    expect(channels, isNotEmpty);
+
+    // 自愈：删清单与一个 m3u 文件，重抽找回。
+    LiveSources.assetBuiltin = [];
+    await File('${dir.path}/live_builtin/manifest.json').delete();
+    await File(m3u.endpoint).delete();
+    await LiveSources.ensureBuiltinLoaded(
+      assetTextLoader: textLoader,
+      assetBytesLoader: bytesLoader,
+      supportDirProvider: () async => dir,
+    );
+    expect(LiveSources.assetBuiltin, hasLength(26));
+    expect(await File(m3u.endpoint).exists(), isTrue);
+  });
+
+  test('市场直播包可装且登记订阅不重复', () async {
+    SharedPreferences.setMockInitialValues({});
+    const entry = MarketPluginEntry(
+      pluginId: 'com.fanren.plugin.live.demo',
+      name: '演示直播',
+      version: '1.0.0',
+      url: 'x.exe',
+      format: 'fxp1',
+      sha256: '',
+      size: 0,
+      stations: 1,
+      category: '直播',
+      updatedAt: '',
+    );
+    expect(entry.installable, isTrue);
+    expect(entry.unsupportedReason, isEmpty);
+
+    final store = LiveSubscriptionStore.instance;
+    await store.upsertMarket(
+      id: 'market_demo',
+      name: '演示直播',
+      kind: LiveSubscription.kindFile,
+      content: '#EXTM3U\n#EXTINF:-1,频道1\nhttp://x/1.m3u8\n',
+      adult: true,
+    );
+    await store.upsertMarket(
+      id: 'market_demo',
+      name: '演示直播',
+      kind: LiveSubscription.kindPlatform,
+      url: 'http://h/mf',
+      adult: true,
+    );
+    expect(store.items, hasLength(1));
+    final src = liveSourceForSubscription(store.items.single);
+    expect(src.protocol, LiveProtocol.pingtai);
+    expect(src.endpoint, 'http://h/mf');
+    expect(src.adult, isTrue);
+    // 落盘 JSON 可还原平台型。
+    final restored = LiveSubscription.fromJson(
+      jsonDecode(jsonEncode(store.items.single.toJson()))
+          as Map<String, dynamic>,
+    );
+    expect(restored.isPlatform, isTrue);
+  });
+}

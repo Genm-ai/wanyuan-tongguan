@@ -208,6 +208,18 @@ class _LivePageState extends State<LivePage> {
     // （_pickSource 读 _subscriptions），不再挡首屏。订阅
     // 机件首次 load 时顺带把老单槽导入迁成一条订阅。
     _sourceLoadStarted = true;
+    // 直播源内置常驻：先抽随包 26 源（不依赖站点库/市场安装），
+    // 抽完若当前只是原生兜底源（哔哩哔哩）切到内置默认源。
+    unawaited(() async {
+      await LiveSources.ensureBuiltinLoaded();
+      if (!mounted) return;
+      if (_source.id == 'bilibili' &&
+          LiveSources.defaultSource.id != 'bilibili') {
+        unawaited(_loadSource(LiveSources.defaultSource));
+      } else if (_channels.isEmpty && !_loading) {
+        unawaited(_loadSource(_source));
+      }
+    }());
     unawaited(_loadSource(_source));
     LiveSubscriptionStore.instance.load().then((subs) {
       if (!mounted) return;
@@ -510,7 +522,13 @@ class _LivePageState extends State<LivePage> {
         return;
       }
       if (source.protocol == LiveProtocol.list) {
-        final sub = _subscriptionFor(source.id);
+        var sub = _subscriptionFor(source.id);
+        if (sub != null && sub.isUrl && sub.content.trim().isEmpty) {
+          // 市场装的远程直播源只登记地址，首次打开现拉频道表。
+          try {
+            sub = await LiveSubscriptionStore.instance.refreshRemote(sub);
+          } catch (_) {}
+        }
         final channels = sub != null
             ? LiveSubscriptionStore.instance.channelsFor(sub)
             : await _guardedStep(
@@ -650,7 +668,11 @@ class _LivePageState extends State<LivePage> {
     return false;
   }
 
-  Future<void> _loadChannels(String id, {bool append = false, bool autoSwitch = true}) async {
+  Future<void> _loadChannels(
+    String id, {
+    bool append = false,
+    bool autoSwitch = true,
+  }) async {
     final source = _source;
     if (id == _favouritesId) {
       _loadGeneration++;
@@ -771,8 +793,14 @@ class _LivePageState extends State<LivePage> {
     // 直播源还没组出来（只剩原生两源）时多等：慢机装载/自愈
     // 超过 3 秒就开弹窗，用户看到的正是「直播源没了」，
     // 有人快有人慢（2026-12-13 定根）。已齐时 3 秒足够。
+    // 内置 26 源直读随包资产，不再等站点库装载；站点库只补
+    // 额外行，最多等 3 秒。
+    await LiveSources.ensureBuiltinLoaded().timeout(
+      const Duration(seconds: 30),
+      onTimeout: () {},
+    );
     await SiteLibraryService.instance.ensureLoadedForRead().timeout(
-      Duration(seconds: LiveSources.sqlSources.isEmpty ? 30 : 3),
+      const Duration(seconds: 3),
       onTimeout: () {},
     );
     if (!mounted) return;
