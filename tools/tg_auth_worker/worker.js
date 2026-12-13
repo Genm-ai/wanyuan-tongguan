@@ -206,8 +206,9 @@ async function boundRecord(env, tgId) {
 // 一次性注册：已绑定默认不发（already_bound），只有换设备重绑
 // （rebind=true，面板/机器人二次确认后）才发，且发码即作废旧绑定
 // ——旧设备凭证不能再续期，/check 回 unbound。
-async function issueRegId(env, tgId, fetchImpl, now, { rebind = false } = {}) {
-  const member = await checkMember(env, tgId, fetchImpl);
+async function issueRegId(env, tgId, fetchImpl, now,
+  { rebind = false, reuse = false, member: prefetched = null } = {}) {
+  const member = prefetched ?? await checkMember(env, tgId, fetchImpl);
   if (!member.ok) return { error: 'lookup_failed' };
   if (!member.inGroup) return { error: 'not_member' };
   const bound = await boundRecord(env, tgId);
@@ -217,6 +218,19 @@ async function issueRegId(env, tgId, fetchImpl, now, { rebind = false } = {}) {
     await env.TG_AUTH.delete(`tg:${tgId}`);
   }
   const oldId = await env.TG_AUTH.get(`regof:${tgId}`);
+  // 面板自动发码：已有未过期码直接复用同一串，重开面板不作废
+  // 用户正在软件里填的码；手动领取/重绑仍发新码作废旧码。
+  if (reuse && oldId) {
+    const raw = await env.TG_AUTH.get(`reg:${oldId}`);
+    if (raw) {
+      try {
+        const rec = JSON.parse(raw);
+        if (rec.tg_id === tgId && rec.exp > now()) {
+          return { regId: oldId, expiresIn: rec.exp - now(), rebound: false };
+        }
+      } catch (_) {}
+    }
+  }
   if (oldId) await env.TG_AUTH.delete(`reg:${oldId}`);
   const regId = randomRegId();
   await env.TG_AUTH.put(
@@ -627,6 +641,21 @@ export async function handleRequest(request, env, deps = {}) {
       boundRecord(env, user.id),
       latestRelease(env, fetchImpl, now),
     ]);
+    // 点开面板自动注册：自动检测在不在鸿蒙群，在群且未绑定自动
+    // 分发注册 ID（不用点注册按钮）；不在群不发码提示进群；
+    // 已绑定不发码显设备，换设备仍走按钮二次确认重绑。
+    let autoReg = null;
+    if (!bound) {
+      if (!member.ok) autoReg = { ok: false, reason: 'lookup_failed' };
+      else if (!member.inGroup) autoReg = { ok: false, reason: 'not_member' };
+      else {
+        const issued = await issueRegId(env, user.id, fetchImpl, now,
+          { reuse: true, member });
+        autoReg = issued.error
+          ? { ok: false, reason: issued.error }
+          : { ok: true, reg_id: issued.regId, expires_in: issued.expiresIn };
+      }
+    }
     return json({
       ok: true,
       user: {
@@ -646,6 +675,7 @@ export async function handleRequest(request, env, deps = {}) {
         bound_at: bound.bound_at ?? null,
         last_seen: bound.last_seen ?? bound.bound_at ?? null,
       } : null,
+      auto_reg: autoReg,
       sites: siteHall(env),
       release,
     });
@@ -775,16 +805,16 @@ export const PANEL_HTML = `<!DOCTYPE html>
       <div class="row hide" id="seen-row"><span>最近验证</span><b id="u-last-seen">-</b></div>
     </div>
     <div class="card" id="reg-card">
-      <div class="muted" id="reg-hint">注册 ID（一次性，10 分钟有效）：点下面按钮领取，
-        回软件「TG 鉴权」页填好点验证。没验证软件 2 分钟后自动退出。</div>
-      <div class="big" id="reg-id">尚未领取</div>
-      <button class="btn" id="claim-btn" onclick="claimReg(false)">直接注册</button>
+      <div class="muted" id="reg-hint">打开面板自动检测在不在鸿蒙群，
+        在群自动发注册 ID（一次性，10 分钟有效），不用点注册。</div>
+      <div class="big" id="reg-id">自动检测中…</div>
+      <button class="btn hide" id="claim-btn" onclick="claimReg(false)">重新领取</button>
       <button class="btn ghost hide" id="rebind-btn" onclick="confirmRebind()">换设备重新绑定</button>
       <button class="btn ghost" onclick="copyReg()">复制注册 ID</button>
       <a class="btn ghost" href="https://t.me/+KcwQEM-7SqA0M2Rl" target="_blank" rel="noopener">进鸿蒙群</a>
     </div>
     <div class="card muted">
-      绑定说明：1 在鸿蒙群内即可，无需关注频道；2 在这里或私聊机器人要注册 ID；
+      绑定说明：1 在鸿蒙群内即可，无需关注频道；2 打开本面板自动检测发注册 ID；
       3 回软件填注册 ID 验证。之后启动自动查在鸿蒙群，退鸿蒙群锁死。
     </div>
   </section>
@@ -870,6 +900,22 @@ export const PANEL_HTML = `<!DOCTYPE html>
       document.getElementById('reg-hint').textContent =
         '注册是一次性的，已绑定不用重复注册。换手机/重装点「换设备重新绑定」，旧设备凭证作废。';
       document.getElementById('reg-id').textContent = '已绑定';
+    } else if (d.auto_reg && d.auto_reg.ok) {
+      // 在群未绑定：已自动分发注册 ID，显示+自动复制（不弹窗）。
+      regId = d.auto_reg.reg_id;
+      document.getElementById('reg-id').textContent = regId;
+      document.getElementById('reg-hint').textContent =
+        '已自动注册：注册 ID 一次性、10 分钟有效，已自动复制，回软件「TG 鉴权」页粘贴点验证。';
+      copyReg(true);
+    } else if (d.auto_reg && d.auto_reg.reason === 'not_member') {
+      document.getElementById('reg-id').textContent = '不在鸿蒙群内';
+      document.getElementById('reg-hint').textContent =
+        '先点下面「进鸿蒙群」进群，再重新打开本面板，自动发注册 ID。';
+    } else {
+      document.getElementById('reg-id').textContent = '自动检测失败';
+      document.getElementById('reg-hint').textContent =
+        '查不到群成员状态（网络问题），点「重新领取」重试。';
+      document.getElementById('claim-btn').classList.remove('hide');
     }
     document.getElementById('api-state').textContent = '正常';
     document.getElementById('site-list').innerHTML = d.sites.map(function (s) {
@@ -922,7 +968,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
         document.getElementById('reg-hint').textContent =
           '注册 ID 一次性、10 分钟有效，已自动复制，回软件「TG 鉴权」页粘贴点验证。' +
           (d.rebound ? '旧设备绑定已作废。' : '');
-        copyReg();
+        copyReg(true);
       } else {
         document.getElementById('reg-id').textContent =
           d.reason === 'not_member' ? '不在鸿蒙群内，进群再领'
@@ -936,13 +982,13 @@ export const PANEL_HTML = `<!DOCTYPE html>
         '连不上鉴权服务器（梯子/网络问题），确认网络后点「直接注册」重试。';
     });
   }
-  function copyReg() {
+  function copyReg(silent) {
     if (!regId) {
       if (tg && tg.showAlert) tg.showAlert('先领取注册 ID 再复制');
       return;
     }
     var done = function () {
-      if (tg && tg.showAlert) tg.showAlert('注册 ID 已复制：' + regId);
+      if (!silent && tg && tg.showAlert) tg.showAlert('注册 ID 已复制：' + regId);
     };
     var fallback = function () {
       // Mini App WebView 常无 clipboard API/被拒：临时 textarea 兜底，
@@ -961,7 +1007,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
       range.selectNodeContents(el);
       var sel = window.getSelection();
       sel.removeAllRanges(); sel.addRange(range);
-      if (tg && tg.showAlert) tg.showAlert('自动复制失败，已选中注册 ID，长按复制：' + regId);
+      if (!silent && tg && tg.showAlert) tg.showAlert('自动复制失败，已选中注册 ID，长按复制：' + regId);
     };
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(regId).then(done, fallback);

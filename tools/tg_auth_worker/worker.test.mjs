@@ -359,6 +359,7 @@ test('一次性注册：已绑定不发码，换设备重绑二次确认后发�
   const panel = await (await handleRequest(
     req('/api/panel', { initData }), env, deps)).json();
   assert.equal(panel.bound, true);
+  assert.equal(panel.auto_reg, null);
   assert.equal(panel.device.name, 'HUAWEI ALN-AL00');
   assert.equal(panel.device.bound_at, 1_700_000_000);
   assert.equal(panel.device.last_seen, 1_700_000_000);
@@ -415,7 +416,9 @@ test('按钮注册流：面板按钮一键领取+自动复制，机器人按钮�
   const html = await (await handleRequest(get('/panel'), env, {})).text();
   assert.ok(html.includes('id="claim-btn"'));
   assert.ok(html.includes('claimReg(false)'));
-  assert.ok(html.includes('copyReg()'));
+  assert.ok(html.includes('copyReg(true)'));
+  assert.ok(html.includes('自动检测中'));
+  assert.ok(html.includes('d.auto_reg'));
   // 机器人内联按钮 callback reg（未绑定）直接发码，不靠打命令。
   await handleRequest(hook({
     callback_query: { id: 'cb2', data: 'reg',
@@ -452,4 +455,37 @@ test('鸿蒙群号自动识别：my_chat_member 存 KV；未识别不锁已绑�
   }), env, { fetch: makeFetch(), now });
   assert.equal(res.status, 200);
   assert.equal(env.TG_AUTH.map.get('config:chat_id'), '-100999888777');
+});
+
+test('面板自动注册：点开自动检测，在群未绑定自动发码复用，不在群不发', async () => {
+  const { env } = await makeEnv();
+  const deps = { fetch: makeFetch(), now: () => 1_700_000_000 };
+  const initData = await makeInitData('test-bot-token', { id: 42 }, 1_700_000_000);
+  const p1 = await (await handleRequest(
+    req('/api/panel', { initData }), env, deps)).json();
+  assert.equal(p1.bound, false);
+  assert.equal(p1.auto_reg.ok, true);
+  assert.match(p1.auto_reg.reg_id, /^[A-Z2-9]{10}$/);
+  // 重开面板复用同一串，不作废正在填的码。
+  const p2 = await (await handleRequest(
+    req('/api/panel', { initData }), env, deps)).json();
+  assert.equal(p2.auto_reg.reg_id, p1.auto_reg.reg_id);
+  // 自动发的码能 claim 绑定。
+  const claim = await (await handleRequest(req('/bind/claim', {
+    device_id: 'device-cccccccccccccccc', reg_id: p1.auto_reg.reg_id,
+  }), env, deps)).json();
+  assert.equal(claim.in_group, true);
+  // 已绑定再开面板不发码。
+  const p3 = await (await handleRequest(
+    req('/api/panel', { initData }), env, deps)).json();
+  assert.equal(p3.bound, true);
+  assert.equal(p3.auto_reg, null);
+  // 不在群：不发码，提示进群。
+  const { env: env2 } = await makeEnv();
+  const depsOut = { fetch: makeFetch({ memberStatus: 'left' }),
+    now: () => 1_700_000_000 };
+  const p4 = await (await handleRequest(
+    req('/api/panel', { initData }), env2, depsOut)).json();
+  assert.deepEqual(p4.auto_reg, { ok: false, reason: 'not_member' });
+  assert.equal(await env2.TG_AUTH.get('regof:42'), null);
 });
