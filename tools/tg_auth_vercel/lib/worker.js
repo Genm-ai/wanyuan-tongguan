@@ -325,21 +325,29 @@ function cleanDeviceName(name) {
 async function bindDevice(env, deviceId, tgId, now, deviceName = '') {
   // 一号一设备防共享：该号旧绑定的设备记录清掉，新绑顶旧绑。
   const oldRaw = await safeGet(env, `tg:${tgId}`);
+  let sameDeviceOld = null;
   if (oldRaw) {
     const old = JSON.parse(oldRaw);
-    // 幂等重放（claim 超时重试/同设备重复验证）：绑定没变不重写
-    // KV，省写额度；设备名有更新才落盘。
-    if (old.device_id === deviceId &&
-        (!cleanDeviceName(deviceName) ||
-         old.device_name === cleanDeviceName(deviceName))) {
-      return true; // 幂等重放：本来就已经绑好，算写成功
-    }
-    if (old.device_id !== deviceId) {
+    if (old.device_id === deviceId) {
+      sameDeviceOld = old;
+      // 幂等重放（claim 超时重试/同设备重复验证）：绑定没变不重写
+      // KV，省写额度；设备名有更新才落盘。但必须 device: 一条
+      // 真在才算绑好（12.118）：两条记录非原子写，tg: 写成
+      // device: 没写成时面板显已绑定、壳 /check 恒 unbound
+      // 重复弹窗，旧幂等口径还把半写当成功永不补。
+      const devRaw = await safeGet(env, `device:${deviceId}`);
+      if (devRaw &&
+          (!cleanDeviceName(deviceName) ||
+           old.device_name === cleanDeviceName(deviceName))) {
+        return true; // 幂等重放：两条都在，算写成功
+      }
+    } else {
       await safeDelete(env, `device:${old.device_id}`);
     }
   }
-  const boundAt = now();
-  const name = cleanDeviceName(deviceName);
+  const boundAt = sameDeviceOld?.bound_at ?? now();
+  const name = cleanDeviceName(deviceName) ||
+    sameDeviceOld?.device_name || '';
   // 两条记录缺一条都绑不成，所以这里必须都写成功才算成功；额度满时返回
   // false，由调用处回 busy（面板提示稍等），而不是抛 500 变「领取失败」。
   const okDevice = await safePut(
@@ -372,7 +380,17 @@ async function autoBindByDevice(env, tgId, deviceId, now, fetchImpl, {
   if (!member.inGroup) return { error: 'not_member' };
   const bound = await boundRecord(env, tgId);
   if (bound) {
-    if (bound.device_id === deviceId) return { ok: true, already: true };
+    if (bound.device_id === deviceId) {
+      // 半写自愈（12.118）：绑定两条记录 device:/tg: 不是原子写，
+      // tg: 写成 device: 没写成时面板显已绑定、壳 /check 恒
+      // unbound 重复弹窗。已绑定再进面板顺手补齐 device: 一条。
+      const devRaw = await safeGet(env, `device:${deviceId}`);
+      if (!devRaw) {
+        const wrote = await bindDevice(env, deviceId, tgId, now, deviceName);
+        if (!wrote) return { error: 'busy' };
+      }
+      return { ok: true, already: true };
+    }
     if (!rebind) return { error: 'already_bound' };
     await safeDelete(env, `device:${bound.device_id}`);
     await safeDelete(env, `tg:${tgId}`);
@@ -1206,6 +1224,22 @@ async function handleRequestInner(request, env, deps = {}) {
     if (!raw) return json({ in_group: false, reason: 'unbound' });
     const rec = JSON.parse(raw);
     const tg_id = rec.tg_id;
+    // 半写/换绑残留对账（12.118）：tg: 一条指向别的设备 = 已换绑，
+    // 本机是残留旧记录，删掉回 unbound 不放行；tg: 缺失 = 半写，
+    // 按 device: 一条补齐，面板与壳从此对得上不再重复弹窗。
+    const tgBound = await boundRecord(env, tg_id);
+    if (tgBound && tgBound.device_id !== body.device_id) {
+      await safeDelete(env, `device:${body.device_id}`);
+      return json({ in_group: false, reason: 'unbound' });
+    }
+    if (!tgBound) {
+      await safePut(env, `tg:${tg_id}`, JSON.stringify({
+        device_id: body.device_id,
+        bound_at: rec.bound_at ?? now(),
+        last_seen: now(),
+        device_name: cleanDeviceName(body.device_name) || rec.device_name || '',
+      }));
+    }
     // 查群正缓存 30 秒挡重试风暴；退群主路 webhook 删绑定后
     // 本接口先回 unbound，缓存不放行已删绑定。
     const member = await checkMember(env, tg_id, fetchImpl,

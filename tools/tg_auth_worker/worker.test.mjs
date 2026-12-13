@@ -640,6 +640,52 @@ test('一键自动注册：面板带 device_id 直接绑定，软件 /check 立�
   assert.ok(await env.TG_AUTH.get(`device:${deviceId}`), '原绑定不被顶掉');
 });
 
+test('半写自愈：面板已绑定但 device 记录缺失，进面板补齐壳 /check 解锁', async () => {
+  const { env } = await makeEnv();
+  const deps = { fetch: makeFetch(), now: () => 1_700_000_000 };
+  const deviceId = 'devabcdefghijklmnop1234';
+  // 半写现场：tg: 在（面板显已绑定），device: 没写成（壳恒 unbound）。
+  env.TG_AUTH.map.set('tg:77', JSON.stringify({
+    device_id: deviceId, bound_at: 1_700_000_000,
+    last_seen: 1_700_000_000, device_name: 'HUAWEI X',
+  }));
+  const before = await (await handleRequest(req('/check',
+    { device_id: deviceId }), env, deps)).json();
+  assert.equal(before.reason, 'unbound');
+  const initData = await makeInitData(env.BOT_TOKEN,
+    { id: 77, first_name: 'Yi' }, 1_700_000_000);
+  const panel = await (await handleRequest(req('/api/panel',
+    { initData, device_id: deviceId }), env, deps)).json();
+  assert.equal(panel.bound, true);
+  assert.ok(await env.TG_AUTH.get(`device:${deviceId}`), 'device 记录已补齐');
+  const chk = await (await handleRequest(req('/check',
+    { device_id: deviceId }), env, deps)).json();
+  assert.equal(chk.in_group, true);
+  assert.ok(chk.credential);
+});
+
+test('半写自愈：device 在 tg 缺失，/check 补齐；换绑残留旧设备不放行', async () => {
+  const { env } = await makeEnv();
+  const deps = { fetch: makeFetch(), now: () => 1_700_000_000 };
+  env.TG_AUTH.map.set('device:device-aaaaaaaaaaaaaaaa', JSON.stringify({
+    tg_id: 42, bound_at: 1_700_000_000, last_seen: 1_700_000_000,
+    device_name: 'HUAWEI X',
+  }));
+  const chk = await (await handleRequest(req('/check',
+    { device_id: 'device-aaaaaaaaaaaaaaaa' }), env, deps)).json();
+  assert.equal(chk.in_group, true);
+  assert.ok(await env.TG_AUTH.get('tg:42'), 'tg 记录已补齐');
+  // 已换绑到别的设备：残留旧 device 记录删掉回 unbound。
+  env.TG_AUTH.map.set('tg:42', JSON.stringify({
+    device_id: 'device-bbbbbbbbbbbbbbbb', bound_at: 1_700_000_000,
+    last_seen: 1_700_000_000, device_name: 'HUAWEI Y',
+  }));
+  const stale = await (await handleRequest(req('/check',
+    { device_id: 'device-aaaaaaaaaaaaaaaa' }), env, deps)).json();
+  assert.equal(stale.reason, 'unbound');
+  assert.equal(await env.TG_AUTH.get('device:device-aaaaaaaaaaaaaaaa'), null);
+});
+
 test('备选路：/start 不在群不发码、已绑定不重复发、额度满明示', async () => {
   const now = () => 1_700_000_000;
   const start = (env, deps, id = 42) => handleRequest(hook({

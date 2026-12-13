@@ -1,11 +1,14 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/auth/auth_gate.dart';
 import 'package:fqapp/auth/tg_group_auth.dart';
+import 'package:fqapp/auth/tg_group_auth_page.dart';
 import 'package:pointycastle/export.dart' as pc;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -320,6 +323,74 @@ void main() {
     expect(auth.sourceKey, isNull);
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getString('tg_auth_credential_v1'), isNull);
+  });
+
+  test('一路未绑定另一路没通 → 不清凭证不锁（面板已绑定壳不弹窗）', () async {
+    final device = await auth.deviceId();
+    var partial = false;
+    auth.debugPostOverride = (path, body) async => partial
+        ? {'in_group': false, 'reason': 'unbound', '_partial': true}
+        : signer.unlockResponse(device);
+    await auth.claimRegId('ABCDEFGHJK');
+    expect(auth.state.value, TgAuthState.unlocked);
+    partial = true;
+    await auth.checkNow();
+    expect(auth.state.value, TgAuthState.unlocked);
+    expect(auth.sourceKey, isNotNull);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('tg_auth_credential_v1'), isNotNull);
+  });
+
+  test('已绑定凭证过期启动：先查绑定不闪未绑定弹窗，查通直解锁', () async {
+    final device = await auth.deviceId();
+    SharedPreferences.setMockInitialValues({
+      'tg_auth_device_id_v1': device,
+      'tg_auth_credential_v1': signer.credential(
+        deviceId: device,
+        exp: DateTime.now().millisecondsSinceEpoch ~/ 1000 - 60,
+      ),
+      'tg_auth_source_key_v1': base64Encode(signer.sourceKey),
+      'tg_auth_tg_id_v1': '42',
+    });
+    final gate = Completer<void>();
+    auth.debugPostOverride = (path, body) async {
+      await gate.future;
+      return signer.unlockResponse(device);
+    };
+    final seen = <TgAuthState>[];
+    void listener() => seen.add(auth.state.value);
+    auth.state.addListener(listener);
+    final startup = auth.ensureStartupState();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(seen, isNot(contains(TgAuthState.unbound)));
+    expect(seen, isNot(contains(TgAuthState.locked)));
+    gate.complete();
+    await startup;
+    auth.state.removeListener(listener);
+    expect(auth.state.value, TgAuthState.unlocked);
+  });
+
+  testWidgets('验证页自动轮询认绑定：面板绑好不用手点自动解锁', (tester) async {
+    final device = await auth.deviceId();
+    var bound = false;
+    var checks = 0;
+    auth.debugPostOverride = (path, body) async {
+      checks++;
+      return bound
+          ? signer.unlockResponse(device)
+          : {'in_group': false, 'reason': 'unbound'};
+    };
+    auth.state.value = TgAuthState.unbound;
+    await tester.pumpWidget(
+      const MaterialApp(home: TgGroupAuthPage()),
+    );
+    expect(find.text('未验证，内置源已锁定'), findsOneWidget);
+    bound = true; // 用户去面板绑好回来，不点任何按钮。
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pump();
+    expect(checks, greaterThanOrEqualTo(1));
+    expect(auth.state.value, TgAuthState.unlocked);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   test('内置源加密包 AES-GCM 往返，错钥解不开', () {

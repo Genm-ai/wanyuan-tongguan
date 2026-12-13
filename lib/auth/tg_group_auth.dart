@@ -254,6 +254,11 @@ class TgGroupAuth {
     // 不能第一路说不存在就判死（CF 发的码 Vercel 不认、预设池码
     // CF 不认，同理）。全路都回业务失败时回最后一路结果明示。
     Map<String, dynamic>? lastBusiness;
+    // 任一路连不上/额度满（429/5xx）时，另一路的业务失败只是
+    // 「这一路不认」，不是全路定论：绑定可能只在没通的那一路
+    // （面板已绑定、壳却弹未验证定根，12.118）。标 _partial，
+    // 上层不许拿它清凭证/锁人。
+    var routeFailed = false;
     for (var i = 0; i < kTgAuthServerUrls.length; i++) {
       final base = kTgAuthServerUrls[i];
       for (var attempt = 0; attempt < 2; attempt++) {
@@ -276,14 +281,19 @@ class TgGroupAuth {
             }
             return decoded;
           }
+          routeFailed = true;
           if (res.statusCode < 500) break; // 4xx 切下一路。
         } catch (_) {
+          routeFailed = true;
           // 网络失败走重试上限，耗尽切下一路。
         }
         if (attempt == 0) {
           await Future<void>.delayed(const Duration(seconds: 1));
         }
       }
+    }
+    if (lastBusiness != null && routeFailed) {
+      return {...lastBusiness, '_partial': true};
     }
     return lastBusiness;
   }
@@ -485,8 +495,15 @@ class TgGroupAuth {
       _setState(TgAuthState.unlocked);
       unawaited(checkNow());
     } else {
-      _setState(_tgId == null ? TgAuthState.unbound : TgAuthState.locked);
+      // 先联网认绑定、后决定弹不弹（12.118）：已绑定但凭证过期
+      // 的人旧口径先置未绑定弹验证页、查通才撤，面板显已绑定
+      // 壳却弹窗。查的期间保持 dormant 不盖验证页（启动装配
+      // 还没完成、主界面没露，2 分钟倒计时照常走）；查完仍
+      // 没解锁才置未绑定/锁定弹窗。
       await checkNow();
+      if (state.value == TgAuthState.dormant) {
+        _setState(_tgId == null ? TgAuthState.unbound : TgAuthState.locked);
+      }
     }
     return state.value;
   }
@@ -564,7 +581,11 @@ class TgGroupAuth {
     // 不是退群），凭证过期才掉锁定。
     if (res == null ||
         res['reason'] == 'quota_exceeded' ||
-        res['reason'] == 'lookup_failed') {
+        res['reason'] == 'lookup_failed' ||
+        // 一路说未绑定、另一路没通（额度满/连不上）：绑定可能在
+        // 没通那路，面板显已绑定时壳不许清凭证重复弹窗（12.118）。
+        // 全路都明确未绑定才锁；验证页自动轮询，路通了自认绑定。
+        (res['reason'] == 'unbound' && res['_partial'] == true)) {
       if (state.value == TgAuthState.unlocked && !_credentialStillValid()) {
         _setState(_tgId == null ? TgAuthState.unbound : TgAuthState.locked);
       }

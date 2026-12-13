@@ -22,10 +22,19 @@ class _TgGroupAuthPageState extends State<TgGroupAuthPage> {
   bool _busy = false;
   String? _hint;
 
-  /// 一键自动注册：跳机器人面板后每 3 秒查一次，绑上就自动解锁，
-  /// 用户不用再回来手点「重新检查」（2026-12-13 用户令）。
+  /// 自动认绑定（12.118）：验证页只要还盖着就每 5 秒查一次，
+  /// 不管绑定是从一键自动注册、面板菜单还是机器人私聊办的，
+  /// 面板显已绑定壳就自动解锁撤页，不用手点「重新检查」、
+  /// 不用重启。旧口径只在点过一键自动注册后才轮询，面板里
+  /// 绑好的人回来对着弹窗干等（重复弹窗定根）。
   Timer? _autoTimer;
   bool _autoWaiting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleAutoCheck();
+  }
 
   @override
   void dispose() {
@@ -36,17 +45,13 @@ class _TgGroupAuthPageState extends State<TgGroupAuthPage> {
 
   void _scheduleAutoCheck() {
     _autoTimer?.cancel();
-    _autoTimer = Timer(const Duration(seconds: 3), () async {
+    _autoTimer = Timer(const Duration(seconds: 5), () async {
       if (!mounted) return;
       final auth = TgGroupAuth.instance;
-      if (auth.state.value == TgAuthState.unlocked) {
-        setState(() {
-          _autoWaiting = false;
-          _hint = '已自动注册并解锁，直接使用即可。';
-        });
-        return;
+      if (!auth.enforced) return;
+      if (auth.state.value != TgAuthState.unlocked) {
+        await auth.checkNow();
       }
-      await auth.checkNow();
       if (!mounted) return;
       if (auth.state.value == TgAuthState.unlocked) {
         setState(() {
@@ -55,7 +60,7 @@ class _TgGroupAuthPageState extends State<TgGroupAuthPage> {
         });
         return;
       }
-      if (_autoWaiting) _scheduleAutoCheck();
+      _scheduleAutoCheck();
     });
   }
 
@@ -79,7 +84,7 @@ class _TgGroupAuthPageState extends State<TgGroupAuthPage> {
     setState(() {
       _autoWaiting = true;
       _hint = '已打开 Telegram：点面板里的「直接注册/打开面板」，绑好回来自动解锁'
-          '（本页每 3 秒自动查一次，不用手点）。';
+          '（本页每 5 秒自动查一次，不用手点）。';
     });
     _scheduleAutoCheck();
   }

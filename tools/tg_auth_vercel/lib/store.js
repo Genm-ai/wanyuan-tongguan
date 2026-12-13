@@ -156,7 +156,11 @@ export function makeGithubKv(env = process.env, fetchImpl = fetch) {
   return {
     async get(key) {
       const hit = cache.get(key);
-      if (hit && Date.now() - hit.at < 60000) return hit.v;
+      // 负缓存只留 5 秒（12.118）：绑定在别的实例刚写好，本实例
+      // 60 秒负缓存会让壳 /check 一直 unbound、面板显已绑定壳
+      // 却弹窗。正缓存 60 秒节流不变。
+      const ttl = hit?.v == null ? 5000 : 60000;
+      if (hit && Date.now() - hit.at < ttl) return hit.v;
       const raw = await readRaw(key);
       let v = null;
       if (raw && !(raw.wrapped.exp && raw.wrapped.exp * 1000 < Date.now())) v = raw.wrapped.v ?? null;
