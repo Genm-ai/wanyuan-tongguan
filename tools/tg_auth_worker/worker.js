@@ -26,13 +26,15 @@
 // 存储：KV 命名空间 TG_AUTH。
 //   reg:<ID>       → {tg_id, exp}       一次性注册 ID、10 分钟
 //   regof:<tg_id>  → <ID>               每人同时只留一个有效注册 ID
-//   device:<id>    → {tg_id, bound_at}  设备绑定（一设备一号）
-//   tg:<tg_id>     → {device_id, bound_at} 一号一设备（新绑顶旧绑）
+//   device:<id>    → {tg_id, bound_at, last_seen, device_name}
+//   tg:<tg_id>     → {device_id, bound_at, last_seen, device_name}
+//                    一号一设备；已绑定再要注册 ID 须走换设备重绑
+//                    （二次确认），发码即作废旧绑定，旧凭证不能续期
 //   cache:release  → 最新 Release 缓存（10 分钟，防 GitHub 限流）
 
 const REG_TTL_SECONDS = 600;
 const CREDENTIAL_TTL_SECONDS = 24 * 3600;
-const RELEASE_CACHE_SECONDS = 600;
+const RELEASE_CACHE_SECONDS = 60;
 const INITDATA_MAX_AGE_SECONDS = 24 * 3600;
 const DEFAULT_PANEL_URL = 'https://tgauth.ystv.top/panel';
 const DEFAULT_RELEASE_REPO = 'hoyittvggfh45/wanyuan-tongguan';
@@ -154,7 +156,11 @@ async function issueUnlock(env, deviceId, tgId, now) {
   };
 }
 
-async function bindDevice(env, deviceId, tgId, now) {
+function cleanDeviceName(name) {
+  return typeof name === 'string' ? name.trim().slice(0, 80) : '';
+}
+
+async function bindDevice(env, deviceId, tgId, now, deviceName = '') {
   // 一号一设备防共享：该号旧绑定的设备记录清掉，新绑顶旧绑。
   const oldRaw = await env.TG_AUTH.get(`tg:${tgId}`);
   if (oldRaw) {
@@ -164,21 +170,38 @@ async function bindDevice(env, deviceId, tgId, now) {
     }
   }
   const boundAt = now();
+  const name = cleanDeviceName(deviceName);
   await env.TG_AUTH.put(
     `device:${deviceId}`,
-    JSON.stringify({ tg_id: tgId, bound_at: boundAt }),
+    JSON.stringify({ tg_id: tgId, bound_at: boundAt, last_seen: boundAt, device_name: name }),
   );
   await env.TG_AUTH.put(
     `tg:${tgId}`,
-    JSON.stringify({ device_id: deviceId, bound_at: boundAt }),
+    JSON.stringify({ device_id: deviceId, bound_at: boundAt, last_seen: boundAt, device_name: name }),
   );
 }
 
+// 已绑定记录（无则 null）。面板显设备信息、重绑门都走它。
+async function boundRecord(env, tgId) {
+  const raw = await env.TG_AUTH.get(`tg:${tgId}`);
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch (_) { return null; }
+}
+
 // 发注册 ID：先查在频道，在才发；每人同时只留一个有效 ID（旧的作废）。
-async function issueRegId(env, tgId, fetchImpl, now) {
+// 一次性注册：已绑定默认不发（already_bound），只有换设备重绑
+// （rebind=true，面板/机器人二次确认后）才发，且发码即作废旧绑定
+// ——旧设备凭证不能再续期，/check 回 unbound。
+async function issueRegId(env, tgId, fetchImpl, now, { rebind = false } = {}) {
   const member = await checkMember(env, tgId, fetchImpl);
   if (!member.ok) return { error: 'lookup_failed' };
   if (!member.inGroup) return { error: 'not_member' };
+  const bound = await boundRecord(env, tgId);
+  if (bound && !rebind) return { error: 'already_bound' };
+  if (bound && rebind) {
+    if (bound.device_id) await env.TG_AUTH.delete(`device:${bound.device_id}`);
+    await env.TG_AUTH.delete(`tg:${tgId}`);
+  }
   const oldId = await env.TG_AUTH.get(`regof:${tgId}`);
   if (oldId) await env.TG_AUTH.delete(`reg:${oldId}`);
   const regId = randomRegId();
@@ -190,7 +213,7 @@ async function issueRegId(env, tgId, fetchImpl, now) {
   await env.TG_AUTH.put(`regof:${tgId}`, regId, {
     expirationTtl: REG_TTL_SECONDS,
   });
-  return { regId, expiresIn: REG_TTL_SECONDS };
+  return { regId, expiresIn: REG_TTL_SECONDS, rebound: Boolean(bound && rebind) };
 }
 
 // ---------------------------------------------------------------------------
@@ -374,9 +397,24 @@ async function botReply(env, fetchImpl, chatId, text, withPanel = true) {
 }
 
 async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
-  if (action === 'reg') {
-    const issued = await issueRegId(env, tgId, fetchImpl, now);
-    if (issued.error === 'not_member') {
+  if (action === 'reg' || action === 'reg_confirm') {
+    const issued = await issueRegId(env, tgId, fetchImpl, now,
+      { rebind: action === 'reg_confirm' });
+    if (issued.error === 'already_bound') {
+      // 一次性注册：已绑定不常驻发码，换设备须二次确认。
+      const bound = await boundRecord(env, tgId);
+      const dev = bound?.device_name || '已绑定设备';
+      await tgApi(env, 'sendMessage', {
+        chat_id: chatId,
+        text: `你已经绑定了（${dev}），注册是一次性的，不用重复注册。\n` +
+          '换手机/重装要换设备重新绑定：点下面确认后发新注册 ID，' +
+          '同时旧设备绑定作废、旧凭证不能再续期。',
+        reply_markup: { inline_keyboard: [[
+          { text: '换设备重新绑定', callback_data: 'reg_confirm' },
+          { text: '不用了', callback_data: 'reg_cancel' },
+        ]] },
+      }, fetchImpl);
+    } else if (issued.error === 'not_member') {
       await botReply(env, fetchImpl, chatId,
         '你还不在皇帝频道里，先关注频道再来要注册 ID。');
     } else if (issued.error) {
@@ -385,8 +423,13 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
     } else {
       await botReply(env, fetchImpl, chatId,
         `你的注册 ID：${issued.regId}\n` +
-        '10 分钟内有效、只能用一次。回软件「TG 频道鉴权」页填好点验证。');
+        '10 分钟内有效、只能用一次。回软件「TG 频道鉴权」页填好点验证。' +
+        (issued.rebound ? '\n旧设备绑定已作废。' : ''));
     }
+    return;
+  }
+  if (action === 'reg_cancel') {
+    await botReply(env, fetchImpl, chatId, '好，保持现在的绑定不变。');
     return;
   }
   if (action === 'status') {
@@ -412,12 +455,14 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
     } else {
       const rec = JSON.parse(boundRaw);
       const tail = String(rec.device_id ?? '').slice(-6);
-      const when = rec.bound_at
-        ? new Date(rec.bound_at * 1000).toISOString().slice(0, 10)
+      const fmt = (t) => t
+        ? new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ')
         : '-';
       await botReply(env, fetchImpl, chatId,
-        `我的设备：已绑定 1 台（设备尾号 …${tail}，绑定于 ${when}）。\n` +
-        '一号一设备：在新手机上重新要注册 ID 验证，旧设备自动解绑。');
+        `我的设备：${rec.device_name || '已绑定设备'}（尾号 …${tail}）\n` +
+        `绑定时间：${fmt(rec.bound_at)}（UTC）\n` +
+        `最近验证：${fmt(rec.last_seen ?? rec.bound_at)}（UTC）\n` +
+        '一号一设备：换手机走「换设备重新绑定」，旧设备凭证作废。');
     }
     return;
   }
@@ -493,7 +538,7 @@ export async function handleRequest(request, env, deps = {}) {
     // 一次性：成功才删，防重放。
     await env.TG_AUTH.delete(`reg:${regId}`);
     await env.TG_AUTH.delete(`regof:${rec.tg_id}`);
-    await bindDevice(env, body.device_id, rec.tg_id, now);
+    await bindDevice(env, body.device_id, rec.tg_id, now, body.device_name);
     return json(await issueUnlock(env, body.device_id, rec.tg_id, now));
   }
 
@@ -501,12 +546,23 @@ export async function handleRequest(request, env, deps = {}) {
     if (!validDeviceId(body.device_id)) return json({ error: 'device_id' }, 400);
     const raw = await env.TG_AUTH.get(`device:${body.device_id}`);
     if (!raw) return json({ in_group: false, reason: 'unbound' });
-    const { tg_id } = JSON.parse(raw);
+    const rec = JSON.parse(raw);
+    const tg_id = rec.tg_id;
     const member = await checkMember(env, tg_id, fetchImpl);
     if (!member.ok) return json({ in_group: false, reason: 'lookup_failed' });
     if (!member.inGroup) {
       return json({ in_group: false, reason: 'not_member', tg_id });
     }
+    // 最近验证时间+设备名刷新（面板显绑定设备用），绑定时间不动。
+    const seen = {
+      bound_at: rec.bound_at ?? now(),
+      last_seen: now(),
+      device_name: cleanDeviceName(body.device_name) || rec.device_name || '',
+    };
+    await env.TG_AUTH.put(`device:${body.device_id}`,
+      JSON.stringify({ tg_id, ...seen }));
+    await env.TG_AUTH.put(`tg:${tg_id}`,
+      JSON.stringify({ device_id: body.device_id, ...seen }));
     return json(await issueUnlock(env, body.device_id, tg_id, now));
   }
 
@@ -514,12 +570,17 @@ export async function handleRequest(request, env, deps = {}) {
     const user = await verifyInitData(body.initData, env.BOT_TOKEN, now());
     if (!user) return json({ error: 'bad_init_data' }, 403);
     if (url.pathname === '/api/reg') {
-      const issued = await issueRegId(env, user.id, fetchImpl, now);
+      const issued = await issueRegId(env, user.id, fetchImpl, now,
+        { rebind: body.rebind === true });
       if (issued.error) return json({ ok: false, reason: issued.error });
-      return json({ ok: true, reg_id: issued.regId, expires_in: issued.expiresIn });
+      return json({ ok: true, reg_id: issued.regId,
+        expires_in: issued.expiresIn, rebound: issued.rebound });
     }
-    const member = await checkMember(env, user.id, fetchImpl);
-    const boundRaw = await env.TG_AUTH.get(`tg:${user.id}`);
+    const [member, bound, release] = await Promise.all([
+      checkMember(env, user.id, fetchImpl),
+      boundRecord(env, user.id),
+      latestRelease(env, fetchImpl, now),
+    ]);
     return json({
       ok: true,
       user: {
@@ -532,9 +593,15 @@ export async function handleRequest(request, env, deps = {}) {
         in_channel: member.inGroup,
         status: member.status ?? null,
       },
-      bound: boundRaw != null,
+      bound: bound != null,
+      device: bound ? {
+        name: bound.device_name || '',
+        tail: String(bound.device_id ?? '').slice(-6),
+        bound_at: bound.bound_at ?? null,
+        last_seen: bound.last_seen ?? bound.bound_at ?? null,
+      } : null,
       sites: siteHall(env),
-      release: await latestRelease(env, fetchImpl, now),
+      release,
     });
   }
 
@@ -648,12 +715,16 @@ export const PANEL_HTML = `<!DOCTYPE html>
       <div class="row"><span>TG ID</span><b id="u-id">-</b></div>
       <div class="row"><span>频道关注</span><b id="u-channel">-</b></div>
       <div class="row"><span>鉴权状态</span><b id="u-bound">-</b></div>
+      <div class="row hide" id="dev-row"><span>绑定设备</span><b id="u-device">-</b></div>
+      <div class="row hide" id="bound-row"><span>绑定时间</span><b id="u-bound-at">-</b></div>
+      <div class="row hide" id="seen-row"><span>最近验证</span><b id="u-last-seen">-</b></div>
     </div>
-    <div class="card">
-      <div class="muted">注册 ID（一次性，10 分钟有效）：点下面按钮领取，
+    <div class="card" id="reg-card">
+      <div class="muted" id="reg-hint">注册 ID（一次性，10 分钟有效）：点下面按钮领取，
         回软件「TG 频道鉴权」页填好点验证。没验证软件 2 分钟后自动退出。</div>
       <div class="big" id="reg-id">尚未领取</div>
-      <button class="btn" onclick="claimReg()">要注册 ID</button>
+      <button class="btn" id="claim-btn" onclick="claimReg(false)">要注册 ID</button>
+      <button class="btn ghost hide" id="rebind-btn" onclick="confirmRebind()">换设备重新绑定</button>
       <button class="btn ghost" onclick="copyReg()">复制注册 ID</button>
     </div>
     <div class="card muted">
@@ -715,6 +786,25 @@ export const PANEL_HTML = `<!DOCTYPE html>
       !d.channel.known ? '查不到' : d.channel.in_channel ? '已关注，在频道内' : '未关注频道';
     document.getElementById('u-bound').textContent =
       d.bound ? '已绑定设备' : '还没绑定';
+    if (d.bound && d.device) {
+      var fmtT = function (t) {
+        return t ? new Date(t * 1000).toLocaleString('zh-CN', { hour12: false }) : '-';
+      };
+      document.getElementById('u-device').textContent =
+        (d.device.name || '已绑定设备') +
+        (d.device.tail ? '（尾号 …' + d.device.tail + '）' : '');
+      document.getElementById('u-bound-at').textContent = fmtT(d.device.bound_at);
+      document.getElementById('u-last-seen').textContent = fmtT(d.device.last_seen);
+      ['dev-row','bound-row','seen-row'].forEach(function (id) {
+        document.getElementById(id).classList.remove('hide');
+      });
+      // 一次性注册：已绑定不再常驻「要注册 ID」，只留换设备重绑。
+      document.getElementById('claim-btn').classList.add('hide');
+      document.getElementById('rebind-btn').classList.remove('hide');
+      document.getElementById('reg-hint').textContent =
+        '注册是一次性的，已绑定不用重复注册。换手机/重装点「换设备重新绑定」，旧设备凭证作废。';
+      document.getElementById('reg-id').textContent = '已绑定';
+    }
     document.getElementById('api-state').textContent = '正常';
     document.getElementById('site-list').innerHTML = d.sites.map(function (s) {
       return '<div class="site"><b>' + s.name + '</b>' +
@@ -734,21 +824,63 @@ export const PANEL_HTML = `<!DOCTYPE html>
   }).catch(function () {
     document.getElementById('api-state').textContent = '连不上';
   });
-  function claimReg() {
-    post('/api/reg', { initData: initData }).then(function (d) {
+  function confirmRebind() {
+    var msg = '换设备重新绑定？发新注册 ID 的同时，旧设备绑定作废、旧凭证不能再续期。';
+    if (tg && tg.showConfirm) {
+      tg.showConfirm(msg, function (ok) { if (ok) claimReg(true); });
+    } else if (window.confirm(msg)) {
+      claimReg(true);
+    }
+  }
+  function claimReg(rebind) {
+    post('/api/reg', { initData: initData, rebind: !!rebind }).then(function (d) {
       if (d.ok) {
         regId = d.reg_id;
         document.getElementById('reg-id').textContent = regId;
+        document.getElementById('reg-hint').textContent =
+          '注册 ID 一次性、10 分钟有效，已自动复制，回软件「TG 频道鉴权」页粘贴点验证。' +
+          (d.rebound ? '旧设备绑定已作废。' : '');
+        copyReg();
       } else {
         document.getElementById('reg-id').textContent =
-          d.reason === 'not_member' ? '先关注频道' : '领取失败，稍后再试';
+          d.reason === 'not_member' ? '先关注频道'
+          : d.reason === 'already_bound' ? '已绑定，不用重复注册'
+          : '领取失败，稍后再试';
       }
     });
   }
   function copyReg() {
-    if (!regId) return;
-    if (navigator.clipboard) navigator.clipboard.writeText(regId);
-    if (tg && tg.showAlert) tg.showAlert('注册 ID 已复制：' + regId);
+    if (!regId) {
+      if (tg && tg.showAlert) tg.showAlert('先领取注册 ID 再复制');
+      return;
+    }
+    var done = function () {
+      if (tg && tg.showAlert) tg.showAlert('注册 ID 已复制：' + regId);
+    };
+    var fallback = function () {
+      // Mini App WebView 常无 clipboard API/被拒：临时 textarea 兜底，
+      // 再不行选中 ID 让用户长按复制。
+      var ta = document.createElement('textarea');
+      ta.value = regId;
+      ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus(); ta.select();
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) {}
+      document.body.removeChild(ta);
+      if (ok) { done(); return; }
+      var el = document.getElementById('reg-id');
+      var range = document.createRange();
+      range.selectNodeContents(el);
+      var sel = window.getSelection();
+      sel.removeAllRanges(); sel.addRange(range);
+      if (tg && tg.showAlert) tg.showAlert('自动复制失败，已选中注册 ID，长按复制：' + regId);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(regId).then(done, fallback);
+    } else {
+      fallback();
+    }
   }
   function ping() {
     var t0 = Date.now();

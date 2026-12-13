@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:pointycastle/export.dart' as pc;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../services/platform_channel.dart';
 import '../services/shell_only.dart';
 import 'auth_gate.dart';
 import 'tg_auth_config.dart';
@@ -205,25 +206,57 @@ class TgGroupAuth {
     return id;
   }
 
+  String? _deviceName;
+
+  /// 本机设备名（厂商+型号）：走既有 fqapp/reader 通道 deviceInfo，
+  /// 供机器人面板显绑定设备；取不到回空，不挡鉴权。
+  Future<String> deviceName() async {
+    if (_deviceName != null) return _deviceName!;
+    var name = '';
+    try {
+      final info = await const AppMethodChannel('fqapp/reader')
+          .invokeMapMethod<dynamic, dynamic>('deviceInfo')
+          .timeout(const Duration(seconds: 1));
+      final manufacturer = '${info?['manufacturer'] ?? ''}'.trim();
+      final model = '${info?['model'] ?? ''}'.trim();
+      name = [manufacturer, model].where((e) => e.isNotEmpty).join(' ');
+    } catch (_) {
+      name = '';
+    }
+    _deviceName = name;
+    return name;
+  }
+
   Future<Map<String, dynamic>?> _post(
     String path,
     Map<String, dynamic> body,
   ) async {
     final override = debugPostOverride;
     if (override != null) return override(path, body);
-    try {
-      final res = await http
-          .post(
-            Uri.parse('$kTgAuthServerUrl$path'),
-            headers: const {'content-type': 'application/json'},
-            body: jsonEncode(body),
-          )
-          .timeout(const Duration(seconds: 8));
-      if (res.statusCode != 200) return null;
-      return jsonDecode(res.body) as Map<String, dynamic>;
-    } catch (_) {
-      return null;
+    // 超时+有限重试：梯子/弱网下单次 8 秒无响应不卡死首启，
+    // 最多 2 次（6 秒/次+1 秒间隔），失败回 null 由上层明示，
+    // 不做重试风暴（群反馈点获取 ID 断网、进软件卡住）。
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        final res = await http
+            .post(
+              Uri.parse('$kTgAuthServerUrl$path'),
+              headers: const {'content-type': 'application/json'},
+              body: jsonEncode(body),
+            )
+            .timeout(const Duration(seconds: 6));
+        if (res.statusCode == 200) {
+          return jsonDecode(res.body) as Map<String, dynamic>;
+        }
+        if (res.statusCode < 500) return null;
+      } catch (_) {
+        // 网络失败走重试上限，耗尽回 null。
+      }
+      if (attempt == 0) {
+        await Future<void>.delayed(const Duration(seconds: 1));
+      }
     }
+    return null;
   }
 
   /// 填注册 ID 完成绑定：Worker 校验一次性 ID → 绑 device↔tg →
@@ -234,9 +267,11 @@ class TgGroupAuth {
     final res = await _post('/bind/claim', {
       'device_id': await deviceId(),
       'reg_id': id,
+      // 面板显绑定设备用（厂商+型号，取不到不带、面板显尾号）。
+      if ((await deviceName()).isNotEmpty) 'device_name': await deviceName(),
     });
     if (res == null) {
-      return (ok: false, message: '连不上鉴权服务器，检查网络后重试');
+      return (ok: false, message: '连不上鉴权服务器（已重试），检查梯子/网络后点验证重试');
     }
     if (res['in_group'] == true) {
       final ok = await _applyUnlock(res);
@@ -322,7 +357,10 @@ class TgGroupAuth {
   /// 缓存凭证仍有效才保持解锁，否则保持未验证（倒计时继续）。
   Future<TgAuthState> checkNow() async {
     if (!enforced) return state.value;
-    final res = await _post('/check', {'device_id': await deviceId()});
+    final res = await _post('/check', {
+      'device_id': await deviceId(),
+      if ((await deviceName()).isNotEmpty) 'device_name': await deviceName(),
+    });
     if (res == null) {
       if (state.value == TgAuthState.unlocked && !_credentialStillValid()) {
         _setState(_tgId == null ? TgAuthState.unbound : TgAuthState.locked);

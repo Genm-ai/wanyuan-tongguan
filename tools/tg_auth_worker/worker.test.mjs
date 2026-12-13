@@ -314,7 +314,8 @@ test('命令菜单：/mydev /status /download /panel /help', async () => {
   await env.TG_AUTH.put('tg:42', JSON.stringify(
     { device_id: 'device-1234567890abcdef', bound_at: 1_700_000_000 }));
   const mydev = await cmd('/mydev');
-  assert.match(mydev.text, /已绑定 1 台/);
+  assert.match(mydev.text, /绑定时间/);
+  assert.match(mydev.text, /最近验证/);
   assert.match(mydev.text, /abcdef/);
 
   assert.match((await cmd('/status')).text, /在频道内/);
@@ -326,4 +327,78 @@ test('命令菜单：/mydev /status /download /panel /help', async () => {
   assert.ok(panel.reply_markup.inline_keyboard.flat()
     .some((b) => b.web_app?.url.endsWith('/panel')));
   assert.match((await cmd('/help')).text, /使用说明/);
+});
+
+test('一次性注册：已绑定不发码，换设备重绑二次确认后发码且旧凭证作废', async () => {
+  const { env } = await makeEnv();
+  const sent = [];
+  const deps = { fetch: makeFetch({ sent }), now: () => 1_700_000_000 };
+  const initData = await makeInitData('test-bot-token', { id: 42 }, 1_700_000_000);
+  // 先绑一台（带设备名上报）。
+  await env.TG_AUTH.put('reg:ABCDEFGHJK',
+    JSON.stringify({ tg_id: 42, exp: 1_700_000_600 }));
+  const claim = await (await handleRequest(req('/bind/claim', {
+    device_id: 'device-aaaaaaaaaaaaaaaa', reg_id: 'ABCDEFGHJK',
+    device_name: 'HUAWEI ALN-AL00',
+  }), env, deps)).json();
+  assert.equal(claim.in_group, true);
+
+  // 面板数据带绑定设备信息。
+  const panel = await (await handleRequest(
+    req('/api/panel', { initData }), env, deps)).json();
+  assert.equal(panel.bound, true);
+  assert.equal(panel.device.name, 'HUAWEI ALN-AL00');
+  assert.equal(panel.device.bound_at, 1_700_000_000);
+  assert.equal(panel.device.last_seen, 1_700_000_000);
+
+  // 已绑定直接要码：面板接口拒、机器人给二次确认按钮，都不发码。
+  const reg = await (await handleRequest(
+    req('/api/reg', { initData }), env, deps)).json();
+  assert.deepEqual(reg, { ok: false, reason: 'already_bound' });
+  await handleRequest(hook({
+    message: { text: '注册', from: { id: 42 }, chat: { id: 42, type: 'private' } },
+  }), env, deps);
+  assert.match(sent.at(-1).payload.text, /注册是一次性的/);
+  const kb = sent.at(-1).payload.reply_markup.inline_keyboard.flat();
+  assert.ok(kb.some((b) => b.callback_data === 'reg_confirm'));
+  assert.equal(await env.TG_AUTH.get('regof:42'), null);
+
+  // /check 刷新最近验证+设备名。
+  const deps2 = { fetch: makeFetch({ sent }), now: () => 1_700_003_600 };
+  await handleRequest(req('/check', {
+    device_id: 'device-aaaaaaaaaaaaaaaa', device_name: 'HUAWEI ALN-AL00',
+  }), env, deps2);
+  const panel2 = await (await handleRequest(
+    req('/api/panel', { initData }), env, deps2)).json();
+  assert.equal(panel2.device.last_seen, 1_700_003_600);
+  assert.equal(panel2.device.bound_at, 1_700_000_000);
+
+  // 二次确认重绑：发新码，旧绑定立即作废，旧设备 /check 回 unbound。
+  const re = await (await handleRequest(
+    req('/api/reg', { initData, rebind: true }), env, deps2)).json();
+  assert.equal(re.ok, true);
+  assert.equal(re.rebound, true);
+  const oldCheck = await (await handleRequest(req('/check',
+    { device_id: 'device-aaaaaaaaaaaaaaaa' }), env, deps2)).json();
+  assert.equal(oldCheck.reason, 'unbound');
+  const panel3 = await (await handleRequest(
+    req('/api/panel', { initData }), env, deps2)).json();
+  assert.equal(panel3.bound, false);
+  assert.equal(panel3.device, null);
+});
+
+test('按钮注册流：面板按钮一键领取+自动复制，机器人按钮发码', async () => {
+  const { env } = await makeEnv();
+  const sent = [];
+  const deps = { fetch: makeFetch({ sent }), now: () => 1_700_000_000 };
+  const html = await (await handleRequest(get('/panel'), env, {})).text();
+  assert.ok(html.includes('id="claim-btn"'));
+  assert.ok(html.includes('claimReg(false)'));
+  assert.ok(html.includes('copyReg()'));
+  // 机器人内联按钮 callback reg（未绑定）直接发码，不靠打命令。
+  await handleRequest(hook({
+    callback_query: { id: 'cb2', data: 'reg',
+      from: { id: 42 }, message: { chat: { id: 42, type: 'private' } } },
+  }), env, deps);
+  assert.match(sent.at(-1).payload.text, /你的注册 ID：[A-Z2-9]{10}/);
 });
