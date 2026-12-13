@@ -189,7 +189,7 @@ Future<List<LiveChannel>> fetchApiChannels(
     headers: spec.headers,
   );
   final result = parseApiChannels(spec, platform, text, source.id);
-  if (result.isEmpty) throw StateError('该分类暂时没有频道');
+  // 空分类不抛错：返回空表，页面自动切到有频道的分类。
   return result;
 }
 

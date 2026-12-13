@@ -71,6 +71,13 @@ Future<LiveEpgGuide> Function(LiveSource source)? liveEpgLoaderForTest;
 @visibleForTesting
 Future<({String name, String content})?> Function()? liveLocalFilePickerForTest;
 
+/// 错误文案去英文前缀：StateError.toString() 带 'Bad state: '，
+/// 用户面只显中文原因。
+String liveCleanError(Object error) {
+  final text = error.toString();
+  return text.startsWith('Bad state: ') ? text.substring(11) : text;
+}
+
 class _LivePageState extends State<LivePage> {
   static const _favouritesId = '__favourites';
   static const _pageSize = 60;
@@ -525,7 +532,7 @@ class _LivePageState extends State<LivePage> {
       if (!mounted || generation != _loadGeneration) return;
       setState(() {
         _loading = false;
-        _error = error.toString();
+        _error = liveCleanError(error);
       });
     }
   }
@@ -579,7 +586,7 @@ class _LivePageState extends State<LivePage> {
       if (!mounted || gen != _loadGeneration) return;
       setState(() {
         _loading = false;
-        _error = error.toString();
+        _error = liveCleanError(error);
       });
     }
   }
@@ -628,7 +635,22 @@ class _LivePageState extends State<LivePage> {
     }
   }
 
-  Future<void> _loadChannels(String id, {bool append = false}) async {
+  /// 当前分类没频道/拉取失败且无可保留的原分类时，逐个试其他
+  /// 分类，自动切到第一个有频道的；全空/全失败返回 false 落原报错。
+  Future<bool> _switchToNonEmptyPlatform(String failedId) async {
+    for (final other in _platforms) {
+      if (other.id == failedId) continue;
+      _lastGood = null;
+      _group = '';
+      await _loadChannels(other.id, autoSwitch: false);
+      if (!mounted) return true;
+      if (_channels.isNotEmpty && _error == null) return true;
+    }
+    _group = failedId;
+    return false;
+  }
+
+  Future<void> _loadChannels(String id, {bool append = false, bool autoSwitch = true}) async {
     final source = _source;
     if (id == _favouritesId) {
       _loadGeneration++;
@@ -687,6 +709,9 @@ class _LivePageState extends State<LivePage> {
           ? await _guardedStep('拉频道', fetchApiChannels(source, platform))
           : await _guardedStep('拉频道', fetchPingtaiChannels(source, platform));
       if (!mounted || gen != _loadGeneration) return;
+      if (!append && channels.isEmpty && autoSwitch) {
+        if (await _switchToNonEmptyPlatform(id)) return;
+      }
       if (!append) _lastGood = (group: id, channels: channels);
       setState(() {
         if (append && isWhosLib) {
@@ -704,6 +729,9 @@ class _LivePageState extends State<LivePage> {
       if (!append && channels.isNotEmpty) unawaited(_loadInline(0));
     } catch (error) {
       if (!mounted || gen != _loadGeneration) return;
+      if (!append && autoSwitch && (_lastGood?.channels.isEmpty ?? true)) {
+        if (await _switchToNonEmptyPlatform(id)) return;
+      }
       final restore = _lastGood;
       final fallback =
           !append && restore != null && restore.channels.isNotEmpty;
@@ -716,7 +744,7 @@ class _LivePageState extends State<LivePage> {
           _channels = restore.channels;
           _error = null;
         } else {
-          _error = error.toString();
+          _error = liveCleanError(error);
         }
       });
       if (fallback && mounted) {
@@ -1677,8 +1705,9 @@ class _LivePageState extends State<LivePage> {
         title: sourceFailed ? '${_source.name} 直播源暂时不可用' : '这个分类暂时不可用',
         message: error,
         icon: Icons.wifi_off_rounded,
-        onRetry: () =>
-            sourceFailed ? unawaited(_loadPlatforms()) : _loadChannels(_group),
+        // 重试真重装源：分类表+频道整程重拉（保留当前分类），
+        // 不只重拉同一个空分类。
+        onRetry: () => unawaited(_loadPlatforms(keepGroup: _group)),
       );
     }
     if (_channels.isEmpty) {
@@ -1688,6 +1717,9 @@ class _LivePageState extends State<LivePage> {
             ? '频道格长按即可收藏，或起播后点画面上的星标。'
             : '可以切换其他分类或直播源。',
         icon: Icons.live_tv_rounded,
+        onRetry: _group == _favouritesId
+            ? null
+            : () => unawaited(_loadPlatforms(keepGroup: _group)),
       );
     }
     return _grid();
