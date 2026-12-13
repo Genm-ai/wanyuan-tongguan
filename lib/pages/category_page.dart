@@ -175,9 +175,6 @@ class _CategoryPageState extends State<CategoryPage> {
   String? _moyiWorksError;
   int _moyiWorksGeneration = 0;
 
-  /// 最近一次取作品里没响应的源数（全部源 settle 后才写入；>0 且
-  /// 有作品时网格上方出部分失败提示，见 [_buildMoyiVideo]）。
-  int _moyiFailedSources = 0;
 
   /// 本站模式分类表缓存（按站 id）：旧实现每次取作品前都重拉一遍
   /// 客户端 categories()（30 秒超时、串行挡在取作品前面），切个
@@ -192,6 +189,17 @@ class _CategoryPageState extends State<CategoryPage> {
   /// 超出按先入先出淘汰。
   static final Map<String, List<MoyiChannelWork>> _moyiWorksCache = {};
   static const int _moyiWorksCacheCap = 16;
+
+  /// 探活记账（静态、跨页）：取数失败的站记失效、成功的记能打开。
+  /// 分类界面只显能打开站点的分类视频（2026-12-13 用户令）：
+  /// 失效站后续取数直接跳过往后找活站，左栏分类名下全是失效站
+  /// 时整项不显示。键带统一数据对象身份，换数据自动换账。
+  static final Set<String> _moyiDeadSites = {};
+  static final Set<String> _moyiAliveSites = {};
+  String _moyiSiteKey(String siteId) =>
+      '${identityHashCode(_unifiedData)}|$siteId';
+  bool _moyiIsDead(String siteId) =>
+      _moyiDeadSites.contains(_moyiSiteKey(siteId));
 
   /// 统一分类数据的跨实例记忆：资产 4.7MB，每次进页在 UI 线程
   /// 重新解析一遍很费时。只记非空结果（资产缺失回空不记，下次
@@ -749,14 +757,22 @@ class _CategoryPageState extends State<CategoryPage> {
     if (_unifiedMode) {
       final data = _unifiedData;
       if (data != null) {
+        // 名下站点全探明失效的分类/标签整项不显示；还没探过的照常
+        // 显示，点开时往后找活站（见 _loadMoyiWorks 分批探活）。
+        bool anyNotDead(Iterable<String> siteIds) =>
+            siteIds.any((id) => !_moyiIsDead(id));
         if (_moyiType != 'tag') {
           for (final name in data.allNames) {
-            add(name, 'cat');
+            if (anyNotDead(data.sitesFor(name).map((e) => e.siteId))) {
+              add(name, 'cat');
+            }
           }
         }
         if (_moyiType != 'cat') {
           for (final name in data.tagNames.take(40)) {
-            add(name, 'tag');
+            if (anyNotDead(data.tagSitesFor(name).map((e) => e.siteId))) {
+              add(name, 'tag');
+            }
           }
         }
       }
@@ -812,46 +828,53 @@ class _CategoryPageState extends State<CategoryPage> {
     if (_unifiedMode) {
       final data = _unifiedData;
       if (data == null) return const [];
-      if (name == '热门') {
+      // 候选源往后多备：首站失效不整页打不开，分批往后探活站
+      // （见 _loadMoyiWorks），失效站直接跳过不占批。
+      List<_MoyiSource> spread(
+        Iterable<String> cats,
+        int perCat,
+      ) {
+        final byCat = [
+          for (final cat in cats)
+            [
+              for (final entry in data.sitesFor(cat).take(perCat))
+                if (!_moyiIsDead(entry.siteId))
+                  _MoyiSource(
+                    entry.siteId,
+                    entry.path,
+                    cat,
+                    data.siteCountFor(cat),
+                  ),
+            ],
+        ];
+        // 按轮次交错：第一批先各分类首站，失效再轮到各分类次站。
         return [
-          for (final cat in data.hotNames.take(3))
-            for (final entry in data.sitesFor(cat).take(1))
-              _MoyiSource(
-                entry.siteId,
-                entry.path,
-                cat,
-                data.siteCountFor(cat),
-              ),
+          for (var round = 0; round < perCat; round++)
+            for (final list in byCat)
+              if (round < list.length) list[round],
         ];
       }
-      if (name == '全部') {
-        return [
-          for (final cat in data.allNames.take(4))
-            for (final entry in data.sitesFor(cat).take(1))
-              _MoyiSource(
-                entry.siteId,
-                entry.path,
-                cat,
-                data.siteCountFor(cat),
-              ),
-        ];
-      }
+
+      if (name == '热门') return spread(data.hotNames.take(8), 3);
+      if (name == '全部') return spread(data.allNames.take(10), 3);
       final cats = data.sitesFor(name);
       if (cats.isNotEmpty) {
         return [
-          for (final entry in cats.take(4))
-            _MoyiSource(
-              entry.siteId,
-              entry.path,
-              name,
-              data.siteCountFor(name),
-            ),
+          for (final entry in cats.take(16))
+            if (!_moyiIsDead(entry.siteId))
+              _MoyiSource(
+                entry.siteId,
+                entry.path,
+                name,
+                data.siteCountFor(name),
+              ),
         ];
       }
       final tags = data.tagSitesFor(name);
       return [
-        for (final tag in tags.take(4))
-          _MoyiSource(tag.siteId, tag.url, name, tags.length),
+        for (final tag in tags.take(16))
+          if (!_moyiIsDead(tag.siteId))
+            _MoyiSource(tag.siteId, tag.url, name, tags.length),
       ];
     }
     final siteId = _videoSiteId;
@@ -911,7 +934,6 @@ class _CategoryPageState extends State<CategoryPage> {
     final cached = _moyiWorksCache[cacheKey];
     setState(() {
       _moyiWorksError = null;
-      _moyiFailedSources = 0;
       if (cached != null) {
         _moyiWorks = cached;
         _moyiWorksLoading = false;
@@ -920,7 +942,13 @@ class _CategoryPageState extends State<CategoryPage> {
         _moyiWorksLoading = true;
       }
     });
-    final sources = await _moyiSourcesFor(_moyiSelected);
+    final rawSources = await _moyiSourcesFor(_moyiSelected);
+    // 同站同路径多分类重叠只探一次，不然同作品重复上屏。
+    final seenSource = <String>{};
+    final sources = [
+      for (final src in rawSources)
+        if (seenSource.add('${src.siteId}|${src.path}')) src,
+    ];
     if (!mounted || generation != _moyiWorksGeneration) return;
     if (sources.isEmpty) {
       setState(() {
@@ -930,47 +958,61 @@ class _CategoryPageState extends State<CategoryPage> {
       });
       return;
     }
+    // 只显能打开站点的分类视频（2026-12-13 用户令）：候选源分批
+    // 探活（每批 4 站并行），失效站记账跳过、往后找活站；探到
+    // 足够作品（12 部）就停，不为凑满把后面站点全打一遍。失效
+    // 站不显示、也不出「几个站没响应」提示。
     final merged = <MoyiChannelWork>[];
     final seen = <String>{};
     var failed = 0;
-    var settled = 0;
-    await Future.wait([
-      for (final source in sources)
-        _fetchMoyiSource(source).then((result) {
-          settled++;
-          if (!result.ok) failed++;
-          for (final work in result.works) {
-            // 同一站同一作品（多分类/多源重叠）只留一部，不然同列会
-            // 出现重复 key。
-            if (seen.add('${work.siteId}_${work.item.id}')) {
-              merged.add(work);
+    for (var i = 0; i < sources.length; i += 4) {
+      if (merged.length >= 12) break;
+      final batch = sources.skip(i).take(4).toList();
+      await Future.wait([
+        for (final source in batch)
+          _fetchMoyiSource(source).then((result) {
+            final key = _moyiSiteKey(source.siteId);
+            if (result.ok) {
+              _moyiAliveSites.add(key);
+              _moyiDeadSites.remove(key);
+            } else {
+              failed++;
+              // 单站模式只有本站，不记失效（本站分类表还要用）。
+              if (_unifiedMode) {
+                _moyiDeadSites.add(key);
+              }
             }
-          }
-          final done = settled == sources.length;
-          if (done && merged.isNotEmpty) {
-            // 只有真拿到作品才回写缓存；迟到的旧代际结果对它自己
-            // 的键仍是有效数据，照常回写，界面落地才看代际。
-            _moyiWorksCache[cacheKey] = merged.take(24).toList();
-            while (_moyiWorksCache.length > _moyiWorksCacheCap) {
-              _moyiWorksCache.remove(_moyiWorksCache.keys.first);
+            for (final work in result.works) {
+              if (seen.add(work.item.title.trim())) { // 同作品多站只显一部
+                merged.add(work);
+              }
             }
-          }
-          if (!mounted || generation != _moyiWorksGeneration) return;
-          setState(() {
-            // 后台刷新全空时不许清掉正在显示的缓存内容。
-            if (merged.isNotEmpty || cached == null) {
-              _moyiWorks = merged.take(24).toList();
+            if (!mounted || generation != _moyiWorksGeneration) return;
+            if (merged.isNotEmpty) {
+              setState(() => _moyiWorks = merged.take(24).toList());
             }
-            if (done) {
-              _moyiWorksLoading = false;
-              _moyiFailedSources = failed;
-              _moyiWorksError = (cached == null && merged.isEmpty)
-                  ? '这些站现在都打不开，稍后再试'
-                  : null;
-            }
-          });
-        }),
-    ]);
+          }),
+      ]);
+      if (!mounted || generation != _moyiWorksGeneration) return;
+    }
+    if (merged.isNotEmpty) {
+      _moyiWorksCache[cacheKey] = merged.take(24).toList();
+      while (_moyiWorksCache.length > _moyiWorksCacheCap) {
+        _moyiWorksCache.remove(_moyiWorksCache.keys.first);
+      }
+    }
+    if (!mounted || generation != _moyiWorksGeneration) return;
+    setState(() {
+      if (merged.isNotEmpty || cached == null) {
+        _moyiWorks = merged.take(24).toList();
+      }
+      _moyiWorksLoading = false;
+      _moyiWorksError = (cached == null && merged.isEmpty)
+          ? '这些站现在都打不开，稍后再试'
+          : null;
+    });
+    // 本轮探明失效后左栏可能要摘掉全失效分类，触发重建。
+    if (failed > 0 && mounted) setState(() {});
   }
 
   /// 取一个源的作品：构造客户端 + catalog 整段套 [_moyiSourceTimeout]
@@ -1255,26 +1297,8 @@ class _CategoryPageState extends State<CategoryPage> {
         ),
       );
     }
-    // 部分源没响应但已有内容：网格上方给一行小字标明状态，
-    // 不挡内容、不冒充全量。
-    final showPartialHint =
-        !_moyiWorksLoading && _moyiFailedSources > 0 && _moyiWorks.isNotEmpty;
-    final Widget gridArea = showPartialHint
-        ? Column(
-            children: [
-              Container(
-                key: const ValueKey('moyi_partial_hint'),
-                width: double.infinity,
-                padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
-                child: Text(
-                  '有 $_moyiFailedSources 个站没响应，已先显示其余站的内容',
-                  style: TextStyle(fontSize: 11, color: moyiMutedNow),
-                ),
-              ),
-              Expanded(child: gridBody),
-            ],
-          )
-        : gridBody;
+    // 失效站不显示（2026-12-13 用户令）：只出活站作品，不提示失效数。
+    final Widget gridArea = gridBody;
     return Container(
       decoration: BoxDecoration(gradient: moyiPageGradient),
       child: SafeArea(

@@ -357,7 +357,7 @@ void main() {
     expect(find.text('x 站作品 /cached'), findsOneWidget);
   });
 
-  testWidgets('部分站没响应：有内容的先出， settle 后给提示', (tester) async {
+  testWidgets('部分站失效：只显活站作品，失效站不提示不显示', (tester) async {
     final ok = _TimedClient('x');
     final down = _TimedClient('y', failPaths: const {'/dual'});
     await pumpCustom(
@@ -372,8 +372,8 @@ void main() {
     await tester.pump();
 
     expect(find.text('x 站作品 /dual'), findsOneWidget);
-    expect(find.byKey(const ValueKey('moyi_partial_hint')), findsOneWidget);
-    expect(find.textContaining('个站没响应'), findsOneWidget);
+    expect(find.byKey(const ValueKey('moyi_partial_hint')), findsNothing);
+    expect(find.textContaining('个站没响应'), findsNothing);
   });
 
   testWidgets('全部站没响应：出错误态带重试，不无限转圈', (tester) async {
@@ -393,6 +393,24 @@ void main() {
     expect(find.byType(CircularProgressIndicator), findsNothing);
     expect(find.text('这些站现在都打不开，稍后再试'), findsOneWidget);
     expect(find.text('重试'), findsOneWidget);
+  });
+
+  testWidgets('首站失效往后找活站：分类视频照常显示', (tester) async {
+    // 双站分类首站 x 失效、次站 y 活着：旧实现只取前几站全灭就
+    // 整页打不开；新实现分批探活往后找，只显活站 y 的作品。
+    final down = _TimedClient('x', failPaths: const {'/dual'});
+    final ok = _TimedClient('y');
+    await pumpCustom(
+      tester,
+      unified: twoSiteUnified(),
+      clientFor: (siteId) => siteId == 'x' ? down : ok,
+    );
+    await tester.tap(find.byKey(const ValueKey('moyi_left_双站分类')));
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('y 站作品 /dual'), findsOneWidget);
+    expect(find.text('这些站现在都打不开，稍后再试'), findsNothing);
   });
 
   testWidgets('左栏加宽：四字分类名完整显示不截断', (tester) async {

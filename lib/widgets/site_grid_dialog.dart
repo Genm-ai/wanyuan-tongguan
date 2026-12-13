@@ -1604,7 +1604,7 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
                 const SizedBox(height: 8),
                 Text(
                   _editMode
-                      ? '拖动排序自动补位，拖到成人/普通页签改区，点左上角角标卸载到回收站，点「完成」退出'
+                      ? '上下滑动选站，点左上角角标卸载到回收站；长按住拖动排序自动补位，拖到成人/普通页签改区，点「完成」退出'
                       : '长按站点进编辑态可拖动排序/卸载，右上角可批量管理',
                   style: TextStyle(fontSize: 12, color: moyiMutedOnDark),
                 ),
@@ -1814,8 +1814,12 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
       return tile;
     }
     if (_editMode) {
-      return Draggable<SiteGridEntry>(
+      // 长按才拖动排序：即时 Draggable 会把上下滑动全吃掉，
+      // 编辑态列表滚不动、选不到下面的站卸载（2026-12-13 用户报）。
+      // 普通上下滑滚列表，长按住卡再拖才排序补位。
+      return LongPressDraggable<SiteGridEntry>(
         data: entry,
+        delay: const Duration(milliseconds: 250),
         feedback: feedback,
         childWhenDragging: childWhenDragging,
         onDragStarted: started,

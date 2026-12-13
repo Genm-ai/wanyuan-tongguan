@@ -268,6 +268,25 @@ void main() {
       expect(find.text('导入影视站'), findsOneWidget);
     });
 
+    testWidgets('编辑态上下可滑动选站：长按才拖动，不吃滚动', (tester) async {
+      await _pumpHost(
+        tester,
+        _Host(
+          initialZone: SiteGridZone.import,
+          onDeleteSite: (_) async => true,
+        ),
+      );
+      await _openDialog(tester);
+      await tester.ensureVisible(find.text('导入影视站'));
+      await tester.pumpAndSettle();
+      await tester.longPress(find.text('导入影视站'));
+      await tester.pump();
+      // 即时 Draggable 会吃掉上下滑动致列表滚不动；须长按拖动。
+      expect(find.byType(LongPressDraggable<SiteGridEntry>), findsWidgets);
+      expect(find.byType(Draggable<SiteGridEntry>), findsNothing);
+      expect(find.byType(SingleChildScrollView), findsWidgets);
+    });
+
     testWidgets('确认框点取消不进回收站、不摘行', (tester) async {
       await _pumpHost(
         tester,
