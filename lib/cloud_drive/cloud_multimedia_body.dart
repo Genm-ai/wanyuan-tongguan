@@ -33,8 +33,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../services/drama_site_content.dart';
-import '../services/film_detail_fill.dart'
-    show seedFilmFillOverlayFromScrape;
+import '../services/film_detail_fill.dart' show seedFilmFillOverlayFromScrape;
 import '../services/library_store.dart';
 import '../services/drama_site_play.dart';
 import '../services/source_registry.dart';
@@ -51,6 +50,7 @@ import 'pan_scrape_adapter.dart';
 import 'pan_scrape_archiver.dart';
 import 'pan_scrape_auto_queue.dart';
 import 'pan_scrape_move_executor.dart';
+import 'pan_actress_works.dart';
 import 'pan_media_wall.dart';
 import 'pan_strm_virtual_library.dart';
 import 'pan_scrape_adapters_impl.dart';
@@ -672,9 +672,8 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
     final built = PanScrapeArchiver(
       settings: _scrapeSettings,
       cache: _service.cache,
-      executorFor: (_) => EnginePanDriveMoveExecutor(
-        engineProvider: CloudDriveFactory.engine,
-      ),
+      executorFor: (_) =>
+          EnginePanDriveMoveExecutor(engineProvider: CloudDriveFactory.engine),
     );
     _archiver = built;
     return built;
@@ -818,7 +817,29 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
   /// 点墙上卡片（12.88 口径）：刮削到的视频/文件夹一律
   /// 直达详情/播放，禁止跳进网盘文件夹浏览。文件夹条目
   /// 种成文件夹真身后走详情页，详情页列子视频选集播放。
+  /// 例外（2026-12-14 用户报障）：女优本人卡（头像）点开
+  /// 先进她的作品网格列表，点网格卡才进播放详情页——此
+  /// 前头像直达详情页、作品没数据。
   void _onTapWallEntry(PanMediaWallEntry entry) {
+    if (panIsActressPersonEntry(entry)) {
+      final wall = _wallData;
+      final works = wall == null
+          ? const <PanMediaWallEntry>[]
+          : panActressWorksFor(wall, entry);
+      unawaited(
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => PanActressWorksPage(
+              person: entry,
+              works: works,
+              onTapWork: _onTapWallEntry,
+              onLongPressWork: (work) => unawaited(_rescrapeWallEntry(work)),
+            ),
+          ),
+        ),
+      );
+      return;
+    }
     // 刮好的 TG 套字段种进详情覆盖层（12.92）：详情页
     // 直接读刮好的，不每次现查；种失败不挡打开。
     final meta = entry.meta;
@@ -895,9 +916,9 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
 
   void _showWallNotice(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message)),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
   }
 
   /// 墙上长按强刮：身份由稳定钥匙重建（缓存里没有原始
@@ -1005,6 +1026,12 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
       onLongPressEntry: (entry) => unawaited(_rescrapeWallEntry(entry)),
       onTapContinue: _onTapContinueWatching,
       providerNameOf: _driveName,
+      // 头像卡显关联作品数（2026-12-14）：关联纯本地算，
+      // 存量记录直接补，不重刮网盘。
+      actressWorkCounts: {
+        for (final e in panActressWorksIndex(data).entries)
+          e.key: e.value.length,
+      },
     );
   }
 }

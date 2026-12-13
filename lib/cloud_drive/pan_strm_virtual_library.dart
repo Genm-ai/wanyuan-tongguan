@@ -4,7 +4,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../services/db_write_gate.dart';
+import 'pan_actress_works.dart';
 import 'pan_media_wall.dart';
+import 'pan_scrape_actress.dart' show panActressNameKeys;
 import 'pan_scrape_archive.dart' show panCategoryLabel;
 
 /// 网盘 .strm 虚拟分类库（2026-12-12 用户令，12.89）：
@@ -46,7 +48,17 @@ class PanStrmVirtualEntry {
   final String code;
 
   String get categoryLabel => panCategoryLabel(categoryId);
-  String get strmUri => 'cloud://$providerId/$itemId';
+
+  /// .strm 播放链接（2026-12-14 女优作品批定形）：
+  /// `cloud://<网盘id>/<文件id>`，文件 id 做 URI 编码。
+  /// 播放时按 [panParseStrmUri] 解析回网盘＋文件，走既有
+  /// 种条目直达详情链取网盘直链，播放器跟随 302 跳转到
+  /// CDN 直链（与网盘里真实 .strm 读网址播同一口径）；
+  /// 线路名显具体网盘、断链重取沿用 12.110。此前拼的是
+  /// dramaId 全形（cloud://pan115/pan115:<文件>），网盘
+  /// id 重复、解析不回文件 id。
+  String get strmUri =>
+      'cloud://$providerId/${Uri.encodeComponent(panStrmFileIdOf(providerId, itemId))}';
 
   Map<String, Object?> toRow(int updatedAtMs) => {
     'item_key': itemKey,
@@ -65,32 +77,83 @@ class PanStrmVirtualEntry {
   };
 }
 
-/// 从组墙数据生成虚拟条目（纯函数）：只收刮到成果的视频
-/// （文件夹/未识别/广告组不进），按 identityKey 去重。
+/// 条目 id → 网盘文件 id：墙条目 itemId 有 dramaId 形
+/// （`<网盘>:<文件id>`）与裸文件 id 形两种，strm 链接
+/// 只带文件 id 本身。
+String panStrmFileIdOf(String providerId, String itemId) {
+  var id = itemId;
+  if (id.startsWith('cloud:')) id = id.substring('cloud:'.length);
+  final prefix = '$providerId:';
+  if (id.startsWith(prefix)) id = id.substring(prefix.length);
+  return id;
+}
+
+/// 解析 .strm 播放链接回（网盘 id, 文件 id）；不是
+/// cloud:// 形或缺段回 null（调用方诚实报错，不猜）。
+(String, String)? panParseStrmUri(String uri) {
+  final parsed = Uri.tryParse(uri);
+  if (parsed == null || parsed.scheme != 'cloud') return null;
+  final providerId = parsed.host;
+  final segments = parsed.pathSegments.where((e) => e.isNotEmpty).toList();
+  if (providerId.isEmpty || segments.isEmpty) return null;
+  return (providerId, segments.join('/'));
+}
+
+/// 从组墙数据生成虚拟条目（纯函数）：刮到成果的视频全
+/// 进；另加女优关联到的未刮到番号视频（2026-12-14：
+/// 刮削演员要关联网盘里面的番号生成 strm——未识别的番
+/// 号文件也是她的作品，不能因为没刮到资料就没 strm）。
+/// actresses 用关联层富集（meta 没女优/写文件夹原名变
+/// 体的，补规范名），女优维度才挂得上；存量记录组墙时
+/// 直接补，不重刮网盘。按 identityKey 去重，女优本人
+/// 文件夹卡不进（她是人不是作品）。
 List<PanStrmVirtualEntry> buildPanStrmVirtualEntries(PanMediaWallData wall) {
+  final actressNames = panActressNamesByWorkKey(wall);
   final seen = <String>{};
-  return [
-    for (final entry in [
-      ...wall.recent,
-      for (final group in wall.groups) ...group.entries,
-    ])
-      if (entry.scraped &&
-          !entry.isFolder &&
-          entry.fileName.isNotEmpty &&
-          seen.add(entry.identityKey))
-        PanStrmVirtualEntry(
-          itemKey: entry.itemKey,
-          providerId: entry.providerId,
-          itemId: entry.itemId,
-          fileName: entry.fileName,
-          title: entry.title,
-          cover: entry.cover,
-          categoryId: entry.categoryId,
-          actresses: entry.meta?.actresses ?? const [],
-          maker: entry.meta?.maker ?? '',
-          code: entry.meta?.code ?? '',
-        ),
-  ];
+  final out = <PanStrmVirtualEntry>[];
+  void add(PanMediaWallEntry entry, {required bool actressWork}) {
+    if (entry.isFolder ||
+        entry.fileName.isEmpty ||
+        panIsActressPersonEntry(entry) ||
+        !seen.add(entry.identityKey)) {
+      return;
+    }
+    final names = <String>[...?entry.meta?.actresses];
+    for (final name in actressNames[entry.itemKey] ?? const <String>[]) {
+      if (!names.contains(name)) names.add(name);
+    }
+    out.add(
+      PanStrmVirtualEntry(
+        itemKey: entry.itemKey,
+        providerId: entry.providerId,
+        itemId: entry.itemId,
+        fileName: entry.fileName,
+        title: entry.title,
+        cover: entry.cover,
+        categoryId: actressWork && !entry.scraped
+            ? 'actress'
+            : entry.categoryId,
+        actresses: names,
+        maker: entry.meta?.maker ?? '',
+        code: panWorkCodeOf(entry),
+      ),
+    );
+  }
+
+  for (final entry in [
+    ...wall.recent,
+    for (final group in wall.groups) ...group.entries,
+  ]) {
+    if (entry.scraped) {
+      add(entry, actressWork: actressNames.containsKey(entry.itemKey));
+    }
+  }
+  for (final entry in wall.unidentified) {
+    if (actressNames.containsKey(entry.itemKey)) {
+      add(entry, actressWork: true);
+    }
+  }
+  return out;
 }
 
 /// 虚拟分类分组（纯函数）：类别/女优/片商三维度，只出
@@ -176,7 +239,9 @@ class PanStrmVirtualLibrary {
     return db;
   }
 
-  /// 条目集指纹（纯函数）：条目没变时同步整段跳过——此前
+  /// 条目集指纹（纯函数，含 actresses/fileName——女优
+  /// 关联补上时指纹必须变，存量库才重同步，2026-12-14；
+  /// 此前不含这两项，关联修了库里还是旧的）：条目没变时同步整段跳过——此前
   /// 每次组墙都全表删+批量重插，刮削进行中墙频繁重组，
   /// sqflite 写事务与演员库读库抢同一条平台通道，演员库
   /// 首屏被堵转圈（12.90 用户报「读数据库变慢」定根之一）。
@@ -192,7 +257,8 @@ class PanStrmVirtualLibrary {
     for (final entry in entries) {
       mix(
         '${entry.itemKey}|${entry.title}|${entry.cover}|'
-        '${entry.categoryId}|${entry.maker}|${entry.code};',
+        '${entry.categoryId}|${entry.maker}|${entry.code}|'
+        '${entry.fileName}|${entry.actresses.join(',')};',
       );
     }
     return '${entries.length}:$hash';
@@ -234,13 +300,16 @@ class PanStrmVirtualLibrary {
           'category_id',
           'maker',
           'code',
+          'file_name',
+          'actresses',
         ],
       );
       final existing = <String, String>{
         for (final row in existingRows)
           row['item_key'].toString():
               '${row['title']}|${row['cover']}|'
-              '${row['category_id']}|${row['maker']}|${row['code']}',
+              '${row['category_id']}|${row['maker']}|${row['code']}|'
+              '${row['file_name']}|${row['actresses']}',
       };
       final wantedKeys = <String>{};
       final upserts = <PanStrmVirtualEntry>[];
@@ -248,7 +317,8 @@ class PanStrmVirtualLibrary {
         wantedKeys.add(entry.itemKey);
         final signature =
             '${entry.title}|${entry.cover}|'
-            '${entry.categoryId}|${entry.maker}|${entry.code}';
+            '${entry.categoryId}|${entry.maker}|${entry.code}|'
+            '${entry.fileName}|${jsonEncode(entry.actresses)}';
         if (existing[entry.itemKey] != signature) upserts.add(entry);
       }
       final deletes = [
@@ -261,11 +331,7 @@ class PanStrmVirtualLibrary {
         await db.transaction((txn) async {
           final batch = txn.batch();
           for (final key in chunk) {
-            batch.delete(
-              tableName,
-              where: 'item_key = ?',
-              whereArgs: [key],
-            );
+            batch.delete(tableName, where: 'item_key = ?', whereArgs: [key]);
           }
           await batch.commit(noResult: true);
         });
@@ -294,6 +360,52 @@ class PanStrmVirtualLibrary {
       return entries.length;
     } catch (_) {
       return -1;
+    }
+  }
+
+  /// 按女优名读她的 strm 作品条目（名字变体按比对键
+  /// 认，假名折叠/罗马音互通）：库里 actresses 是关联
+  /// 富集后的规范名，读侧同口径。读不到回空，不抛错。
+  Future<List<PanStrmVirtualEntry>> entriesForActress(String name) async {
+    final keys = panActressNameKeys(name);
+    if (keys.isEmpty) return const [];
+    try {
+      final db = await _open();
+      final rows = await db.query(tableName);
+      final out = <PanStrmVirtualEntry>[];
+      for (final row in rows) {
+        List<String> actresses;
+        try {
+          actresses = [
+            for (final e
+                in jsonDecode(row['actresses']?.toString() ?? '[]') as List)
+              e.toString(),
+          ];
+        } catch (_) {
+          actresses = const [];
+        }
+        final hit = actresses.any(
+          (a) => panActressNameKeys(a).intersection(keys).isNotEmpty,
+        );
+        if (!hit) continue;
+        out.add(
+          PanStrmVirtualEntry(
+            itemKey: row['item_key']?.toString() ?? '',
+            providerId: row['provider_id']?.toString() ?? '',
+            itemId: row['item_id']?.toString() ?? '',
+            fileName: row['file_name']?.toString() ?? '',
+            title: row['title']?.toString() ?? '',
+            cover: row['cover']?.toString() ?? '',
+            categoryId: row['category_id']?.toString() ?? '',
+            actresses: actresses,
+            maker: row['maker']?.toString() ?? '',
+            code: row['code']?.toString() ?? '',
+          ),
+        );
+      }
+      return out;
+    } catch (_) {
+      return const [];
     }
   }
 

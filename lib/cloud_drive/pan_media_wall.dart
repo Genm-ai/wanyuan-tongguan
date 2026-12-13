@@ -50,6 +50,7 @@ class PanMediaWallEntry {
     required this.isFolder,
     this.meta,
     this.fileName = '',
+    this.folderPath = '',
   });
 
   /// 缓存条目键（网盘id|条目id），强刮与处置匹配认它。
@@ -92,6 +93,12 @@ class PanMediaWallEntry {
   /// 原始文件名（刮削记录带出）：点卡直达时给引擎种条目
   /// 用；老记录为空串，点卡时如实提示、不硬跳。
   final String fileName;
+
+  /// 条目所在文件夹全路径（刮削记录带出，段以 / 连）：
+  /// 女优作品关联靠它认「按女优分文件夹」的存量——meta
+  /// 没填女优的番号条目，父夹名是她就挂到她名下
+  /// （2026-12-14，见 pan_actress_works）。老记录为空串。
+  final String folderPath;
 }
 
 /// 一组横滑（分类组）。
@@ -347,10 +354,8 @@ String _yearOf(PanScrapedMeta meta) {
 /// 只剩其他组、正片反而消失。文件夹与裸名文件（无扩展名）
 /// 不参与这一档，仍按时间新者胜。
 bool _wallRecordOutranks(PanScrapeCacheRecord next, PanScrapeCacheRecord prev) {
-  final nextVideo =
-      kindFromExtension(next.fileName) == CloudFileKind.video;
-  final prevVideo =
-      kindFromExtension(prev.fileName) == CloudFileKind.video;
+  final nextVideo = kindFromExtension(next.fileName) == CloudFileKind.video;
+  final prevVideo = kindFromExtension(prev.fileName) == CloudFileKind.video;
   final nextNonVideoFile =
       fileExtension(next.fileName).isNotEmpty && !nextVideo;
   final prevNonVideoFile =
@@ -438,6 +443,7 @@ PanMediaWallData buildPanMediaWall({
       isFolder: itemId.startsWith('folder:'),
       meta: meta,
       fileName: record.fileName,
+      folderPath: record.folderPath,
     );
   }
 
@@ -462,7 +468,10 @@ PanMediaWallData buildPanMediaWall({
           record.meta == null
               ? 'unidentified'
               : panClassify(
-                  panIdentityFromStableKey(record.identityKey, meta: record.meta),
+                  panIdentityFromStableKey(
+                    record.identityKey,
+                    meta: record.meta,
+                  ),
                   record.meta,
                 ),
         ),
@@ -473,8 +482,7 @@ PanMediaWallData buildPanMediaWall({
         ? 'id:${record.identityKey}'
         : 'item:$itemKey';
     final previous = deduped[dedupeKey];
-    if (previous == null ||
-        _wallRecordOutranks(record, previous.$2)) {
+    if (previous == null || _wallRecordOutranks(record, previous.$2)) {
       deduped[dedupeKey] = (itemKey, record);
     }
   }
@@ -574,7 +582,9 @@ PanMediaWallData buildPanMediaWall({
       continue;
     }
     if (record.meta == null) {
-      negatives.add(toEntry(itemKey, providerId, itemId, record, 'unidentified'));
+      negatives.add(
+        toEntry(itemKey, providerId, itemId, record, 'unidentified'),
+      );
       continue;
     }
     var categoryId = panClassify(
@@ -685,6 +695,7 @@ class PanMediaWallView extends StatefulWidget {
     required this.onLongPressEntry,
     this.onTapContinue,
     this.providerNameOf,
+    this.actressWorkCounts = const {},
   });
 
   final PanMediaWallData data;
@@ -696,6 +707,11 @@ class PanMediaWallView extends StatefulWidget {
 
   /// 网盘 id → 显示名（多盘同墙时卡面标注来源盘用）。
   final String Function(String providerId)? providerNameOf;
+
+  /// 女优本人卡 itemKey → 关联作品数（页面按
+  /// panActressWorksIndex 算好传入）：头像卡副题显
+  /// 「N 部作品」，不再是没数据的空卡（2026-12-14）。
+  final Map<String, int> actressWorkCounts;
 
   @override
   State<PanMediaWallView> createState() => _PanMediaWallViewState();
@@ -721,6 +737,8 @@ class _PanMediaWallViewState extends State<PanMediaWallView> {
   }
 
   String? _subtitle(BuildContext context, PanMediaWallEntry entry) {
+    final workCount = widget.actressWorkCounts[entry.itemKey];
+    if (workCount != null) return '$workCount 部作品';
     final base = panWallSubtitle(entry);
     if (_multiProvider && widget.providerNameOf != null) {
       final name = widget.providerNameOf!(entry.providerId);
@@ -1270,9 +1288,7 @@ class _PanMediaHeroCarouselState extends State<PanMediaHeroCarousel> {
                       height: 6,
                       margin: const EdgeInsets.symmetric(horizontal: 2.5),
                       decoration: BoxDecoration(
-                        color: i == _index
-                            ? Colors.white
-                            : Colors.white38,
+                        color: i == _index ? Colors.white : Colors.white38,
                         borderRadius: BorderRadius.circular(3),
                       ),
                     ),
