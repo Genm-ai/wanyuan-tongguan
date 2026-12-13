@@ -414,6 +414,32 @@ async function boundRecord(env, tgId) {
   try { return JSON.parse(raw); } catch (_) { return null; }
 }
 
+// 绑定状态对账（2026-12-14 用户报「鉴权状态显示还没绑定，
+// 软件也进去了」）：面板只读 tg: 一条，半写（device: 写成
+// tg: 没写成）/负缓存时显还没绑定，壳却凭 device:/凭证缓存
+// 已放行，状态与实际不一致。面板带 device_id 时两条都查：
+// device: 指向本人即已绑定，顺手补齐 tg: 自愈（保留原绑定
+// 时间/设备名）；两条都查不到才真未绑定。哈希路本机验证
+// 放行服务端无绑定记录，面板文案单独说明不冒充未绑定。
+async function resolveBound(env, tgId, deviceId = '') {
+  const bound = await boundRecord(env, tgId);
+  if (bound) return { bound, source: 'tg' };
+  if (!validDeviceId(deviceId)) return { bound: null, source: null };
+  const raw = await safeGet(env, `device:${deviceId}`);
+  if (!raw) return { bound: null, source: null };
+  let dev = null;
+  try { dev = JSON.parse(raw); } catch (_) { return { bound: null, source: null }; }
+  if (String(dev.tg_id) !== String(tgId)) return { bound: null, source: null };
+  const healed = {
+    device_id: deviceId,
+    bound_at: dev.bound_at ?? null,
+    last_seen: dev.last_seen ?? dev.bound_at ?? null,
+    device_name: dev.device_name || '',
+  };
+  await safePut(env, `tg:${tgId}`, JSON.stringify(healed));
+  return { bound: healed, source: 'device' };
+}
+
 // 退群立即失效：删绑定+设备记录+未用注册 ID，凭证不能再续期，
 // 壳下次复查 /check 回 unbound/not_member 立即锁死。
 async function unbindTg(env, tgId) {
@@ -1653,9 +1679,9 @@ async function handleRequestInner(request, env, deps = {}) {
       return json({ ok: true, reg_id: issued.regId,
         expires_in: issued.expiresIn, rebound: issued.rebound });
     }
-    const [member, bound, release, checkin, boardView] = await Promise.all([
+    const [member, resolved, release, checkin, boardView] = await Promise.all([
       checkMember(env, user.id, fetchImpl),
-      boundRecord(env, user.id),
+      resolveBound(env, user.id, body.device_id),
       latestRelease(env, fetchImpl, now),
       checkinStatus(env, user.id, now),
       checkinBoardView(env, user.id),
@@ -1665,8 +1691,13 @@ async function handleRequestInner(request, env, deps = {}) {
     // 已绑定不发码显设备，换设备仍走按钮二次确认重绑。
     // 2026-12-13：面板若带着本机 device_id 来（软件「一键自动注册」），
     // 直接绑好，连码都不用，壳子轮 /check 就解锁。
+    const bound = resolved.bound;
     let autoBind = null;
-    if (validDeviceId(body.device_id)) {
+    // 已绑本机不重复自动绑定；已绑别的设备仍走 autoBind 报
+    // already_bound 明示换设备须二次确认，不静默当没事。
+    if (validDeviceId(body.device_id) &&
+        !(bound?.device_id === body.device_id &&
+          resolved.source === 'device')) {
       autoBind = await autoBindByDevice(env, user.id, body.device_id, now,
         fetchImpl, { deviceName: body.device_name, member });
     }
@@ -1696,6 +1727,8 @@ async function handleRequestInner(request, env, deps = {}) {
         status: member.status ?? null,
       },
       bound: nowBound,
+      bound_source: bound ? resolved.source
+        : (autoBind?.ok ? 'auto' : null),
       auto_bound: autoBind?.ok === true,
       auto_reason: autoBind && !autoBind.ok ? autoBind.error : null,
       device: bound ? {
@@ -2158,7 +2191,10 @@ export const PANEL_HTML = `<!DOCTYPE html>
     document.getElementById('u-channel').textContent =
       !d.channel.known ? '查不到' : d.channel.in_channel ? '在鸿蒙群内' : '不在鸿蒙群内';
     document.getElementById('u-bound').textContent =
-      d.bound ? '已绑定设备' : '还没绑定';
+      d.bound ? '已绑定设备 · 已验证通过'
+      : (d.auto_reg && d.auto_reg.ok)
+        ? '已发注册 ID，填回软件即绑定'
+        : '还没绑定';
     if (d.auto_bound) {
       // 一键自动注册：面板已经把本机绑好，回软件即可（软件 3 秒内自动解锁）。
       document.getElementById('reg-id').textContent = '已自动绑定本机';
@@ -2187,6 +2223,9 @@ export const PANEL_HTML = `<!DOCTYPE html>
         '注册是一次性的，已绑定不用重复注册。换手机/重装点「换设备重新绑定」，旧设备凭证作废。';
       document.getElementById('reg-id').textContent = '已绑定';
     } else if (d.auto_reg && d.auto_reg.ok) {
+      // 软件已能进但面板显未绑定：多半是注册 ID 本机验证（哈希路）
+      // 或凭证缓存放行，服务端没有绑定记录。明示口径不让人懵，
+      // 想让面板也显已绑定走一键自动注册绑本机。
       // 在群未绑定：已自动分发注册 ID，显示+自动复制（不弹窗）。
       regId = d.auto_reg.reg_id;
       document.getElementById('reg-id').textContent = regId;

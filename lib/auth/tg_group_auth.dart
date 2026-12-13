@@ -125,6 +125,18 @@ class TgGroupAuth {
 
   String? _tgId;
   String? get tgId => _tgId;
+
+  /// 放行路线（状态显示与实际放行一致，2026-12-14 用户报
+  /// 「鉴权状态显示还没绑定，软件也进去了」）：server=服务端
+  /// 绑定凭证，hash=注册 ID 本机验证（服务端无绑定记录，
+  /// 面板显未绑定时以本机状态为准）。状态页按路线显文案，
+  /// 已放行不许显未绑定。
+  String? _unlockRoute;
+  String? get unlockRoute => _unlockRoute;
+
+  /// 当前凭证过期时间（秒），状态页显绑定/验证有效期。
+  int? _credentialExp;
+  int? get credentialExp => _credentialExp;
   Uint8List? _sourceKey;
 
   /// 服务器下发的内置源解密密钥（在群才有）。
@@ -186,6 +198,8 @@ class TgGroupAuth {
     _checkinPending = false;
     state.value = TgAuthState.dormant;
     _tgId = null;
+    _unlockRoute = null;
+    _credentialExp = null;
     _sourceKey = null;
     _credentialRaw = null;
     _nextOnlineRecheck = null;
@@ -442,6 +456,7 @@ class TgGroupAuth {
       jsonEncode({'hash': hash, 'model': model, 'exp': exp}),
     );
     // 哈希第四路无 TG 身份，签到门不适用。
+    _unlockRoute = 'hash';
     checkinGate.value = false;
     _checkinPending = false;
     _setState(TgAuthState.unlocked);
@@ -558,6 +573,7 @@ class TgGroupAuth {
         if (nowSec - lastCheck >= 20 * 60) unawaited(checkNow());
       }
     } else if (await _hashUnlockValid()) {
+      _unlockRoute = 'hash';
       _setState(TgAuthState.unlocked);
       unawaited(checkNow());
     } else {
@@ -589,6 +605,8 @@ class TgGroupAuth {
     if (payload == null) return false;
     _credentialRaw = cred;
     _sourceKey = key;
+    _unlockRoute = 'server';
+    _credentialExp = (payload['exp'] as num?)?.toInt();
     _tgId = '${payload['tg_id'] ?? _tgId ?? ''}';
     return true;
   }
@@ -695,6 +713,8 @@ class TgGroupAuth {
     _tgId = '${res['tg_id'] ?? payload['tg_id'] ?? ''}';
     _sourceKey = key;
     _credentialRaw = cred;
+    _unlockRoute = 'server';
+    _credentialExp = (payload['exp'] as num?)?.toInt();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kCredential, cred);
     await prefs.setString(_kSourceKey, keyB64);
@@ -714,6 +734,8 @@ class TgGroupAuth {
   Future<void> _clearCachedUnlock() async {
     _sourceKey = null;
     _credentialRaw = null;
+    _unlockRoute = null;
+    _credentialExp = null;
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_kCredential);
     await prefs.remove(_kSourceKey);
@@ -753,6 +775,7 @@ class TgGroupAuth {
       return true;
     }
     if (await _hashUnlockValid()) {
+      _unlockRoute = 'hash';
       if (state.value != TgAuthState.unlocked) {
         _setState(TgAuthState.unlocked);
       }

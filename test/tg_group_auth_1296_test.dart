@@ -384,7 +384,7 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: TgGroupAuthPage()),
     );
-    expect(find.text('未验证，内置源已锁定'), findsOneWidget);
+    expect(find.text('还没绑定，内置源已锁定'), findsOneWidget);
     bound = true; // 用户去面板绑好回来，不点任何按钮。
     await tester.pump(const Duration(seconds: 6));
     await tester.pump();
@@ -465,6 +465,20 @@ void main() {
     await tester.pump();
     expect(auth.checkinGate.value, isFalse);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+
+  test('放行路线状态：服务端绑定显 server 路线与凭证有效期', () async {
+    final device = await auth.deviceId();
+    auth.debugPostOverride = (path, body) async => {
+      ...signer.unlockResponse(device),
+      'checkin': {'signed_today': true},
+    };
+    await auth.checkNow();
+    expect(auth.state.value, TgAuthState.unlocked);
+    expect(auth.unlockRoute, 'server');
+    expect(auth.credentialExp, isNotNull);
+    expect(auth.tgId, '42');
   });
 
   test('内置源加密包 AES-GCM 往返，错钥解不开', () {

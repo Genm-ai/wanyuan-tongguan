@@ -1043,3 +1043,33 @@ test('check 回执带今日签到状态；群里点直接签到发战绩卡', as
   assert.match(html, /每日签到保活/);
   assert.match(html, /今日签到/);
 });
+
+test('绑定状态对账：半写 device 在 tg 缺失，面板显已绑定并自愈', async () => {
+  const { env } = await makeEnv();
+  const now = 1_700_000_000;
+  const deps = { fetch: makeFetch({ sent: [] }), now: () => now };
+  const device = 'device-1234567890abcdef';
+  // 半写：device: 写成、tg: 没写成，壳凭凭证已进软件，
+  // 面板旧口径只读 tg: 显「还没绑定」与实际放行不一致。
+  env.TG_AUTH.map.set(`device:${device}`, JSON.stringify({
+    tg_id: 42, bound_at: now - 86400, last_seen: now - 3600,
+    device_name: 'HUAWEI SGT-AL10',
+  }));
+  const initData = await makeInitData('test-bot-token',
+    { id: 42, first_name: '小明' }, now);
+  const panel = await (await handleRequest(
+    req('/api/panel', { initData, device_id: device }), env, deps)).json();
+  assert.equal(panel.bound, true);
+  assert.equal(panel.bound_source, 'device');
+  assert.equal(panel.device.name, 'HUAWEI SGT-AL10');
+  assert.equal(panel.device.bound_at, now - 86400);
+  assert.equal(panel.auto_reg, null); // 已绑定不发新码顶掉旧绑定。
+  // tg: 已补齐自愈，下次直读即已绑定。
+  assert.ok(env.TG_AUTH.map.has('tg:42'));
+  // 真未绑定才显未绑定（无 device 记录）。
+  const { env: env2 } = await makeEnv();
+  const panel2 = await (await handleRequest(
+    req('/api/panel', { initData }), env2, deps)).json();
+  assert.equal(panel2.bound, false);
+  assert.equal(panel2.bound_source, null);
+});

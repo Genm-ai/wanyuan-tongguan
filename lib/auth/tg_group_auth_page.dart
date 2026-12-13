@@ -109,10 +109,18 @@ class _TgGroupAuthPageState extends State<TgGroupAuthPage> {
       body: ValueListenableBuilder<TgAuthState>(
         valueListenable: auth.state,
         builder: (context, state, _) {
+          // 状态与实际放行一致：哪条路放行显哪条，已进软件
+          // 不许显还没绑定（哈希路服务端无绑定记录、面板显
+          // 未绑定时以本机状态为准）。
           final statusText = switch (state) {
             TgAuthState.dormant => '未启用（空壳版不鉴权）',
-            TgAuthState.unlocked => '已验证通过（TG ${auth.tgId ?? ''} 在鸿蒙群内）',
-            TgAuthState.unbound => '未验证，内置源已锁定',
+            TgAuthState.unlocked => auth.unlockRoute == 'hash'
+                ? '已验证通过 · 注册 ID 本机绑定（软件已放行；'
+                    '面板查不到服务端绑定记录属正常）'
+                : '已绑定设备 · 已验证通过'
+                    '（TG ${auth.tgId ?? ''} 在鸿蒙群内'
+                    '${auth.credentialExp == null ? '' : '，凭证有效至 ${DateTime.fromMillisecondsSinceEpoch(auth.credentialExp! * 1000).toLocal().toString().substring(0, 16)}'}）',
+            TgAuthState.unbound => '还没绑定，内置源已锁定',
             TgAuthState.locked => '不在鸿蒙群内或凭证过期，内置源已锁定',
           };
           return ListView(
