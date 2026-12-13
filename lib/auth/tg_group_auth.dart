@@ -232,16 +232,23 @@ class TgGroupAuth {
 
   Future<Map<String, dynamic>?> _post(
     String path,
-    Map<String, dynamic> body,
-  ) async {
+    Map<String, dynamic> body, {
+    Set<String> continueReasons = const {},
+  }) async {
     final override = debugPostOverride;
     if (override != null) return override(path, body);
     // 超时+有限重试：实测鉴权接口经梯子常 9 秒才回，6 秒超时
     // 会在服务器已消费注册码后重试、把成功误报成无效（群反馈
     // 注册没反应/填了无效根因）。15 秒/次最多 2 次，claim 服务
     // 端幂等回放，重试安全；失败回 null 由上层明示。
-    // 三路：Vercel 直达主路 → CF 兜底，一路连不上/5xx 切下一路。
-    for (final base in kTgAuthServerUrls) {
+    // 三路兜底验证（2026-12-13 用户令）：Vercel 主（预设池 TG 版
+    // ID 在此认）→ CF 备，任一通即过。连不上/5xx 切路；业务回
+    // invalid_reg/unbound/quota 等「这一路不认」也切下一路再判，
+    // 不能第一路说不存在就判死（CF 发的码 Vercel 不认、预设池码
+    // CF 不认，同理）。全路都回业务失败时回最后一路结果明示。
+    Map<String, dynamic>? lastBusiness;
+    for (var i = 0; i < kTgAuthServerUrls.length; i++) {
+      final base = kTgAuthServerUrls[i];
       for (var attempt = 0; attempt < 2; attempt++) {
         try {
           final res = await http
@@ -252,9 +259,17 @@ class TgGroupAuth {
               )
               .timeout(const Duration(seconds: 15));
           if (res.statusCode == 200) {
-            return jsonDecode(res.body) as Map<String, dynamic>;
+            final decoded =
+                jsonDecode(res.body) as Map<String, dynamic>;
+            final reason = '${decoded['reason'] ?? ''}';
+            if (continueReasons.contains(reason) &&
+                i + 1 < kTgAuthServerUrls.length) {
+              lastBusiness = decoded;
+              break; // 切下一路，不在本路重试业务失败。
+            }
+            return decoded;
           }
-          if (res.statusCode < 500) return null;
+          if (res.statusCode < 500) break; // 4xx 切下一路。
         } catch (_) {
           // 网络失败走重试上限，耗尽切下一路。
         }
@@ -263,7 +278,7 @@ class TgGroupAuth {
         }
       }
     }
-    return null;
+    return lastBusiness;
   }
 
   /// 填注册 ID 完成绑定：Worker 校验一次性 ID → 绑 device↔tg →
@@ -288,6 +303,10 @@ class TgGroupAuth {
       'reg_id': id,
       // 面板显绑定设备用（厂商+型号，取不到不带、面板显尾号）。
       if ((await deviceName()).isNotEmpty) 'device_name': await deviceName(),
+    }, continueReasons: const {
+      'invalid_reg',
+      'quota_exceeded',
+      'lookup_failed',
     });
     if (res == null) {
       return (ok: false, message: '连不上鉴权服务器（已重试），检查梯子/网络后点验证重试');
@@ -399,6 +418,10 @@ class TgGroupAuth {
     final res = await _post('/check', {
       'device_id': await deviceId(),
       if ((await deviceName()).isNotEmpty) 'device_name': await deviceName(),
+    }, continueReasons: const {
+      'unbound',
+      'quota_exceeded',
+      'lookup_failed',
     });
     // 联网失败/服务器额度满/查群失败：不锁已有有效凭证（额度满
     // 不是退群），凭证过期才掉锁定。

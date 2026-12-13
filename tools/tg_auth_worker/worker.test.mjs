@@ -294,6 +294,11 @@ test('initData 验签：真签名过、伪造/过期拒', async () => {
   assert.equal((await verifyInitDataDetailed('', 'test-bot-token', now)).reason, 'empty');
   assert.equal((await verifyInitDataDetailed(forged, 'test-bot-token', now)).reason, 'bad_signature');
   assert.equal((await verifyInitDataDetailed(stale, 'test-bot-token', now)).reason, 'expired');
+  // hash 多一层编码（真机 bad_signature 形态）：再解一层兜底验通。
+  const doubleEncoded = encodeURIComponent(withSig);
+  assert.equal((await verifyInitData(doubleEncoded, 'test-bot-token', now))?.id, 42);
+  // 伪造多编码一层仍拒。
+  assert.equal(await verifyInitData(encodeURIComponent(forged), 'test-bot-token', now), null);
 });
 
 test('/api/panel：验签后回绑定/站点/动态最新 Release 并缓存', async () => {

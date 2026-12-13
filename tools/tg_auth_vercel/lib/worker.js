@@ -94,7 +94,14 @@ const CHECK_TOUCH_SECONDS = 30 * 60;
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8' },
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      // 面板智能切换鉴权线路：面板页在任一路打开，接口可跨路调
+      // Vercel 主/CF 备（预设池只在 Vercel，机器人只抽 TG 版池）。
+      'access-control-allow-origin': '*',
+      'access-control-allow-methods': 'POST, GET, OPTIONS',
+      'access-control-allow-headers': 'content-type',
+    },
   });
 }
 
@@ -896,6 +903,7 @@ async function handleRequestInner(request, env, deps = {}) {
     if (url.pathname === '/api/ping') return json({ ok: true, ts: now() });
     return json({ ok: true, service: 'hongmeng-tg-auth' });
   }
+  if (request.method === 'OPTIONS') return json({ ok: true });
   if (request.method !== 'POST') return json({ error: 'method' }, 405);
 
   let body = {};
@@ -1426,19 +1434,40 @@ export const PANEL_HTML = `<!DOCTYPE html>
     });
   }
   function post(path, body) {
-    // 接口约 9 秒才回：25 秒超时，超时/断网抛错明示，不再点不动没反应。
-    var ctl = window.AbortController ? new AbortController() : null;
-    var timer = ctl ? setTimeout(function () { ctl.abort(); }, 25000) : null;
-    return fetch(path, { method:'POST',
-      headers:{'content-type':'application/json'},
-      signal: ctl ? ctl.signal : undefined,
-      body: JSON.stringify(body) }).then(function (r) {
-        if (timer) clearTimeout(timer);
-        return r.json();
-      }, function (e) {
-        if (timer) clearTimeout(timer);
-        throw e;
-      });
+    // 面板智能切换鉴权线路（2026-12-13 用户令）：本路 → Vercel 主
+    // → CF 备，任一通即用；断网/超时/非 JSON/额度满/查群失败自动
+    // 切下一路。预设池只在 Vercel（TG 版池），机器人只抽池发码，
+    // CF 只作代理兜底不发旧池。接口约 9 秒才回：单路 25 秒超时。
+    var bases = ['', 'https://hongmeng-tg-auth.vercel.app',
+      'https://tgauth.ystv.top'];
+    var seen = {};
+    bases = bases.filter(function (b) {
+      var k = b || window.location.origin;
+      if (seen[k]) return false;
+      seen[k] = 1;
+      return true;
+    });
+    function attempt(i, lastErr) {
+      if (i >= bases.length) throw lastErr || new Error('unreachable');
+      var ctl = window.AbortController ? new AbortController() : null;
+      var timer = ctl ? setTimeout(function () { ctl.abort(); }, 25000) : null;
+      return fetch(bases[i] + path, { method:'POST',
+        headers:{'content-type':'application/json'},
+        signal: ctl ? ctl.signal : undefined,
+        body: JSON.stringify(body) }).then(function (r) {
+          if (timer) clearTimeout(timer);
+          return r.json();
+        }).then(function (d) {
+          var reason = d && (d.reason || d.error);
+          if ((reason === 'quota_exceeded' || reason === 'lookup_failed') &&
+              i + 1 < bases.length) return attempt(i + 1, new Error(reason));
+          return d;
+        }, function (e) {
+          if (timer) clearTimeout(timer);
+          return attempt(i + 1, e);
+        });
+    }
+    return attempt(0, null);
   }
   function fmtSize(n) {
     if (!n) return '-';
