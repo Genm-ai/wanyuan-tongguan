@@ -930,6 +930,10 @@ class _RootShellState extends State<RootShell>
   void _onAdultToggleChanged() {
     if (!mounted) return;
     if (!MidnightGate.activated.value && _index == 2) _index = 0;
+    // 开 18 演员库必显：清覆盖装残留的隐藏集。
+    if (MidnightGate.activated.value) {
+      unawaited(_bottomNavPrefs.restore('actress'));
+    }
     setState(() {});
   }
 
@@ -1201,9 +1205,10 @@ class _RootShellState extends State<RootShell>
         showLabels: true,
         tabs: bottomNavTabDefs(
           // 18 开关关：演员库底栏入口隐藏。
-          MidnightGate.activated.value
-              ? _bottomNavPrefs.visibleIds
-              : _bottomNavPrefs.visibleIds.where((id) => id != 'actress'),
+          bottomNavVisibleIdsFor(
+            _bottomNavPrefs.state,
+            adultEnabled: MidnightGate.activated.value,
+          ),
           actressIconBuilder: (fallback) =>
               ActressNavAvatarIcon(fallback: fallback),
         ),

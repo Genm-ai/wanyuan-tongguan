@@ -28,12 +28,17 @@ class ActressNeonPill extends StatelessWidget {
     required this.selected,
     required this.onTap,
     this.compact = false,
+    this.detailTransparent = false,
   });
 
   final String label;
   final bool selected;
   final VoidCallback onTap;
   final bool compact;
+
+  /// 详情页全透明口径：半透明黑底 + 白描边，不跟主题色板
+  /// （红主题下胶囊也不红，海报整图透出）。
+  final bool detailTransparent;
 
   @override
   Widget build(BuildContext context) {
@@ -47,15 +52,23 @@ class ActressNeonPill extends StatelessWidget {
           vertical: compact ? 6 : 7,
         ),
         decoration: BoxDecoration(
-          gradient: selected ? Neon.edgeGradient : null,
-          color: selected ? null : Neon.surface,
+          gradient: detailTransparent
+              ? null
+              : (selected ? Neon.edgeGradient : null),
+          color: detailTransparent
+              ? (selected
+                    ? Colors.white.withValues(alpha: .92)
+                    : Colors.black.withValues(alpha: .45))
+              : (selected ? null : Neon.surface),
           borderRadius: BorderRadius.circular(999),
           border: Border.all(
-            color: selected
-                ? Colors.transparent
-                : Neon.violet.withValues(alpha: .8),
+            color: detailTransparent
+                ? Colors.white24
+                : (selected
+                      ? Colors.transparent
+                      : Neon.violet.withValues(alpha: .8)),
           ),
-          boxShadow: selected
+          boxShadow: selected && !detailTransparent
               ? [
                   BoxShadow(
                     color: Neon.purple.withValues(alpha: .45),
@@ -148,4 +161,14 @@ class ActressPosterPlayKey extends StatelessWidget {
       ),
     );
   }
+}
+
+/// 详情页全透明卡片（2026-12-13 用户令）：半透明黑 + 白
+/// 描边，不跟主题色板，红主题下也不红。
+BoxDecoration detailTransparentCardDecoration({double radius = 14}) {
+  return BoxDecoration(
+    color: Colors.black.withValues(alpha: .45),
+    borderRadius: BorderRadius.circular(radius),
+    border: Border.all(color: Colors.white24),
+  );
 }

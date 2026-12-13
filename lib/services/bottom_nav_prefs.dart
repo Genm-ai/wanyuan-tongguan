@@ -74,6 +74,25 @@ List<String> visibleBottomNavIds(BottomNavState state) => <String>[
     if (!state.hidden.contains(id)) id,
 ];
 
+/// 底栏实际可见序列（2026-12-13 覆盖装反馈定根）：18 开
+/// 时演员库必显——覆盖装残留的隐藏集不许把演员库吞掉；
+/// 18 关时演员库入口隐藏。
+List<String> bottomNavVisibleIdsFor(
+  BottomNavState state, {
+  required bool adultEnabled,
+}) {
+  if (!adultEnabled) {
+    return [
+      for (final id in visibleBottomNavIds(state))
+        if (id != 'actress') id,
+    ];
+  }
+  return [
+    for (final id in state.order)
+      if (id == 'actress' || !state.hidden.contains(id)) id,
+  ];
+}
+
 /// 底部导航偏好单例：每次变更先落盘再通知监听者。
 class BottomNavPrefs extends ChangeNotifier {
   BottomNavPrefs({Future<SharedPreferences> Function()? prefsFactory})

@@ -204,13 +204,9 @@ class MoyiDetailBackground extends StatelessWidget {
   Widget build(BuildContext context) {
     return Stack(
       children: [
-        // 渐变底先行：主图完整显示后图外留白由此补齐（纯色/
-        // 渐变，不模糊延展）。
-        Positioned.fill(
-          child: DecoratedBox(
-            decoration: BoxDecoration(gradient: moyiPageGradient),
-          ),
-        ),
+        // 全透明口径（2026-12-13 用户令）：底只用中性黑承接
+        // 主图留白，不带主题红/紫渐变，海报整图透出。
+        const Positioned.fill(child: ColoredBox(color: Colors.black)),
         if (imageUrl.isNotEmpty)
           Positioned.fill(
             child: CachedNetworkImage(
@@ -224,19 +220,16 @@ class MoyiDetailBackground extends StatelessWidget {
               placeholder: (_, _) => const SizedBox.shrink(),
             ),
           ),
-        // 深色渐变罩：只用渐变，不用模糊；剧照在中上部完整透出来。
+        // 只留底部中性黑渐变保文字可读，上部全透明透出原图，
+        // 不盖主题色罩。
         const Positioned.fill(
           child: DecoratedBox(
             decoration: BoxDecoration(
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                colors: [
-                  Color(0x8C1A0F3C),
-                  Color(0x401A0F3C),
-                  Color(0xE60E0724),
-                ],
-                stops: [0.0, 0.45, 1.0],
+                colors: [Colors.transparent, Color(0xCC000000)],
+                stops: [0.45, 1.0],
               ),
             ),
           ),

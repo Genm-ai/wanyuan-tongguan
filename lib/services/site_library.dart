@@ -1241,6 +1241,12 @@ class SiteLibraryService {
   /// 直播源是否组齐（市场装站点合集后判断要不要强制重装用）。
   bool get liveSourcesComplete => _liveSourcesComplete;
 
+  /// 站表里有没有直播行。覆盖装残留旧站表可能整表无直播
+  /// 行，此时完整性空真、自愈不触发（2026-12-13 定根）。
+  bool get hasLiveStations => _liveStationIds.isNotEmpty;
+
+  var _noLiveHealDone = false;
+
   String? get libraryVersion => _libraryVersion;
 
   /// 已落盘库未被激活的原因（中文）：只剩结构问题（如缺清单
@@ -1766,7 +1772,10 @@ class SiteLibraryService {
   Future<void>? get inFlightReadLoad => _readReadyFlight;
 
   Future<void> ensureLoadedForRead() {
-    if (_imported && _stations.isNotEmpty && _liveSourcesComplete) {
+    if (_imported &&
+        _stations.isNotEmpty &&
+        _liveSourcesComplete &&
+        (hasLiveStations || _noLiveHealDone)) {
       return Future.value();
     }
     final inFlight = _readReadyFlight;
@@ -1777,7 +1786,9 @@ class SiteLibraryService {
     // 被当成装载成功，直播源再也回不来。
     final flight =
         (_imported && _stations.isNotEmpty
-                ? _healMissingLiveSources()
+                ? _healMissingLiveSources().whenComplete(() {
+                    _noLiveHealDone = true;
+                  })
                 : ensureBundledSiteLibraryLoaded())
             .whenComplete(() {
               _readReadyFlight = null;
@@ -1828,14 +1839,14 @@ class SiteLibraryService {
   static const _stationCacheFileName = 'stations_index.json';
 
   /// 索引缓存格式版本：字段有增删就加一，旧缓存自动作废。
-  static const _stationCacheFormat = 2;
+  static const _stationCacheFormat = 3;
 
   /// 盘上库站表索引文件名（与库文件内容指纹绑定）：load() 全量
   /// 读库成功后落盘，下次冷启先验指纹、命中就免开库复用站表。
   static const _dbIndexFileName = 'stations_index_db.json';
 
   /// 盘上库索引格式版本：字段有增删就加一，旧索引自动作废。
-  static const _dbIndexFormat = 1;
+  static const _dbIndexFormat = 2;
 
   /// 缓存站行能不能组出直播源：liveM3u 必须带代码路径，
   /// livePlatform 必须带 ext 或 ext 路径；非直播行恒真。

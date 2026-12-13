@@ -437,13 +437,16 @@ class _ActressListPageState extends State<ActressListPage> {
     if (callback == null) return;
     final options = _siteFilterOptions();
     final signature =
-        '${_overview?.personsWithWorks}|${_source.siteId}|${options.length}';
+        '${_overview?.persons}|${_overview?.works}|${_source.siteId}|${options.length}';
     if (signature == _leadingSignature) return;
     _leadingSignature = signature;
     final info = ActressLeadingInfo(
+      // 导入后明示（2026-12-13 用户令）：演员总数 + 作品
+      // 总数，不只报有作品人数（合库后 34019 演员/810299
+      // 作品，有作品人数会显得像没换库）。
       countLabel: _overview == null
           ? '演员库'
-          : '${_overview!.personsWithWorks} 位演员',
+          : '演员 ${_overview!.persons} · 作品 ${_overview!.works}',
       current: _source,
       options: options,
       onPick: _setSiteFilter,
@@ -522,8 +525,9 @@ class _ActressListPageState extends State<ActressListPage> {
     // 落盘缓存读带超时（12.90）：磁盘/通道慢时不堵名单首
     // 屏，超时直接查库（缓存晚到只惠及下次进页）。
     try {
-      await NvkuEntryCache.ensureDiskLoaded()
-          .timeout(const Duration(milliseconds: 600));
+      await NvkuEntryCache.ensureDiskLoaded().timeout(
+        const Duration(milliseconds: 600),
+      );
     } catch (_) {
       // 超时/读失败都继续查库，不整页转圈干等。
     }
@@ -2754,7 +2758,10 @@ List<ActressPerson> actressAvatarStripSample(
   ];
   // 有头像的优先入池；不足 8 位再用无头像的补（头像入口
   // 按名还有 JavDB/潮流兜底，补位不至于整卡空白）。
-  final withAvatar = [for (final p in pool) if (p.avatarUrl.isNotEmpty) p];
+  final withAvatar = [
+    for (final p in pool)
+      if (p.avatarUrl.isNotEmpty) p,
+  ];
   final picked = hourlySample(
     withAvatar,
     8,
@@ -2762,7 +2769,10 @@ List<ActressPerson> actressAvatarStripSample(
     salt: 'actress-avatar-strip',
   );
   if (picked.length >= 8) return picked;
-  final rest = [for (final p in pool) if (p.avatarUrl.isEmpty) p];
+  final rest = [
+    for (final p in pool)
+      if (p.avatarUrl.isEmpty) p,
+  ];
   return [
     ...picked,
     ...hourlySample(

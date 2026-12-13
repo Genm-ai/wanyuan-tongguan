@@ -359,7 +359,9 @@ class NvkuEntryCache {
         final file = await _diskFile();
         if (await file.exists()) {
           final decoded = jsonDecode(await file.readAsString());
-          if (decoded is Map<String, dynamic>) {
+          // 覆盖装自愈：旧版落盘缓存整份作废。
+          if (decoded is Map<String, dynamic> &&
+              (decoded['v'] as num? ?? 0) >= 2) {
             final works = decoded['works'];
             if (works is Map<String, dynamic>) {
               for (final entry in works.entries) {
@@ -402,6 +404,7 @@ class NvkuEntryCache {
           final file = await _diskFile();
           await file.writeAsString(
             jsonEncode({
+              'v': 2,
               'works': {
                 for (final entry in _works.entries)
                   entry.key: entry.value.toJson(),

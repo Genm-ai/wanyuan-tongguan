@@ -1199,14 +1199,6 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
       _episodes.isNotEmpty &&
       !_episodes[_currentIndex].disabled;
 
-  /// 剧集主色混合到画布后的实色带顶，null 表示不出色带（灰色系 / 墨水屏）。
-  Color? _bandTop(HomePalette palette) {
-    final tint = seriesBandTint(_detail.seriesColorHex, palette);
-    return tint == null
-        ? null
-        : Color.alphaBlend(tint, moyiPageGradient.colors[1]);
-  }
-
   /// 实机状态行 = `episodeLabel · 播放量`，没有追更段（官方 `bp` 布局
   /// 只有集数与播放量）。
   String _statusLine() {
@@ -1578,33 +1570,9 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
   /// 顶部淡色带：只铺在状态栏 + 顶栏后面（高度 = 安全区顶 + 顶栏），在
   /// 顶栏下缘淡出到画布。墨水屏 / 灰色系时整页就是画布色。
   Widget _backdrop(HomePalette palette) {
-    final top = _bandTop(palette);
-    final height = MediaQuery.paddingOf(context).top + seriesDetailTopBarHeight;
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: DecoratedBox(
-            decoration: BoxDecoration(gradient: moyiPageGradient),
-          ),
-        ),
-        if (top != null)
-          Positioned(
-            top: 0,
-            left: 0,
-            right: 0,
-            height: height,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [top, Colors.transparent],
-                ),
-              ),
-            ),
-          ),
-      ],
-    );
+    // 全透明口径（2026-12-13 用户令）：详情底中性黑，不铺
+    // 主题色顶带，海报/剧照整图透出。
+    return const ColoredBox(color: Colors.black);
   }
 
   Widget _hero() => ValueListenableBuilder<int>(

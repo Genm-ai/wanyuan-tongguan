@@ -2419,7 +2419,8 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Neon.bg,
+      // 全透明口径：底只用中性黑承接海报留白，不带主题红。
+      backgroundColor: Colors.black,
       body: SafeArea(
         bottom: false,
         child: Column(
@@ -2436,11 +2437,9 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   Widget _topBar() {
     return Container(
       padding: const EdgeInsets.fromLTRB(4, 6, 4, 6),
-      decoration: BoxDecoration(
-        color: Neon.bg,
-        border: Border(
-          bottom: BorderSide(color: Neon.violet.withValues(alpha: .55)),
-        ),
+      decoration: const BoxDecoration(
+        color: Colors.transparent,
+        border: Border(bottom: BorderSide(color: Colors.white12)),
       ),
       child: Row(
         children: [
@@ -2452,7 +2451,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
           Container(
             width: 30,
             height: 44,
-            decoration: actressNeonCardDecoration(radius: 4),
+            decoration: detailTransparentCardDecoration(radius: 4),
             clipBehavior: Clip.antiAlias,
             child: _poster.isEmpty
                 ? const SizedBox.shrink()
@@ -2504,7 +2503,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   Future<void> _showMoreSheet() async {
     await showModalBottomSheet<void>(
       context: context,
-      backgroundColor: Neon.surface,
+      backgroundColor: const Color(0xFF141414),
       builder: (sheetContext) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -2635,7 +2634,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
                 // 舞台底就是页面底色：不拿同图放大打底、不模糊
                 // （2026-12-04 用户纠正：演员库详情页不是海报
                 // 墙，否掉 12.22 的同图模糊补边）。
-                ColoredBox(color: Neon.bg),
+                const ColoredBox(color: Colors.black),
                 // 海报按自身比例完整显示：框随图比例走——宽图
                 // 宽度占满舞台、高度按比例；舞台本身是最大高
                 // 度上限（16/10 钉顶区兼内嵌播放器框），高图超
@@ -2742,6 +2741,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
               ),
               const SizedBox(height: 14),
               ActressNeonPill(
+                detailTransparent: true,
                 label: '重试',
                 selected: true,
                 onTap: () => unawaited(_loadLocalDetail()),
@@ -2758,29 +2758,17 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     final backdrop = _stills.isNotEmpty ? _stills.first : _poster;
     return Stack(
       children: [
-        Positioned.fill(child: ColoredBox(color: Neon.bg)),
+        const Positioned.fill(child: ColoredBox(color: Colors.black)),
         if (backdrop.isNotEmpty)
           Positioned.fill(
+            key: const ValueKey('work-detail-backdrop'),
             child: ActressNetImage(
               url: backdrop,
               fit: BoxFit.contain,
               alignment: Alignment.topCenter,
             ),
           ),
-        Positioned.fill(
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [
-                  Neon.bg.withValues(alpha: .72),
-                  Neon.bg.withValues(alpha: .94),
-                ],
-              ),
-            ),
-          ),
-        ),
+        // 全透明：不盖主题色渐变罩，海报/剧照整图透出。
         ListView(
           key: const ValueKey('work-detail-scroll'),
           padding: const EdgeInsets.fromLTRB(16, 14, 16, 36),
@@ -2853,6 +2841,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
                 children: [
                   for (final tag in _tags)
                     ActressNeonPill(
+                      detailTransparent: true,
                       label: tag,
                       selected: false,
                       onTap: () => _openTag(tag),
@@ -3118,7 +3107,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
         Container(
           width: 104,
           height: 146,
-          decoration: actressNeonCardDecoration(radius: 10),
+          decoration: detailTransparentCardDecoration(radius: 10),
           clipBehavior: Clip.antiAlias,
           child: _poster.isEmpty
               ? Center(
@@ -3186,6 +3175,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
                   children: [
                     for (final tag in _tags.take(6))
                       ActressNeonPill(
+                        detailTransparent: true,
                         label: tag,
                         selected: false,
                         onTap: () => _openTag(tag),
@@ -3218,7 +3208,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
       key: const ValueKey('work-detail-source-card'),
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-      decoration: actressNeonCardDecoration(radius: 14),
+      decoration: detailTransparentCardDecoration(radius: 14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -3243,9 +3233,19 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
         const SizedBox(height: 8),
         Row(
           children: [
-            ActressNeonPill(label: '正序', selected: true, onTap: () {}),
+            ActressNeonPill(
+              detailTransparent: true,
+              label: '正序',
+              selected: true,
+              onTap: () {},
+            ),
             const SizedBox(width: 8),
-            ActressNeonPill(label: '方块', selected: false, onTap: () {}),
+            ActressNeonPill(
+              detailTransparent: true,
+              label: '方块',
+              selected: false,
+              onTap: () {},
+            ),
           ],
         ),
         const SizedBox(height: 10),
@@ -3255,7 +3255,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
           onTap: () => unawaited(_playBest()),
           child: Container(
             width: 168,
-            decoration: actressNeonCardDecoration(radius: 12),
+            decoration: detailTransparentCardDecoration(radius: 12),
             clipBehavior: Clip.antiAlias,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -3264,7 +3264,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
                   height: 94,
                   width: double.infinity,
                   child: _poster.isEmpty
-                      ? ColoredBox(color: Neon.surface)
+                      ? const ColoredBox(color: Color(0xFF1A1A1A))
                       : ActressNetImage(url: _poster),
                 ),
                 Padding(
@@ -3536,7 +3536,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
         Container(
           width: double.infinity,
           padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
-          decoration: actressNeonCardDecoration(radius: 14),
+          decoration: detailTransparentCardDecoration(radius: 14),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -3627,7 +3627,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
       key: const ValueKey('work-detail-magnets'),
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(14, 6, 14, 6),
-      decoration: actressNeonCardDecoration(radius: 12),
+      decoration: detailTransparentCardDecoration(radius: 12),
       child: Column(
         children: [
           Padding(
@@ -3895,7 +3895,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
       key: const ValueKey('work-detail-db-magnets'),
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(14, 6, 14, 6),
-      decoration: actressNeonCardDecoration(radius: 12),
+      decoration: detailTransparentCardDecoration(radius: 12),
       child: Column(
         children: [
           Padding(
@@ -4022,14 +4022,14 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
             child: Container(
               width: 84,
               padding: const EdgeInsets.all(4),
-              decoration: actressNeonCardDecoration(radius: 10),
+              decoration: detailTransparentCardDecoration(radius: 10),
               child: Column(
                 children: [
                   Container(
                     width: 76,
                     height: 76,
                     decoration: BoxDecoration(
-                      color: Neon.surfaceHigh,
+                      color: Colors.white12,
                       borderRadius: BorderRadius.circular(7),
                     ),
                     clipBehavior: Clip.antiAlias,
@@ -4075,7 +4075,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
             child: AspectRatio(
               aspectRatio: 16 / 10,
               child: Container(
-                decoration: actressNeonCardDecoration(radius: 8),
+                decoration: detailTransparentCardDecoration(radius: 8),
                 clipBehavior: Clip.antiAlias,
                 child: actressStillImage(_stills[index]),
               ),
@@ -4138,7 +4138,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
                   Container(
                     width: 92,
                     height: 122,
-                    decoration: actressNeonCardDecoration(radius: 8),
+                    decoration: detailTransparentCardDecoration(radius: 8),
                     clipBehavior: Clip.antiAlias,
                     child: pic.isEmpty
                         ? const SizedBox.shrink()
@@ -4191,7 +4191,8 @@ class _StillsAllPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Neon.bg,
+      // 全透明口径：底只用中性黑承接海报留白，不带主题红。
+      backgroundColor: Colors.black,
       appBar: actressNeonAppBar(
         title: Text(
           '剧照 · ${stills.length}',
@@ -4215,7 +4216,7 @@ class _StillsAllPage extends StatelessWidget {
             ),
           ),
           child: Container(
-            decoration: actressNeonCardDecoration(radius: 8),
+            decoration: detailTransparentCardDecoration(radius: 8),
             clipBehavior: Clip.antiAlias,
             child: actressStillImage(stills[index]),
           ),

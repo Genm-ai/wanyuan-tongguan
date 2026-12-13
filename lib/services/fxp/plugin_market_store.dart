@@ -730,7 +730,8 @@ class PluginMarketStore {
       // 直播源消失定根：残缺装载＋ensure no-op 让新库本
       // 会话永不生效）。
       final library = SiteLibraryService.instance;
-      if (library.imported && !library.liveSourcesComplete) {
+      if (library.imported &&
+          (!library.liveSourcesComplete || !library.hasLiveStations)) {
         await library.ensureBundledSiteLibraryLoaded();
       } else {
         await library.ensureLoadedForRead();
