@@ -184,4 +184,25 @@ void main() {
       expect(await PlaybackFallbackMode.load(), PlaybackFallbackMode.all);
     });
   });
+
+  group('自动换备选线路 alternateLineEpisodeIndex', () {
+    const ids = [
+      'VIP\u0001avdb:https://playrandom.click/play/index/heyzo-0469',
+      'VIP\u0001avdb:ep2',
+      '在线\u0001site:heyzo-0469',
+      '在线\u0001site:ep2',
+      '网盘\u0001pan:heyzo-0469',
+    ];
+    test('当前线失败切另一条线同序号集', () {
+      expect(alternateLineEpisodeIndex(ids, 0, {'VIP'}), 2);
+      expect(alternateLineEpisodeIndex(ids, 1, {'VIP'}), 3);
+    });
+    test('试过的线跳过，全试完回 null', () {
+      expect(alternateLineEpisodeIndex(ids, 2, {'VIP', '在线'}), 4);
+      expect(alternateLineEpisodeIndex(ids, 4, {'VIP', '在线', '网盘'}), null);
+    });
+    test('无 flag 集不换线', () {
+      expect(alternateLineEpisodeIndex(['plain'], 0, {}), null);
+    });
+  });
 }

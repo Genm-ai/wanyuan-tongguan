@@ -280,6 +280,9 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   final PlaybackFallbackController _fallback = PlaybackFallbackController();
   PlaybackFailureKind _lastFailureKind = PlaybackFailureKind.other;
 
+  /// 已试判死的线路 flag（取址失败自动换备选线路用，防循环）。
+  final Set<String> _triedLineFlags = <String>{};
+
   /// 首帧看门狗（F1）：create 后 arm、首帧到即解除；到期未出首帧
   /// 以 FirstFrameTimeoutException 走 _fail。此前这一段完全无界：
   /// 源已拿到、播放器既不出首帧也不发错误事件时，加载浮层会无限
@@ -2332,6 +2335,20 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     widget.onSourceFailed?.call(widget.eps[_index]);
     if (_retrySilently()) return;
     if (_tryPostDisplayDecoderFallback()) return;
+    // 自动换备选线路：静默阶梯走完还没出画，集表里有别的线路
+    // 就切过去同序号集再试（网盘/avdb 线被盾时不卡死在一条线）。
+    if (!_hasDisplayed && !_switchingSeries) {
+      _triedLineFlags.add(episodeLineFlag(widget.eps[_index].itemId));
+      final alternate = alternateLineEpisodeIndex(
+        [for (final ep in widget.eps) ep.itemId],
+        _index,
+        _triedLineFlags,
+      );
+      if (alternate != null) {
+        unawaited(_selectEpisode(alternate));
+        return;
+      }
+    }
     _prefetchTimer?.cancel();
     _prefetchTimer = null;
     // 失败报告在拆播放器前冻结：重试与切集都不能改掉这次失败的现场

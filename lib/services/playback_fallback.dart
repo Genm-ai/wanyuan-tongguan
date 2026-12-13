@@ -252,3 +252,39 @@ class FirstFrameDeadline {
     return now.difference(armedAt) >= timeout;
   }
 }
+
+/// 引擎站集 id 的线路 flag：`<flag>\u0001<playId>`，无分隔回空。
+String episodeLineFlag(String itemId) {
+  final sep = itemId.indexOf('\u0001');
+  return sep <= 0 ? '' : itemId.substring(0, sep);
+}
+
+/// 取址/起播失败自动换备选线路（2026-12-13 HEYZO-0469 网盘
+/// 诊断：avdb 线 playrandom 被盾，静默重试同线 4 次全灭后直接
+/// 报错，其余线路没试）：在集表里找另一条线路（flag 不同、
+/// 未试过）的同序号集——同 flag 内的序号对位到新 flag 同序号，
+/// 新 flag 集数不够退它第一集。找不到回 null。
+int? alternateLineEpisodeIndex(
+  List<String> itemIds,
+  int currentIndex,
+  Set<String> triedFlags,
+) {
+  if (currentIndex < 0 || currentIndex >= itemIds.length) return null;
+  final currentFlag = episodeLineFlag(itemIds[currentIndex]);
+  if (currentFlag.isEmpty) return null;
+  var ordinal = 0;
+  for (var i = 0; i < currentIndex; i++) {
+    if (episodeLineFlag(itemIds[i]) == currentFlag) ordinal++;
+  }
+  final byFlag = <String, List<int>>{};
+  for (var i = 0; i < itemIds.length; i++) {
+    final flag = episodeLineFlag(itemIds[i]);
+    if (flag.isEmpty || flag == currentFlag || triedFlags.contains(flag)) {
+      continue;
+    }
+    byFlag.putIfAbsent(flag, () => []).add(i);
+  }
+  if (byFlag.isEmpty) return null;
+  final indexes = byFlag.values.first;
+  return indexes[ordinal < indexes.length ? ordinal : 0];
+}
