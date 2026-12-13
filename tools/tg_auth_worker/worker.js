@@ -59,7 +59,14 @@ const groupIdCache = new WeakMap();
 const memberCache = new WeakMap();
 const releaseMemCache = new WeakMap();
 const INITDATA_MAX_AGE_SECONDS = 24 * 3600;
-const DEFAULT_PANEL_URL = 'https://tgauth.ystv.top/panel';
+// 面板直达 Vercel（2026-12-13 用户报面板 1027）：CF 额度满时
+// tgauth 面板页直接 1027 打不开，菜单/机器人按钮一律指 Vercel。
+const DEFAULT_PANEL_URL = 'https://hongmeng-tg-auth.vercel.app/panel';
+// env 里残留旧 CF 面板地址一律不认（额度满 1027），强制 Vercel 直达。
+function panelUrlOf(env) {
+  const u = (env && env.PANEL_URL) || '';
+  return u && !u.includes('tgauth.ystv.top') ? u : DEFAULT_PANEL_URL;
+}
 const DEFAULT_GROUP_URL = 'https://t.me/+KcwQEM-7SqA0M2Rl'; // 鸿蒙群邀请链接
 const DEFAULT_RELEASE_REPO = 'hoyittvggfh45/wanyuan-tongguan';
 
@@ -680,7 +687,7 @@ function siteHall(env) {
 // ---------------------------------------------------------------------------
 
 function panelKeyboard(env) {
-  const panelUrl = env.PANEL_URL || DEFAULT_PANEL_URL;
+  const panelUrl = panelUrlOf(env);
   const rows = [
     [
       { text: '直接注册', callback_data: 'reg' },
@@ -1188,7 +1195,7 @@ async function handleRequestInner(request, env, deps = {}) {
           reply_markup: {
             inline_keyboard: [[{
               text: '打开鸿蒙视界面板',
-              web_app: { url: env.PANEL_URL || DEFAULT_PANEL_URL },
+              web_app: { url: panelUrlOf(env) },
             }]],
           },
         }, fetchImpl);
@@ -1206,7 +1213,7 @@ async function handleRequestInner(request, env, deps = {}) {
           reply_markup: {
             inline_keyboard: [[{
               text: '打开面板并自动绑定',
-              web_app: { url: `${env.PANEL_URL || DEFAULT_PANEL_URL}?startapp=dev_${autoDevice[1]}` },
+              web_app: { url: `${panelUrlOf(env)}?startapp=dev_${autoDevice[1]}` },
             }]],
           },
         }, fetchImpl);

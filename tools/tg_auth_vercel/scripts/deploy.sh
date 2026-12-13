@@ -9,7 +9,8 @@
 #   UPSTASH_REDIS_REST_URL UPSTASH_REDIS_REST_TOKEN
 #                           或 Marketplace 集成自动注入 KV_REST_API_*
 # 可选 env：
-#   PANEL_URL（默认 https://tgauth.ystv.top/panel，域名迁 Vercel 后不变）
+#   PANEL_URL（默认 https://hongmeng-tg-auth.vercel.app/panel 直达，
+#              CF 额度满时 tgauth 面板 1027，不许指 CF）
 #   AUTH_BASE_URL（webhook 目标，默认 https://tgauth.ystv.top；
 #                  没迁域名时填 https://<项目>.vercel.app）
 #   CHAT_ID RELEASE_REPO CHANNEL_URL SITES_JSON（同 CF 版 vars）
@@ -29,7 +30,7 @@ if [ -z "${UPSTASH_REDIS_REST_URL:-}" ] && [ -z "${KV_REST_API_URL:-}" ]; then
 fi
 
 AUTH_BASE_URL="${AUTH_BASE_URL:-https://tgauth.ystv.top}"
-export PANEL_URL="${PANEL_URL:-$AUTH_BASE_URL/panel}"
+export PANEL_URL="${PANEL_URL:-https://hongmeng-tg-auth.vercel.app/panel}"
 export CHAT_ID="${CHAT_ID:--1004456248152}"
 export RELEASE_REPO="${RELEASE_REPO:-hoyittvggfh45/wanyuan-tongguan}"
 export CHANNEL_URL="${CHANNEL_URL:-https://t.me/+KcwQEM-7SqA0M2Rl}"

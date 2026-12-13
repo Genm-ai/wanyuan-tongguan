@@ -13,7 +13,7 @@ workers_dev = true
 
 [vars]
 CHAT_ID = "-1004456248152"
-PANEL_URL = "https://tgauth.ystv.top/panel"
+PANEL_URL = "https://hongmeng-tg-auth.vercel.app/panel"
 RELEASE_REPO = "hoyittvggfh45/wanyuan-tongguan"
 CHANNEL_URL = "https://t.me/+KcwQEM-7SqA0M2Rl"  # 鸿蒙群邀请链接，按钮面板「进鸿蒙群」直达
 
