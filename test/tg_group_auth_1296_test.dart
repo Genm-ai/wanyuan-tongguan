@@ -95,6 +95,7 @@ class TestSigner {
 }
 
 void main() {
+  hashAuthTests();
   TestWidgetsFlutterBinding.ensureInitialized();
   final auth = TgGroupAuth.instance;
   late TestSigner signer;
@@ -339,5 +340,15 @@ void main() {
       List.generate(32, (_) => rnd.nextInt(256)),
     );
     expect(TgGroupAuth.decryptBuiltinBlob(blob, wrong), isNull);
+  });
+}
+
+void hashAuthTests() {
+  test('regIdHash 与公开仓清单口径一致', () {
+    // sha256('hongmeng-reg-id-v1:TESTID1234') 预计算值对账。
+    expect(
+      TgGroupAuth.regIdHash('TESTID1234'),
+      '9a9197eb7ec0ad79895099d6851cba49a97fa3060a2104a690a8dd91685dfed9',
+    );
   });
 }

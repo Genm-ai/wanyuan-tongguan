@@ -34,6 +34,15 @@ const String kTgAuthPublicKeyJwkV2 =
     '"x":"9fM-vePdGIqX-JrG-_sN3CE8q6_wnyZOi4VJ176aF58",'
     '"y":"nhGsbXoFGJXphcoQjqGqQrn6LTKxU0Fq1MaaGV8z1Yw"}';
 
+/// 第四路兜底（2026-12-13 用户令公开仓哈希鉴权）：公开仓放
+/// 3000 预设 ID 的 SHA-256 哈希清单（哈希扒不回 ID），机器人
+/// 随机发 ID，壳拉清单本地比对，壳不带任何令牌。清单只含哈希，
+/// 公开可读；ID 绑定手机型号，换型号/替换 ID 旧 ID 报废。
+const String kAuthIdHashesUrl =
+    'https://raw.githubusercontent.com/hoyittvggfh45/'
+    'fanren-apk-plugins/main/auth_id_hashes.json';
+const String kAuthIdHashSalt = 'hongmeng-reg-id-v1:';
+
 /// 绑定引导里给用户看的机器人用户名：私聊它要注册 ID。
 const String kTgAuthBotUsername = '@minsaav_bot';
 
@@ -46,7 +55,7 @@ const Duration kTgAuthVerifyWindow = Duration(minutes: 2);
 const String kTgGroupInviteUrl = 'https://t.me/+KcwQEM-7SqA0M2Rl';
 
 /// 一键自动注册链接（2026-12-13 用户令「机器人注册自动注册」）：
-/// 带着本机 device_id 深链进机器人私聊（?start=dev_<id>），机器人回
+/// 带着本机 device_id 深链进机器人私聊（?start=dev_id），机器人回
 /// 一个 web_app 面板按钮，点开带 initData 身份，Worker 在面板里把
 /// device <-> tg 绑好，用户不用复制注册 ID、不用回软件粘贴——软件
 /// 这边轮询 /check，绑上就自动解锁。不走 ?startapp= 直达：未配

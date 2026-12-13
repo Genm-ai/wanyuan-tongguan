@@ -88,6 +88,13 @@ class TgGroupAuth {
   static const _kSourceKey = 'tg_auth_source_key_v1';
   static const _kTgId = 'tg_auth_tg_id_v1';
   static const _kLastOnlineCheck = 'tg_auth_last_online_check_v1';
+  // 第四路哈希兜底绑定：ID 哈希 + 手机型号 + 过期 + 报废名单。
+  static const _kHashUnlock = 'tg_auth_hash_unlock_v1';
+  static const _kHashVoided = 'tg_auth_hash_voided_v1';
+  static const _kHashListCache = 'tg_auth_hash_list_cache_v1';
+  String? _hashUnlockHash;
+  String? _hashUnlockModel;
+  int _hashUnlockExp = 0;
 
   // 倒计时与运行时复查
   void Function()? _onExpire;
@@ -308,8 +315,16 @@ class TgGroupAuth {
       'quota_exceeded',
       'lookup_failed',
     });
-    if (res == null) {
-      return (ok: false, message: '连不上鉴权服务器（已重试），检查梯子/网络后点验证重试');
+    if (res == null ||
+        res['reason'] == 'invalid_reg' ||
+        res['reason'] == 'quota_exceeded' ||
+        res['reason'] == 'lookup_failed') {
+      // 第四路：公开仓哈希清单本地比对（壳不带令牌）。
+      final hashOk = await _claimByHash(id);
+      if (hashOk) return (ok: true, message: '验证通过，内置源已解锁');
+      if (res == null) {
+        return (ok: false, message: '连不上鉴权服务器（已重试），检查梯子/网络后点验证重试');
+      }
     }
     if (res['in_group'] == true) {
       final ok = await _applyUnlock(res);
@@ -327,6 +342,99 @@ class TgGroupAuth {
       'quota_exceeded' => (ok: false, message: '服务器今日额度满了，明早 8 点恢复后再验证（已绑定的不受影响）'),
       _ => (ok: false, message: '验证失败，重新要一个注册 ID 再试'),
     };
+  }
+
+  static String regIdHash(String id) =>
+      sha256.convert(utf8.encode('$kAuthIdHashSalt$id')).toString();
+
+  /// 第四路哈希 claim：拉公开仓哈希清单比对；命中绑手机型号，
+  /// 替换旧 ID 时旧 ID 进报废名单本机永不再认。
+  Future<bool> _claimByHash(String id) async {
+    final hash = regIdHash(id);
+    final prefs = await SharedPreferences.getInstance();
+    final voided = prefs.getStringList(_kHashVoided) ?? const <String>[];
+    if (voided.contains(hash)) return false;
+    final list = await _fetchHashList(prefs);
+    if (list == null) return false;
+    final hashes = (list['hashes'] as List?)?.cast<String>() ?? const [];
+    if (!hashes.contains(hash)) return false;
+    final exp = (list['exp'] as num?)?.toInt() ?? 0;
+    if (exp > 0 && DateTime.now().millisecondsSinceEpoch ~/ 1000 > exp) {
+      return false;
+    }
+    final model = await deviceName();
+    final old = _hashUnlockHash ??
+        (jsonDecode(prefs.getString(_kHashUnlock) ?? '{}')
+            as Map<String, dynamic>)['hash'] as String?;
+    if (old != null && old != hash && !voided.contains(old)) {
+      await prefs.setStringList(_kHashVoided, [...voided, old]);
+    }
+    _hashUnlockHash = hash;
+    _hashUnlockModel = model;
+    _hashUnlockExp = exp;
+    await prefs.setString(
+      _kHashUnlock,
+      jsonEncode({'hash': hash, 'model': model, 'exp': exp}),
+    );
+    _setState(TgAuthState.unlocked);
+    return true;
+  }
+
+  Future<Map<String, dynamic>?> _fetchHashList(
+    SharedPreferences prefs,
+  ) async {
+    try {
+      final res = await http
+          .get(Uri.parse(kAuthIdHashesUrl))
+          .timeout(const Duration(seconds: 15));
+      if (res.statusCode == 200) {
+        await prefs.setString(_kHashListCache, res.body);
+        return jsonDecode(res.body) as Map<String, dynamic>;
+      }
+    } catch (_) {}
+    final cached = prefs.getString(_kHashListCache);
+    if (cached == null) return null;
+    try {
+      return jsonDecode(cached) as Map<String, dynamic>;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 哈希绑定是否仍有效：型号对得上（换型号旧 ID 报废）、未过期、
+  /// 不在报废名单。型号取不到时不误杀（空型号不判）。
+  Future<bool> _hashUnlockValid() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (_hashUnlockHash == null) {
+      final raw = prefs.getString(_kHashUnlock);
+      if (raw == null) return false;
+      try {
+        final m = jsonDecode(raw) as Map<String, dynamic>;
+        _hashUnlockHash = m['hash'] as String?;
+        _hashUnlockModel = m['model'] as String?;
+        _hashUnlockExp = (m['exp'] as num?)?.toInt() ?? 0;
+      } catch (_) {
+        return false;
+      }
+    }
+    final hash = _hashUnlockHash;
+    if (hash == null) return false;
+    if (_hashUnlockExp > 0 &&
+        DateTime.now().millisecondsSinceEpoch ~/ 1000 > _hashUnlockExp) {
+      return false;
+    }
+    final voided = prefs.getStringList(_kHashVoided) ?? const <String>[];
+    if (voided.contains(hash)) return false;
+    final bound = _hashUnlockModel ?? '';
+    final now = await deviceName();
+    if (bound.isNotEmpty && now.isNotEmpty && bound != now) {
+      // 换手机型号：旧 ID 报废，清绑定进报废名单。
+      await prefs.setStringList(_kHashVoided, [...voided, hash]);
+      await prefs.remove(_kHashUnlock);
+      _hashUnlockHash = null;
+      return false;
+    }
+    return true;
   }
 
   /// 启动时定状态：缓存凭证有效（验签+未过期+设备+密钥指纹）→
@@ -347,6 +455,9 @@ class TgGroupAuth {
       final lastCheck = prefs.getInt(_kLastOnlineCheck) ?? 0;
       final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
       if (nowSec - lastCheck >= 20 * 60) unawaited(checkNow());
+    } else if (await _hashUnlockValid()) {
+      _setState(TgAuthState.unlocked);
+      unawaited(checkNow());
     } else {
       _setState(_tgId == null ? TgAuthState.unbound : TgAuthState.locked);
       await checkNow();
@@ -437,6 +548,8 @@ class TgGroupAuth {
       if (!await _applyUnlock(res)) {
         _setState(TgAuthState.locked);
       }
+    } else if (await _hashUnlockValid()) {
+      _setState(TgAuthState.unlocked); // 第四路哈希兜底不被服务器路锁。
     } else {
       await _clearCachedUnlock();
       _setState(
@@ -515,6 +628,12 @@ class TgGroupAuth {
       }
       return true;
     }
+    if (await _hashUnlockValid()) {
+      if (state.value != TgAuthState.unlocked) {
+        _setState(TgAuthState.unlocked);
+      }
+      return true;
+    }
     if (state.value == TgAuthState.unlocked) {
       _setState(_tgId == null ? TgAuthState.unbound : TgAuthState.locked);
     } else if (_onExpire != null) {
@@ -528,9 +647,19 @@ class TgGroupAuth {
   /// 指纹三路派生。任一路缺失（没下发密钥 / 核心没解锁 / 鉴权
   /// 常量被改）→ null，内置源装载门拒绝装载。
   Uint8List? runtimeKey() {
-    final key = _sourceKey;
     final boot = AuthGate.instance.boot;
-    if (key == null || boot == null) return null;
+    if (boot == null) return null;
+    final key = _sourceKey;
+    if (key == null) {
+      // 第四路哈希解锁无服务器下发密钥：boot+ID哈希+公钥指纹派生。
+      final hash = _hashUnlockHash;
+      if (hash == null || state.value != TgAuthState.unlocked) return null;
+      return Uint8List.fromList(
+        sha256.convert(
+          utf8.encode('|$hash|${boot.seed}|${AuthGate.tgPublicKeyFingerprint()}'),
+        ).bytes,
+      );
+    }
     if (!_credentialStillValid()) return null;
     return Uint8List.fromList(
       sha256.convert([
@@ -546,6 +675,12 @@ class TgGroupAuth {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_kTgId);
     _tgId = null;
+    if (_hashUnlockHash != null) {
+      final voided = prefs.getStringList(_kHashVoided) ?? const <String>[];
+      await prefs.setStringList(_kHashVoided, [...voided, _hashUnlockHash!]);
+      await prefs.remove(_kHashUnlock);
+      _hashUnlockHash = null;
+    }
     await _clearCachedUnlock();
     _setState(enforced ? TgAuthState.unbound : TgAuthState.dormant);
   }
