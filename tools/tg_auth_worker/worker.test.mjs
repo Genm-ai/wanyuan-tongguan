@@ -778,3 +778,71 @@ test('群外不回：私聊/深链/旧按钮/群按钮全静默，在群照常�
     { fetch: makeFetch({ memberStatus: 'member', sent: sent2 }), now });
   assert.match(sent2.at(-1).payload.text, /注册 ID：[A-Z2-9]{10}/);
 });
+
+test('新人邀请：进鸿蒙群自动发注册邀请，防重复，别群不发', async () => {
+  const now = () => 1_700_000_000;
+  const { env } = await makeEnv(); // config:chat_id=-1004456248152
+  const sent = [];
+  const deps = { fetch: makeFetch({ sent }), now };
+  const msgs = () => sent.filter((s) => s.url.endsWith('/sendMessage'));
+  // chat_member 进群事件：群里 @新人 发邀请带直接注册按钮。
+  await handleRequest(hook({
+    chat_member: {
+      chat: { id: -1004456248152, type: 'supergroup' },
+      old_chat_member: { status: 'left', user: { id: 55, first_name: '小<明>' } },
+      new_chat_member: { status: 'member', user: { id: 55, first_name: '小<明>' } },
+    },
+  }), env, deps);
+  assert.equal(msgs().length, 1);
+  assert.equal(msgs()[0].payload.chat_id, -1004456248152);
+  assert.match(msgs()[0].payload.text, /欢迎 .*加入鸿蒙群/);
+  assert.match(msgs()[0].payload.text, /tg:\/\/user\?id=55/);
+  assert.match(msgs()[0].payload.text, /小&lt;明&gt;/);
+  const kb = msgs()[0].payload.reply_markup.inline_keyboard.flat();
+  assert.ok(kb.some((b) => b.callback_data === 'reg'));
+  // 同一新人 new_chat_members 再到：防重复不刷屏。
+  await handleRequest(hook({
+    message: {
+      chat: { id: -1004456248152, type: 'supergroup' },
+      from: { id: 1 }, new_chat_members: [{ id: 55, first_name: '小明' }],
+    },
+  }), env, deps);
+  assert.equal(msgs().length, 1);
+  // 新人走 new_chat_members：发邀请；机器人账号不发。
+  await handleRequest(hook({
+    message: {
+      chat: { id: -1004456248152, type: 'supergroup' },
+      from: { id: 1 },
+      new_chat_members: [
+        { id: 56, first_name: '阿华' },
+        { id: 57, first_name: '某机器人', is_bot: true },
+      ],
+    },
+  }), env, deps);
+  assert.equal(msgs().length, 2);
+  assert.match(msgs()[1].payload.text, /tg:\/\/user\?id=56/);
+  assert.doesNotMatch(msgs()[1].payload.text, /id=57/);
+  // 别群进人：不发。
+  await handleRequest(hook({
+    message: {
+      chat: { id: -100999, type: 'supergroup' },
+      from: { id: 1 }, new_chat_members: [{ id: 58, first_name: '路人' }],
+    },
+  }), env, deps);
+  assert.equal(msgs().length, 2);
+  // 退群清记录，重新进群再发。
+  await handleRequest(hook({
+    chat_member: {
+      chat: { id: -1004456248152, type: 'supergroup' },
+      old_chat_member: { status: 'member', user: { id: 55 } },
+      new_chat_member: { status: 'left', user: { id: 55, first_name: '小明' } },
+    },
+  }), env, deps);
+  await handleRequest(hook({
+    message: {
+      chat: { id: -1004456248152, type: 'supergroup' },
+      from: { id: 1 }, new_chat_members: [{ id: 55, first_name: '小明' }],
+    },
+  }), env, deps);
+  assert.equal(msgs().length, 3);
+});

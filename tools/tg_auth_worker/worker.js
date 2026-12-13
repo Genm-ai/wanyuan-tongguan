@@ -400,6 +400,8 @@ async function unbindTg(env, tgId) {
     await env.TG_AUTH.delete(`reg:${regId}`);
     await env.TG_AUTH.delete(`regof:${tgId}`);
   }
+  // 退群清新人邀请记录，重新进群再发注册邀请。
+  await safeDelete(env, `welcome:${tgId}`);
   memberCache.get(env.TG_AUTH)?.delete(String(tgId));
 }
 
@@ -766,6 +768,43 @@ async function botReply(env, fetchImpl, chatId, text, withPanel = true) {
   const payload = { chat_id: chatId, text };
   if (withPanel) payload.reply_markup = panelKeyboard(env);
   return tgApi(env, 'sendMessage', payload, fetchImpl);
+}
+
+/// 2026-12-13 用户令「群里进新人机器人要发注册邀请」：鸿蒙群进
+/// 新人（chat_member 进群事件或群消息 new_chat_members，两路都
+/// 可能到）机器人自动在群里 @新人 发注册邀请，点「直接注册」
+/// 注册 ID 私发本人。同一新人 7 天内只发一次防双事件重复刷屏，
+/// 退群清记录重进再发；机器人账号不发。
+async function sendWelcomeInvite(env, fetchImpl, now, chatId, users) {
+  const fresh = [];
+  const seen = new Set();
+  for (const u of users ?? []) {
+    if (!u?.id || u.is_bot || seen.has(String(u.id))) continue;
+    seen.add(String(u.id));
+    const last = Number(await safeGet(env, `welcome:${u.id}`)) || 0;
+    if (now() - last < 7 * 24 * 3600) continue;
+    fresh.push(u);
+  }
+  if (!fresh.length) return false;
+  for (const u of fresh) await safePut(env, `welcome:${u.id}`, String(now()));
+  const esc = (s) => String(s ?? '').replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const mentions = fresh.map((u) =>
+    `<a href="tg://user?id=${u.id}">${esc(u.first_name || '新朋友')}</a>`)
+    .join(' ');
+  await tgApi(env, 'sendMessage', {
+    chat_id: chatId,
+    parse_mode: 'HTML',
+    text: `欢迎 ${mentions} 加入鸿蒙群！\n` +
+      '注册邀请：点下面「直接注册」，注册 ID 会私发给你' +
+      '（24 小时内有效、一个 TG 号只领一个），回软件「TG 鉴权」页填好验证即可。\n' +
+      '也可以点「打开面板」自动检测注册。退群鉴权立即失效。',
+    reply_markup: { inline_keyboard: [[
+      { text: '直接注册', callback_data: 'reg' },
+      { text: '打开面板', url: `https://t.me/${botUsernameOf(env)}?start=panel` },
+    ]] },
+  }, fetchImpl);
+  return true;
 }
 
 /// 备选注册路（2026-12-13 用户新号面板恒没身份）：不依赖 Mini App
@@ -1233,14 +1272,31 @@ async function handleRequestInner(request, env, deps = {}) {
       await unbindTg(benv, leftUser.id);
       return json({ ok: true, left: leftUser.id });
     }
+    // 群里进新人自动发注册邀请（只认鸿蒙群，别群进人不发）：
+    // chat_member 由不在群变在群，或群消息带 new_chat_members。
+    if (cm?.chat?.id && cm?.new_chat_member?.user?.id &&
+        String(cm.chat.id) === String(knownChatId) &&
+        isInChat(cm.new_chat_member) && !isInChat(cm.old_chat_member)) {
+      await sendWelcomeInvite(benv, fetchImpl, now, cm.chat.id,
+        [cm.new_chat_member.user]);
+      return json({ ok: true, welcomed: cm.new_chat_member.user.id });
+    }
+    const newMembers = body.message?.new_chat_members;
+    if (Array.isArray(newMembers) && newMembers.length &&
+        String(body.message.chat?.id) === String(knownChatId)) {
+      await sendWelcomeInvite(benv, fetchImpl, now,
+        body.message.chat.id, newMembers);
+      return json({ ok: true, welcomed: newMembers.map((u) => u.id) });
+    }
     // 自动识别鸿蒙群号：机器人进群（my_chat_member）或群里有消息，
     // 记录 chat_id 存 KV，之后鉴权查该群成员。
     const discovered =
       body.my_chat_member?.chat?.id ??
       (body.message?.chat?.type !== 'private' ? body.message?.chat?.id : null);
-    if (discovered) {
-      // 群号没变不写 KV：此前群里每条消息都 put 一次 config，
-      // 是写额度爆掉的主因之一（免费版写仅 1000/日）。
+    if (discovered && !knownChatId) {
+      // 只在未识别时记录：已识别鸿蒙群后，别群消息/机器人被拉进
+      // 别群不许把鉴权群号改掉。群号没变不写 KV：此前群里每条
+      // 消息都 put 一次 config，是写额度爆掉的主因之一。
       if (String(discovered) !== String(knownChatId)) {
         try {
           await benv.TG_AUTH.put('config:chat_id', String(discovered));
