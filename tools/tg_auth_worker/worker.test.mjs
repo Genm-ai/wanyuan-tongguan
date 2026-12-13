@@ -1,7 +1,7 @@
 // Worker 逻辑单测：node --test worker.test.mjs（KV/TG/GitHub 全 mock）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { handleRequest, isInChat, verifyInitData } from './worker.js';
+import { handleRequest, isInChat, verifyInitData, verifyInitDataDetailed } from './worker.js';
 
 function makeKv() {
   const map = new Map();
@@ -200,7 +200,7 @@ test('不在群：不发注册 ID，claim 不消费 ID；退群 check 不发密�
   assert.equal(unbound.reason, 'unbound');
 });
 
-test('按钮面板：/start 欢迎语+按钮，callback 查状态/说明', async () => {
+test('按钮面板：/start 私聊直接发注册 ID+按钮，callback 查状态/说明', async () => {
   const { env } = await makeEnv();
   const sent = [];
   const deps = { fetch: makeFetch({ sent }), now: () => 1_700_000_000 };
@@ -210,6 +210,8 @@ test('按钮面板：/start 欢迎语+按钮，callback 查状态/说明', async
   const kb = sent.at(-1).payload.reply_markup.inline_keyboard.flat();
   assert.ok(kb.some((b) => b.callback_data === 'reg'));
   assert.ok(kb.some((b) => b.web_app?.url.endsWith('/panel')));
+  // 备选路：/start 不依赖面板身份，在群直接发注册 ID。
+  assert.match(sent.at(-1).payload.text, /注册 ID：[A-Z2-9]{10}/);
 
   await handleRequest(hook({
     callback_query: {
@@ -231,6 +233,8 @@ test('/start panel 深链：回 web_app 面板按钮带身份（群按钮走此�
   const kb = sent.at(-1).payload.reply_markup.inline_keyboard.flat();
   assert.ok(kb.some((b) => b.web_app?.url.endsWith('/panel')));
   assert.ok(!kb.some((b) => (b.url || '').includes('startapp')));
+  // 面板没身份也能注册：同一条私聊附注册 ID。
+  assert.match(sent.at(-1).payload.text, /注册 ID：[A-Z2-9]{10}/);
 });
 
 test('一号一设备：新绑顶旧绑', async () => {
@@ -282,6 +286,14 @@ test('initData 验签：真签名过、伪造/过期拒', async () => {
   assert.equal(await verifyInitData(stale, 'test-bot-token', now), null);
   assert.equal(await verifyInitData('', 'test-bot-token', now), null);
   assert.equal(await verifyInitData('hash=deadbeef', 'test-bot-token', now), null);
+  // 新版客户端带 Ed25519 signature 字段：data-check-string 须排除，
+  // 否则验签恒失败、面板恒显没身份。
+  const withSig = good + '&signature=ed25519sigvalue';
+  assert.equal((await verifyInitData(withSig, 'test-bot-token', now))?.id, 42);
+  // 诊断细分：空/伪造/过期分得清。
+  assert.equal((await verifyInitDataDetailed('', 'test-bot-token', now)).reason, 'empty');
+  assert.equal((await verifyInitDataDetailed(forged, 'test-bot-token', now)).reason, 'bad_signature');
+  assert.equal((await verifyInitDataDetailed(stale, 'test-bot-token', now)).reason, 'expired');
 });
 
 test('/api/panel：验签后回绑定/站点/动态最新 Release 并缓存', async () => {
@@ -620,4 +632,65 @@ test('一键自动注册：面板带 device_id 直接绑定，软件 /check 立�
   assert.equal(other.auto_bound, false);
   assert.equal(other.auto_reason, 'already_bound');
   assert.ok(await env.TG_AUTH.get(`device:${deviceId}`), '原绑定不被顶掉');
+});
+
+test('备选路：/start 不在群不发码、已绑定不重复发、额度满明示', async () => {
+  const now = () => 1_700_000_000;
+  const start = (env, deps, id = 42) => handleRequest(hook({
+    message: { text: '/start', from: { id }, chat: { id, type: 'private' } },
+  }), env, deps);
+
+  { // 不在群：提示进群，不发码。
+    const { env } = await makeEnv();
+    const sent = [];
+    await start(env, { fetch: makeFetch({ memberStatus: 'left', sent }), now });
+    assert.match(sent.at(-1).payload.text, /不在鸿蒙群/);
+    assert.doesNotMatch(sent.at(-1).payload.text, /注册 ID：[A-Z2-9]{10}/);
+  }
+  { // 已绑定：显设备+换设备确认，不重复发码。
+    const { env } = await makeEnv();
+    const sent = [];
+    env.TG_AUTH.map.set('tg:42', JSON.stringify({
+      device_id: 'device-aaaaaaaaaaaaaaaa', bound_at: 1_700_000_000,
+      last_seen: 1_700_000_000, device_name: 'HUAWEI ALN-AL00',
+    }));
+    await start(env, { fetch: makeFetch({ sent }), now });
+    assert.match(sent.at(-1).payload.text, /已经绑定了/);
+    const kb = sent.at(-1).payload.reply_markup.inline_keyboard.flat();
+    assert.ok(kb.some((b) => b.callback_data === 'reg_confirm'));
+  }
+  { // KV 写额度满：明示明早 8 点，不静默不假装忙。
+    const { env } = await makeEnv();
+    const sent = [];
+    env.TG_AUTH.put = async () => { throw new Error('KV put limit exceeded'); };
+    await start(env, { fetch: makeFetch({ sent }), now });
+    assert.match(sent.at(-1).payload.text, /额度满了，明早 8 点/);
+  }
+  { // 未过期码复用：重复 /start 同一串，省 KV 写。
+    const { env } = await makeEnv();
+    const sent = [];
+    const deps = { fetch: makeFetch({ sent }), now };
+    await start(env, deps);
+    const first = sent.at(-1).payload.text.match(/注册 ID：([A-Z2-9]{10})/)[1];
+    await start(env, deps);
+    assert.equal(sent.at(-1).payload.text.match(/注册 ID：([A-Z2-9]{10})/)[1], first);
+  }
+});
+
+test('面板身份诊断：hash 优先解析、CDN 异步、诊断行、不缓存', async () => {
+  const { env } = await makeEnv();
+  const res = await handleRequest(get('/panel'), env, {});
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  const html = await res.text();
+  assert.ok(html.includes('id="id-diag"'), '诊断行');
+  assert.ok(html.includes('身份诊断'), '诊断文案');
+  assert.ok(html.includes("hp.get('tgWebAppData')"), 'hash 自解析');
+  assert.ok(html.includes('<script async src="https://telegram.org/js/telegram-web-app.js"'),
+    'CDN 异步不堵页面');
+  assert.ok(html.includes('openTelegramLink'), 't.me 链接走 openTelegramLink');
+  assert.ok(html.includes('私聊机器人直接拿注册 ID'), '备选路按钮');
+  // /api/panel 失败回细分原因供诊断显因。
+  const bad = await (await handleRequest(
+    req('/api/panel', { initData: '' }), env, { now: () => 1_700_000_000 })).json();
+  assert.equal(bad.reason, 'empty');
 });
