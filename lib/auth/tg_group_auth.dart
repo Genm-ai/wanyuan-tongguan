@@ -354,7 +354,10 @@ class TgGroupAuth {
     final prefs = await SharedPreferences.getInstance();
     final voided = prefs.getStringList(_kHashVoided) ?? const <String>[];
     if (voided.contains(hash)) return false;
-    final list = await _fetchHashList(prefs);
+    // 节流：30 万条全清单约 20MB，只拉哈希首字符分片（约 1/16），
+    // 分片拉不到才回落全清单（旧口径兼容）。
+    var list = await _fetchHashShard(prefs, hash);
+    list ??= await _fetchHashList(prefs);
     if (list == null) return false;
     final hashes = (list['hashes'] as List?)?.cast<String>() ?? const [];
     if (!hashes.contains(hash)) return false;
@@ -378,6 +381,29 @@ class TgGroupAuth {
     );
     _setState(TgAuthState.unlocked);
     return true;
+  }
+
+  Future<Map<String, dynamic>?> _fetchHashShard(
+    SharedPreferences prefs,
+    String hash,
+  ) async {
+    final cacheKey = '${_kHashListCache}_shard_${hash[0]}';
+    try {
+      final res = await http
+          .get(Uri.parse('$kAuthIdHashesShardUrlPrefix${hash[0]}.json'))
+          .timeout(const Duration(seconds: 15));
+      if (res.statusCode == 200) {
+        await prefs.setString(cacheKey, res.body);
+        return jsonDecode(res.body) as Map<String, dynamic>;
+      }
+    } catch (_) {}
+    final cached = prefs.getString(cacheKey);
+    if (cached == null) return null;
+    try {
+      return jsonDecode(cached) as Map<String, dynamic>;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<Map<String, dynamic>?> _fetchHashList(

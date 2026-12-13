@@ -35,12 +35,17 @@ const String kTgAuthPublicKeyJwkV2 =
     '"y":"nhGsbXoFGJXphcoQjqGqQrn6LTKxU0Fq1MaaGV8z1Yw"}';
 
 /// 第四路兜底（2026-12-13 用户令公开仓哈希鉴权）：公开仓放
-/// 3000 预设 ID 的 SHA-256 哈希清单（哈希扒不回 ID），机器人
+/// 300000 预设 ID 的 SHA-256 哈希清单（哈希扒不回 ID），机器人
 /// 随机发 ID，壳拉清单本地比对，壳不带任何令牌。清单只含哈希，
 /// 公开可读；ID 绑定手机型号，换型号/替换 ID 旧 ID 报废。
 const String kAuthIdHashesUrl =
     'https://raw.githubusercontent.com/hoyittvggfh45/'
     'fanren-apk-plugins/main/auth_id_hashes.json';
+/// 哈希分片（30 万条全清单约 20MB 节流）：按哈希首字符 16 片，
+/// 壳只拉命中的一片（约 1.3MB）；全清单保留兼容旧版壳。
+const String kAuthIdHashesShardUrlPrefix =
+    'https://raw.githubusercontent.com/hoyittvggfh45/'
+    'fanren-apk-plugins/main/auth_hashes/';
 const String kAuthIdHashSalt = 'hongmeng-reg-id-v1:';
 
 /// 绑定引导里给用户看的机器人用户名：私聊它要注册 ID。

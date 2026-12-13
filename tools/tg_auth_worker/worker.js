@@ -37,7 +37,7 @@
 //                    （二次确认），发码即作废旧绑定，旧凭证不能续期
 //   cache:release  → 最新 Release 缓存（10 分钟，防 GitHub 限流）
 //   preset:pool    → {exp, ids:{<ID>:0|tg_id|-1}, assigned:{<ID>:exp}}
-//                    预设注册 ID 池 2000 个单 key（只写 1 次）；注册时
+//                    预设注册 ID 池 300000 个分片存 preset:meta+preset:shard:<n>；注册时
 //                    随机抽一个私发本人，用过作废不重复，未发放不可抢。
 
 const REG_TTL_SECONDS = 24 * 3600; // 未绑定 ID 有效期 24 小时（2026-12-13 用户令），过期作废；一号只领一个，换 ID 旧报废
@@ -464,31 +464,65 @@ async function issueRegId(env, tgId, fetchImpl, now,
 
 
 // ---------------------------------------------------------------------------
-// 预设注册 ID 池（2026-12-13 用户令：鉴权频道预设 2000 个 ID，
-// 「用户注册从帖子上随机发ID」）
-// 口径：2000 个 ID 预生成存单 key preset:pool（只写 1 次，今日 KV
-// 写额度满逐个写必爆）；频道帖只公告不公布清单——用户注册时机器人
-// 从池里随机抽一个未用 ID 私发本人，抽中即绑 tg_id、用过作废不
-// 重复，未发放的 ID 填了也不认（防抢用）。claim 后绑真实 tg，
-// 退群失效/一号一设备口径与正常注册完全一致。池抽空回落原随机
-// 生成发码。ids 值：0 未用 / tg_id 已发放 / -1 已用或作废；
-// assigned 记发放过期时间（24 小时，同正常码）。
+// 预设注册 ID 池（2026-12-13 用户令：预设扩 300000 条）
+// 口径：机器人从池里随机抽一个未用 ID 私发本人，抽中即绑 tg_id、
+// 用过作废不重复，未发放的 ID 填了也不认（防抢用）。claim 后绑
+// 真实 tg，退群失效/一号一设备口径与正常注册完全一致。池抽空
+// 回落原随机生成发码。ids 值：0 未用 / tg_id 已发放 / -1 已用
+// 或作废；assigned 记发放过期时间（24 小时，同正常码）。
+// 节流（30 万条单 key 约 4.5MB，每次抽发/claim 全量读+全量写
+// 必爆存储额度）：分片存 preset:meta + preset:shard:<n>（每片
+// 约 1000 条/15KB），ID 按 FNV 哈希定片，claim 只读一片、抽发
+// 随机试片只写中片。无 meta 时回落旧单 key preset:pool（3000
+// 条存量口径不变，迁移后旧 key 只作备份不再读）。
 // ---------------------------------------------------------------------------
 
-async function presetPool(env) {
-  // 2026-12-13 claim quota 定根：Vercel Blob Hobby 高级操作
-  // （list/put）月额度 2000，KV 每 get 一次 list，半天烧完后
-  // Blob 内容读被封（list 仍回、get 抛错），池读抛错一路冒到
-  // handleRequest 兜底，假码 claim 也回 quota_exceeded、机器人
-  // 发的真 ID 全连不上。池只是预设通道、不是核心注册路：读
-  // 不到按无池处理（发码回落随机生成、claim 回 invalid_reg
-  // 明示重领），绝不把可选通道的存储故障放大成全线额度满。
-  // 生产存储必须走 Upstash Redis（store.js 优先认 KV_REST_API_*），
-  // Blob 只作无 Redis 时的兜底。
-  let raw;
+export function presetShardOf(id, shards) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h % shards;
+}
+
+let presetMetaCache = { at: 0, meta: null };
+async function presetMeta(env) {
+  // 只缓存正结果节流；无 meta 不缓存，迁移写入后立即生效。
+  if (presetMetaCache.meta && Date.now() - presetMetaCache.at < 60000) {
+    return presetMetaCache.meta;
+  }
+  let meta = null;
   try {
-    raw = await safeGet(env, 'preset:pool');
+    const raw = await safeGet(env, 'preset:meta');
+    if (raw) {
+      const m = JSON.parse(raw);
+      if (m && Number(m.shards) > 0) meta = m;
+    }
+  } catch (_) { meta = null; }
+  presetMetaCache = { at: Date.now(), meta };
+  return meta;
+}
+
+async function presetShard(env, idx) {
+  let raw;
+  try { raw = await safeGet(env, `preset:shard:${idx}`); }
+  catch (_) { return null; }
+  if (!raw) return null;
+  try {
+    const shard = JSON.parse(raw);
+    if (!shard || typeof shard.ids !== 'object' || !shard.ids) return null;
+    return shard;
   } catch (_) { return null; }
+}
+
+async function presetPool(env) {
+  // 池只是预设通道、不是核心注册路：读不到按无池处理（发码
+  // 回落随机生成、claim 回 invalid_reg 明示重领），绝不把可选
+  // 通道的存储故障放大成全线额度满（2026-12-13 Blob 定根）。
+  let raw;
+  try { raw = await safeGet(env, 'preset:pool'); }
+  catch (_) { return null; }
   if (!raw) return null;
   try {
     const pool = JSON.parse(raw);
@@ -497,19 +531,65 @@ async function presetPool(env) {
   } catch (_) { return null; }
 }
 
+function randomBelow(n) {
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  return buf[0] % n;
+}
+
 // 随机抽一个未用预设 ID 发给 tgId；无池/池空/池过期回 null 走原路。
 export async function drawPresetId(env, tgId, oldId, now) {
   // 三路鉴权单抽口径：Vercel 主路抽池，CF 兜底设 PRESET_DRAW=0
-  // 不抽（两边各存一份池、都抽会同 ID 双发两人）；CF 兜底走原
-  // 随机发码，池数据以 Vercel/Upstash 为准。
+  // 不抽（两边各存一份池、都抽会同 ID 双发两人）。
   if (env.PRESET_DRAW === '0') return null;
+  const meta = await presetMeta(env);
+  if (meta) {
+    if (meta.exp && meta.exp < now()) return null;
+    const shards = Number(meta.shards);
+    const tried = new Set();
+    // 随机试片至多 12 片节流；30 万池未用率极高，首片即中。
+    for (let attempt = 0; attempt < Math.min(shards, 12); attempt++) {
+      const idx = randomBelow(shards);
+      if (tried.has(idx)) continue;
+      tried.add(idx);
+      const shard = await presetShard(env, idx);
+      if (!shard) continue;
+      const free = Object.keys(shard.ids).filter((id) => shard.ids[id] === 0);
+      if (!free.length) continue;
+      const regId = free[randomBelow(free.length)];
+      shard.ids[regId] = tgId;
+      shard.assigned = shard.assigned || {};
+      shard.assigned[regId] = now() + REG_TTL_SECONDS;
+      if (oldId && oldId !== regId) {
+        const oldIdx = presetShardOf(oldId, shards);
+        if (oldIdx === idx) {
+          if (shard.ids[oldId] === tgId) {
+            shard.ids[oldId] = -1;
+            delete shard.assigned[oldId];
+          }
+        } else {
+          const oldShard = await presetShard(env, oldIdx);
+          if (oldShard && oldShard.ids[oldId] === tgId) {
+            oldShard.ids[oldId] = -1;
+            if (oldShard.assigned) delete oldShard.assigned[oldId];
+            await safePut(env, `preset:shard:${oldIdx}`,
+              JSON.stringify(oldShard));
+          }
+        }
+      }
+      // 分片写失败不能把抽中的 ID 发出去（claim 时没记账必拒），
+      // 回落随机发码；存储故障不挡核心注册路。
+      if (!await safePut(env, `preset:shard:${idx}`,
+        JSON.stringify(shard))) return null;
+      return regId;
+    }
+    return null;
+  }
   const pool = await presetPool(env);
   if (!pool || (pool.exp && pool.exp < now())) return null;
   const free = Object.keys(pool.ids).filter((id) => pool.ids[id] === 0);
   if (!free.length) return null;
-  const buf = new Uint32Array(1);
-  crypto.getRandomValues(buf);
-  const regId = free[buf[0] % free.length];
+  const regId = free[randomBelow(free.length)];
   pool.ids[regId] = tgId;
   pool.assigned = pool.assigned || {};
   pool.assigned[regId] = now() + REG_TTL_SECONDS;
@@ -517,21 +597,42 @@ export async function drawPresetId(env, tgId, oldId, now) {
     pool.ids[oldId] = -1;
     delete pool.assigned[oldId];
   }
-  // 池写失败不能把抽中的 ID 发出去（claim 时池里没记账必拒），
-  // 回落随机发码；存储故障不挡核心注册路（见 presetPool 注）。
   if (!await safePut(env, 'preset:pool', JSON.stringify(pool))) return null;
   return regId;
 }
 
 // 返回 null=不是预设 ID（走原 invalid 口径）；否则 {ok,tgId} / {error}
 async function claimPreset(env, deviceId, regId, deviceName, now, fetchImpl) {
-  const pool = await presetPool(env);
-  if (!pool || !(regId in pool.ids)) return null;
-  const v = pool.ids[regId];
+  const meta = await presetMeta(env);
+  let holder = null; // {ids, assigned, save()}
+  if (meta) {
+    if (meta.exp && meta.exp < now()) return null;
+    const idx = presetShardOf(regId, Number(meta.shards));
+    const shard = await presetShard(env, idx);
+    if (!shard || !(regId in shard.ids)) return null;
+    holder = {
+      ids: shard.ids, assigned: shard.assigned,
+      save: async () => {
+        if (shard.assigned) delete shard.assigned[regId];
+        await safePut(env, `preset:shard:${idx}`, JSON.stringify(shard));
+      },
+    };
+  } else {
+    const pool = await presetPool(env);
+    if (!pool || !(regId in pool.ids)) return null;
+    holder = {
+      ids: pool.ids, assigned: pool.assigned,
+      save: async () => {
+        if (pool.assigned) delete pool.assigned[regId];
+        await safePut(env, 'preset:pool', JSON.stringify(pool));
+      },
+    };
+  }
+  const v = holder.ids[regId];
   if (v === -1) return { error: 'used_reg' };
   if (v === 0) return { error: 'invalid_reg' }; // 未发放不可抢填
   const tgId = v;
-  if ((pool.assigned?.[regId] ?? 0) < now()) return { error: 'expired_reg' };
+  if ((holder.assigned?.[regId] ?? 0) < now()) return { error: 'expired_reg' };
   const member = await checkMember(env, tgId, fetchImpl);
   if (!member.ok) return { error: 'lookup_failed' };
   if (!member.inGroup) return { error: 'not_member', tg_id: tgId };
@@ -540,9 +641,8 @@ async function claimPreset(env, deviceId, regId, deviceName, now, fetchImpl) {
     { expirationTtl: REG_KV_TTL_SECONDS });
   const wrote = await bindDevice(env, deviceId, tgId, now, deviceName);
   if (!wrote) return { error: 'quota_exceeded' };
-  pool.ids[regId] = -1;
-  if (pool.assigned) delete pool.assigned[regId];
-  await safePut(env, 'preset:pool', JSON.stringify(pool));
+  holder.ids[regId] = -1;
+  await holder.save();
   await safeDelete(env, `regof:${tgId}`);
   return { ok: true, tgId };
 }

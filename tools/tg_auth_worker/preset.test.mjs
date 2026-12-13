@@ -101,3 +101,43 @@ test('池存储读抛错不放大成 quota：假码 invalid_reg、抽发回落',
   assert.equal(r.reason, 'invalid_reg');
   assert.equal(await drawPresetId(env, 111, null, now), null);
 });
+
+test('分片池30万口径：抽发/claim只读写中片+未发放不可抢', async () => {
+  const { presetShardOf } = await import('./worker.js');
+  const env = await makeEnv();
+  const shards = 300;
+  const ids = ['SHARDAAA22'];
+  // 每片填一个未用 ID（生产 30 万/300 片每片约 1000 条）
+  for (let i = 0; ids.length < 3000; i++) {
+    let n=i,sfx='';const AB='ABCDEFGHJKMNPQRSTUVWXYZ23456789';for(let k=0;k<5;k++){sfx=AB[n%AB.length]+sfx;n=Math.floor(n/AB.length);}ids.push(`SHARD${sfx}`);
+  }
+  const byShard = new Map();
+  for (const id of ids) {
+    const idx = presetShardOf(id, shards);
+    if (!byShard.has(idx)) byShard.set(idx, { ids: {} });
+    byShard.get(idx).ids[id] = 0;
+  }
+  env.TG_AUTH.map.delete('preset:pool');
+  env.TG_AUTH.map.set('preset:meta', JSON.stringify({
+    v: 2, total: 300000, shards, exp: now() + 86400,
+  }));
+  for (const [idx, shard] of byShard) {
+    env.TG_AUTH.map.set(`preset:shard:${idx}`, JSON.stringify(shard));
+  }
+  // 未发放不可抢
+  let r = await (await handleRequest(
+    req('/bind/claim', { device_id: DEV1, reg_id: ids[0] }),
+    env, { fetch: memberFetch })).json();
+  assert.equal(r.reason, 'invalid_reg');
+  const drawn = await drawPresetId(env, 111, null, now);
+  assert.ok(ids.includes(drawn));
+  const idx = presetShardOf(drawn, shards);
+  let shard = JSON.parse(env.TG_AUTH.map.get(`preset:shard:${idx}`));
+  assert.equal(shard.ids[drawn], 111);
+  r = await (await handleRequest(
+    req('/bind/claim', { device_id: DEV1, reg_id: drawn }),
+    env, { fetch: memberFetch })).json();
+  assert.equal(r.in_group, true);
+  shard = JSON.parse(env.TG_AUTH.map.get(`preset:shard:${idx}`));
+  assert.equal(shard.ids[drawn], -1);
+});
