@@ -632,6 +632,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     final library = SiteLibraryService.instance;
     if (library.imported && library.stations.isNotEmpty) return;
     var closed = false;
+    final startedAt = DateTime.now();
     final dialog = showDialog<void>(
       context: context,
       barrierDismissible: false,
@@ -642,17 +643,37 @@ class _HomePageState extends ConsumerState<HomePage> {
           maxWidth: 340,
           contentColor: XpPalette.beige,
           child: Padding(
-            padding: EdgeInsets.symmetric(horizontal: 24, vertical: 22),
-            child: Row(
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 22),
+            child: Column(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                const SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: CircularProgressIndicator(strokeWidth: 2.4),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    const SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: CircularProgressIndicator(strokeWidth: 2.4),
+                    ),
+                    const SizedBox(width: 16),
+                    StreamBuilder<int>(
+                      stream: Stream<int>.periodic(
+                        const Duration(seconds: 1),
+                        (tick) => tick + 1,
+                      ),
+                      builder: (context, snapshot) => Text(
+                        '正在装载站点库…已等 ${snapshot.data ?? 0} 秒',
+                        style: TextStyle(color: XpPalette.ink),
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: 16),
-                Text('正在装载站点库…', style: TextStyle(color: XpPalette.ink)),
+                const SizedBox(height: 14),
+                TextButton(
+                  onPressed: () =>
+                      Navigator.of(dialogContext, rootNavigator: true).pop(),
+                  child: const Text('后台继续装载'),
+                ),
               ],
             ),
           ),
@@ -660,10 +681,21 @@ class _HomePageState extends ConsumerState<HomePage> {
       ),
     ).then((_) => closed = true);
     try {
-      await library.ensureLoadedForRead().timeout(const Duration(seconds: 120));
+      // 60 秒上限：超时关窗不卡死，装载单飞后台继续，
+      // 装完下次读点自动刷新（2026-12-13 合集反馈）。
+      await library.ensureLoadedForRead().timeout(const Duration(seconds: 60));
     } catch (_) {
       // 超时/失败都不挡后续（弹窗会带装载失败原因出来）。
     } finally {
+      final waited = DateTime.now().difference(startedAt).inSeconds;
+      if (waited >= 60 && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('站点库装载较慢，已转后台继续；稍后回首页自动刷新，仍无内容可重启重试'),
+            duration: Duration(seconds: 4),
+          ),
+        );
+      }
       if (!closed && mounted) {
         try {
           Navigator.of(context, rootNavigator: true).pop();

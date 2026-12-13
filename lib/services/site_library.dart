@@ -1224,6 +1224,11 @@ class SiteLibraryService {
   /// 表示一程 ensure 正在跑，多处读点共用这一程，不重复装。
   Future<void>? _readReadyFlight;
 
+  /// 打包/插件站点库装载单飞：安装链、首页弹窗、自愈三路
+  /// 并发调用共用同一程。无单飞时多路同写 tmp、同开 sqflite
+  /// 库互相等锁，装载弹窗卡住不消失（2026-12-13 合集反馈）。
+  Future<void>? _bundledFlight;
+
   List<SiteLibraryRosterEntry>? _rosterCache;
   List<SiteLibraryStation>? _rosterStationsCache;
 
@@ -2360,7 +2365,17 @@ class SiteLibraryService {
   /// - 戳只在「导入 ok 且导入自报站数与 load 后实读站数对平
   ///   且 >0」后才落；验数不过与导入失败同样不写戳、下次启
   ///   动重试，并把中文原因存进失败记录供管理页展示。
-  Future<void> ensureBundledSiteLibraryLoaded() async {
+  Future<void> ensureBundledSiteLibraryLoaded() {
+    final inFlight = _bundledFlight;
+    if (inFlight != null) return inFlight;
+    final flight = _ensureBundledSiteLibraryLoadedInner().whenComplete(() {
+      _bundledFlight = null;
+    });
+    _bundledFlight = flight;
+    return flight;
+  }
+
+  Future<void> _ensureBundledSiteLibraryLoadedInner() async {
     try {
       final asset = await _loadBundledAssetBytes();
       if (asset == null) {

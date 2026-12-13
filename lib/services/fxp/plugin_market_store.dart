@@ -724,19 +724,27 @@ class PluginMarketStore {
       await prefs.remove('site_library_bundled_direct_sha256_v1');
     } catch (_) {}
     onProgress?.call(0.95, '正在装载站点…');
+    var loadTimedOut = false;
     try {
       // 已装载会话里 ensure 是快路返回；直播源缺失时必须
       // 走完整装载把刚写入的插件站点库真装进来（2026-12-12
       // 直播源消失定根：残缺装载＋ensure no-op 让新库本
-      // 会话永不生效）。
+      // 会话永不生效）。装载给 90 秒上限：超时不卡安装弹窗，
+      // 装载单飞在后台继续，装完读点自动刷新（2026-12-13
+      // 合集装载弹窗卡住不消失定根）。
       final library = SiteLibraryService.instance;
-      if (library.imported &&
-          (!library.liveSourcesComplete || !library.hasLiveStations)) {
-        await library.ensureBundledSiteLibraryLoaded();
-      } else {
-        await library.ensureLoadedForRead();
-      }
-    } catch (_) {}
+      final loading =
+          library.imported &&
+              (!library.liveSourcesComplete || !library.hasLiveStations)
+          ? library.ensureBundledSiteLibraryLoaded()
+          : library.ensureLoadedForRead();
+      await loading.timeout(
+        const Duration(seconds: 90),
+        onTimeout: () => loadTimedOut = true,
+      );
+    } catch (_) {
+      loadTimedOut = true;
+    }
     // 内置核心包：装上即内置站全开，站表当场重建。
     if (entry.isCorePackage) {
       await BuiltinCoreMode.setInstalled(true);
@@ -749,7 +757,9 @@ class PluginMarketStore {
     await _writeInstalled(installed);
     return MarketInstallOutcome(
       ok: true,
-      message: entry.isCorePackage
+      message: loadTimedOut
+          ? '合集已装好，站点库装载较慢在后台继续，稍后回首页自动刷新；仍无内容可重启软件重试'
+          : entry.isCorePackage
           ? '已装好内置核心，内置站全开'
           : added > 0
           ? '已装好影视站点合集（$added 个内置站＋站点库）'
