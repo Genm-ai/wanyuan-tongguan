@@ -1237,7 +1237,14 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
   /// 合并视图分类行（2026-11-29 下午定版）：只出 MissAV
   /// 框架（蜘蛛原序、只带名字不带计数），库分类不单独成
   /// 行——库分类经名称模糊映射归进框架（见 _mapping）。
-  List<CatalogCategory> _allCategories() => missavCategoryRow();
+  List<CatalogCategory> _allCategories() => [
+        // 黄色仓库 8 分类与下面分类平铺同一行横滑（2026-12-13
+        // 用户令「你把黄色仓库分类放上面干嘛」「与下面的分类
+        // 平铺啊」）：不再顶部单独占四行，并入首页分类胶囊行
+        // 排最前（带条数），点切筛选不变。
+        ..._hsckCats,
+        ...missavCategoryRow(),
+      ];
 
   /// 点卡落点（2026-11-29 统一详情页令）：首页网格（最新
   /// 上架/有码/无码各流）、搜索结果、收藏页签共用这一处。
@@ -1526,7 +1533,6 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
               // 源切换条已撤（2026-11-29 合并令）：合并视图是
               // 唯一门面，顶部不再有按来源切换的入口。
               if (_query.isEmpty) _entranceRow(),
-              if (_query.isEmpty && _hsckCats.isNotEmpty) _hsckCategoryRow(),
               Expanded(
                 // 进库不重载（内层）：三个页签用 IndexedStack 常驻，切走
                 // 再回来状态还在——女优列表页不再每次重跑 _bootstrap，
@@ -1699,32 +1705,6 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
           ),
           const Spacer(),
           Text(note, style: TextStyle(color: AvStyle.dim, fontSize: 12)),
-        ],
-      ),
-    );
-  }
-
-  /// 黄色仓库 8 子分类独立行（2026-12-13 用户令）：入口行
-  /// 正下方整行摆出、全部可见不横滑藏尾，胶囊带条数；点
-  /// 击切回首页按库分类直筛。老库没有不摆。
-  Widget _hsckCategoryRow() {
-    return Padding(
-      key: const ValueKey('nvku-hsck-category-row'),
-      padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        children: [
-          for (final cat in _hsckCats)
-            AvPill(
-              key: ValueKey('nvku-hsck-chip-${cat.id}'),
-              label: cat.name,
-              selected: _tab == 0 && _category == cat.id,
-              onTap: () {
-                _selectTab(0);
-                _pickCategory(cat.id);
-              },
-            ),
         ],
       ),
     );
