@@ -3,7 +3,7 @@ main = "worker.js"
 compatibility_date = "2025-06-01"
 workers_dev = true
 
-# TG 频道鉴权 Worker（唯一鉴权；原 feed.txt/hmauth 签名鉴权已移除）。
+# TG 鉴权 Worker（唯一鉴权；原 feed.txt/hmauth 签名鉴权已移除）。
 # 已部署：https://tgauth.ystv.top，机器人 @minsaav_bot 已是皇帝频道
 # -1004456248152 管理员，getChatMember 真验通。
 # 注意：CF 账户 Workers 免费额度满时接口回 429/1027，额度重置或
@@ -15,7 +15,7 @@ workers_dev = true
 CHAT_ID = "-1004456248152"
 PANEL_URL = "https://tgauth.ystv.top/panel"
 RELEASE_REPO = "hoyittvggfh45/wanyuan-tongguan"
-# CHANNEL_URL = ""  # 频道公开链接，填了按钮面板「进频道」直达
+CHANNEL_URL = "https://t.me/+KcwQEM-7SqA0M2Rl"  # 鸿蒙群邀请链接，按钮面板「进鸿蒙群」直达
 
 [[kv_namespaces]]
 binding = "TG_AUTH"

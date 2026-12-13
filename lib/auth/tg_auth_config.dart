@@ -1,7 +1,7 @@
-/// TG 频道鉴权三处常量（2026-12-12 用户连令定版）。
+/// TG 鉴权三处常量（2026-12-12 用户连令定版）。
 ///
 /// 原签名鉴权链（仓库 feed.txt 验签 → CF hmauth → 24h 缓存）已整项
-/// 移除，只留 TG 频道鉴权。本文件单独成册是因为鉴权核心的密钥派生
+/// 移除，只留 TG 鉴权。本文件单独成册是因为鉴权核心的密钥派生
 /// （lib/auth/auth_gate.dart）与 TG 鉴权本体（tg_group_auth.dart）
 /// 都要读它：改/删这里的公钥，核心派生即断裂、App 起不来——
 /// 鉴权常量与承重启动链绑死，不是可随手摘掉的开关。
@@ -24,3 +24,6 @@ const String kTgAuthBotUsername = '@minsaav_bot';
 /// 启动后 2 分钟内没验证通过直接退出 App；只有未过期有效凭证才免
 /// 退出，断网不宽限（与旧 24h 宽限冲突以新令为准）。
 const Duration kTgAuthVerifyWindow = Duration(minutes: 2);
+
+/// 鸿蒙群邀请链接（鉴权查鸿蒙群成员，无需关注频道）。
+const String kTgGroupInviteUrl = 'https://t.me/+KcwQEM-7SqA0M2Rl';

@@ -17,9 +17,11 @@ async function makeEnv() {
   const pair = await crypto.subtle.generateKey(
     { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
   const jwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
+  const kv = makeKv();
+  kv.map.set('config:chat_id', '-1004456248152');
   return {
     env: {
-      TG_AUTH: makeKv(),
+      TG_AUTH: kv,
       BOT_TOKEN: 'test-bot-token',
       SOURCE_KEY: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
       SIGNING_KEY_JWK: JSON.stringify(jwk),
@@ -94,7 +96,7 @@ async function makeInitData(botToken, user, authDate) {
   return params.toString();
 }
 
-test('isInChat 群/频道状态口径', () => {
+test('isInChat 群/在群状态口径', () => {
   assert.equal(isInChat({ status: 'member' }), true);
   assert.equal(isInChat({ status: 'administrator' }), true);
   assert.equal(isInChat({ status: 'creator' }), true);
@@ -117,7 +119,7 @@ test('注册 ID 全链：私聊要 ID→软件 claim 绑定→凭证验签带 ke
   }), env, deps);
   assert.equal(forged.status, 403);
 
-  // 私聊任意消息 → 查在频道 → 发注册 ID。
+  // 私聊任意消息 → 查在群 → 发注册 ID。
   const res = await handleRequest(hook({
     message: { text: '你好', from: { id: 42 }, chat: { id: 42, type: 'private' } },
   }), env, deps);
@@ -158,17 +160,17 @@ test('注册 ID 全链：私聊要 ID→软件 claim 绑定→凭证验签带 ke
   assert.equal(check.in_group, true);
 });
 
-test('不在频道：不发注册 ID，claim 不消费 ID；退频道 check 不发密钥', async () => {
+test('不在群：不发注册 ID，claim 不消费 ID；退群 check 不发密钥', async () => {
   const { env } = await makeEnv();
   const sent = [];
   const leftDeps = { fetch: makeFetch({ memberStatus: 'left', sent }), now: () => 1_700_000_000 };
   await handleRequest(hook({
     message: { text: '/reg', from: { id: 42 }, chat: { id: 42, type: 'private' } },
   }), env, leftDeps);
-  assert.match(sent.at(-1).payload.text, /不在皇帝频道/);
+  assert.match(sent.at(-1).payload.text, /不在鸿蒙群里/);
   assert.equal(await env.TG_AUTH.get('regof:42'), null);
 
-  // 已有注册 ID 但 claim 时不在频道：回 not_member 且 ID 不消费。
+  // 已有注册 ID 但 claim 时不在群：回 not_member 且 ID 不消费。
   await env.TG_AUTH.put('reg:ABCDEFGHJK',
     JSON.stringify({ tg_id: 42, exp: 1_700_000_600 }));
   const claim = await (await handleRequest(req('/bind/claim',
@@ -206,7 +208,7 @@ test('按钮面板：/start 欢迎语+按钮，callback 查状态/说明', async
     },
   }), env, deps);
   assert.ok(sent.some((s) => s.url.endsWith('/answerCallbackQuery')));
-  assert.match(sent.at(-1).payload.text, /频道状态：在频道内/);
+  assert.match(sent.at(-1).payload.text, /鸿蒙群状态：在鸿蒙群内/);
 });
 
 test('一号一设备：新绑顶旧绑', async () => {
@@ -318,7 +320,7 @@ test('命令菜单：/mydev /status /download /panel /help', async () => {
   assert.match(mydev.text, /最近验证/);
   assert.match(mydev.text, /abcdef/);
 
-  assert.match((await cmd('/status')).text, /在频道内/);
+  assert.match((await cmd('/status')).text, /在鸿蒙群内/);
   const dl = await cmd('/download');
   assert.match(dl.text, /v2026\.12\.96/);
   assert.match(dl.text, /example\.com\/app\.apk/);
@@ -401,4 +403,23 @@ test('按钮注册流：面板按钮一键领取+自动复制，机器人按钮�
       from: { id: 42 }, message: { chat: { id: 42, type: 'private' } } },
   }), env, deps);
   assert.match(sent.at(-1).payload.text, /你的注册 ID：[A-Z2-9]{10}/);
+});
+
+test('鸿蒙群号自动识别：my_chat_member 存 KV；未识别不锁已绑定', async () => {
+  const { env } = await makeEnv();
+  env.TG_AUTH.map.delete('config:chat_id');
+  const now = () => 1700000000;
+  // 未识别：已绑定设备 check 放行续期。
+  env.TG_AUTH.map.set('device:dev-undiscovered-1',
+    JSON.stringify({ tg_id: 42, bound_at: now(), last_seen: now() }));
+  let res = await handleRequest(
+    req('/check', { device_id: 'dev-undiscovered-1' }), env,
+    { fetch: makeFetch({ memberStatus: 'left' }), now });
+  assert.equal((await res.json()).in_group, true);
+  // 机器人进鸿蒙群：webhook 自动识别群号存 KV。
+  res = await handleRequest(hook({
+    my_chat_member: { chat: { id: -100999888777, type: 'supergroup' } },
+  }), env, { fetch: makeFetch(), now });
+  assert.equal(res.status, 200);
+  assert.equal(env.TG_AUTH.map.get('config:chat_id'), '-100999888777');
 });

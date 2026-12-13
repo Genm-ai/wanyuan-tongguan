@@ -197,8 +197,8 @@ class SettingsPage extends StatelessWidget {
           ),
           SettingsItem(
             icon: LucideIcons.shield_check,
-            title: 'TG 频道鉴权',
-            subtitle: '绑定 TG 号，在频道解锁内置源',
+            title: 'TG 鉴权',
+            subtitle: '绑定 TG 号，在鸿蒙群内解锁内置源',
             onTap: (context, _) => Navigator.push(
               context,
               MaterialPageRoute(builder: (_) => const TgGroupAuthPage()),

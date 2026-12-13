@@ -16,18 +16,18 @@ import 'tg_auth_config.dart';
 
 export 'tg_auth_config.dart';
 
-/// TG 频道鉴权（2026-12-12 用户连令定版）——唯一鉴权。
+/// TG 鉴权（2026-12-12 用户连令定版）——唯一鉴权。
 ///
 /// 原签名鉴权链（仓库 feed.txt 验签 → CF hmauth → 24h 缓存）已整项
 /// 移除。流程：用户私聊机器人 [kTgAuthBotUsername] 要一次性注册 ID
-/// （机器人在频道内才发），回软件绑定页填 ID，Worker 校验后绑
+/// （在鸿蒙群内才发，无需关注频道），回软件绑定页填 ID，Worker 校验后绑
 /// device ↔ tg 并下发签名凭证 + 内置源密钥。
 ///
 /// 硬门（用户令「鉴权 2 分钟没有验证就闪退」）：未通过验证时启动后
 /// [kTgAuthVerifyWindow] 内没验证通过直接退出 App，绑定页倒计时
 /// 明示，验证通过取消计时。无有效凭证一律退出——断网不宽限，
 /// 只有未过期且验签通过的凭证才免退出（凭证 24h 过期，过期须
-/// 联网复查在频道续期）。
+/// 联网复查在鸿蒙群续期）。
 ///
 /// 运行时多点触发（用户令「运行时触发，反编译都不能修改删除鉴权」）：
 /// 启动 / 进内置源装载 / 播放 / 定时随机复查都走 [guardRuntime]，
@@ -41,13 +41,13 @@ enum TgAuthState {
   /// 未启用（空壳版 / 非 Android，不锁不退出）。
   dormant,
 
-  /// 已解锁（凭证有效，或刚联网确认在频道）。
+  /// 已解锁（凭证有效，或刚联网确认在鸿蒙群）。
   unlocked,
 
   /// 未绑定 TG 号。
   unbound,
 
-  /// 已绑定但不在频道 / 凭证过期且复查不过。
+  /// 已绑定但不在鸿蒙群 / 凭证过期且复查不过。
   locked,
 }
 
@@ -77,7 +77,7 @@ class TgGroupAuth {
   String? get tgId => _tgId;
   Uint8List? _sourceKey;
 
-  /// 服务器下发的内置源解密密钥（在频道才有）。
+  /// 服务器下发的内置源解密密钥（在群才有）。
   Uint8List? get sourceKey => _sourceKey;
 
   String? _deviceId;
@@ -260,7 +260,7 @@ class TgGroupAuth {
   }
 
   /// 填注册 ID 完成绑定：Worker 校验一次性 ID → 绑 device↔tg →
-  /// 查在频道 → 回凭证+密钥。返回给用户看的结果文案。
+  /// 查在鸿蒙群 → 回凭证+密钥。返回给用户看的结果文案。
   Future<({bool ok, String message})> claimRegId(String regId) async {
     final id = regId.trim().toUpperCase();
     if (id.isEmpty) return (ok: false, message: '先填注册 ID');
@@ -282,8 +282,8 @@ class TgGroupAuth {
     return switch (res['reason']) {
       'invalid_reg' => (ok: false, message: '注册 ID 无效，私聊机器人重新要一个'),
       'expired_reg' => (ok: false, message: '注册 ID 已过期，私聊机器人重新要一个'),
-      'not_member' => (ok: false, message: '不在频道内，先关注频道再重新要注册 ID'),
-      'lookup_failed' => (ok: false, message: '服务器查不到频道状态，稍后重试'),
+      'not_member' => (ok: false, message: '不在鸿蒙群内，进鸿蒙群后再重新要注册 ID（无需关注频道）'),
+      'lookup_failed' => (ok: false, message: '服务器查不到在群状态，稍后重试'),
       _ => (ok: false, message: '验证失败，重新要一个注册 ID 再试'),
     };
   }
@@ -352,8 +352,8 @@ class TgGroupAuth {
   static String keyFingerprint(Uint8List sourceKey) =>
       sha256.convert(sourceKey).toString().substring(0, 16);
 
-  /// 联网查在频道。成功下发新凭证+密钥落缓存并解锁（取消倒计时）；
-  /// 服务器明确说不在频道/未绑定立即锁并清缓存；联网失败时只有
+  /// 联网查在鸿蒙群。成功下发新凭证+密钥落缓存并解锁（取消倒计时）；
+  /// 服务器明确说不在鸿蒙群/未绑定立即锁并清缓存；联网失败时只有
   /// 缓存凭证仍有效才保持解锁，否则保持未验证（倒计时继续）。
   Future<TgAuthState> checkNow() async {
     if (!enforced) return state.value;
@@ -424,7 +424,7 @@ class TgGroupAuth {
   }
 
   /// 运行时触发点（启动/内置源装载/播放/定时随机复查共用）：
-  /// 每次重新验凭证全套；有效则按随机节流后台联网复查在频道；
+  /// 每次重新验凭证全套；有效则按随机节流后台联网复查在鸿蒙群；
   /// 无效立即锁 + 倒计时（已武装时）+ 联网尝试恢复。
   /// 返回当前是否解锁。休眠（空壳/桌面）恒 true。
   Future<bool> guardRuntime(String point) async {

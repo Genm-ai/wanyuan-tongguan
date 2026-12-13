@@ -1,9 +1,9 @@
-// TG 频道鉴权 Worker（2026-12-12 用户连令定版）。
+// TG 鉴权 Worker（2026-12-12 定版；12-13 用户令：查群号即可，无需关注频道）。
 //
 // 唯一鉴权：原签名鉴权链（仓库 feed.txt → CF hmauth → 24h 缓存）
-// 已整项移除。流程：用户私聊机器人要一次性注册 ID（在频道内才发）
+// 已整项移除。流程：用户私聊机器人要一次性注册 ID（在鸿蒙群内才发，无需关注频道）
 // → 回软件填 ID → 本 Worker 校验绑定 device ↔ tg → 下发签名凭证
-// + 内置源密钥。未验证软件 2 分钟退出（壳侧），退频道拿不到续期。
+// + 内置源密钥。未验证软件 2 分钟退出（壳侧），退群拿不到续期。
 //
 // 机器人面板：按钮面板（/start 欢迎语+内联按钮）与 Mini App
 // 网页面板（GET /panel，鸿蒙视界面板）并存——按钮管要注册 ID/
@@ -37,6 +37,7 @@ const CREDENTIAL_TTL_SECONDS = 24 * 3600;
 const RELEASE_CACHE_SECONDS = 60;
 const INITDATA_MAX_AGE_SECONDS = 24 * 3600;
 const DEFAULT_PANEL_URL = 'https://tgauth.ystv.top/panel';
+const DEFAULT_GROUP_URL = 'https://t.me/+KcwQEM-7SqA0M2Rl'; // 鸿蒙群邀请链接
 const DEFAULT_RELEASE_REPO = 'hoyittvggfh45/wanyuan-tongguan';
 
 function json(body, status = 200) {
@@ -128,11 +129,21 @@ async function signCredential(env, payload) {
   return `${body}.${b64url(new Uint8Array(sig))}`;
 }
 
+// 鸿蒙群号：用户不知群号、只有邀请链接。机器人被拉进鸿蒙群后
+// webhook（my_chat_member/群消息）自动识别 chat_id 存 KV
+// config:chat_id，鉴权查该群成员。未识别前不锁已绑定（放行），
+// env.CHAT_ID 仅作已识别值缺失时的旧兜底不启用——须先识别真群。
+async function groupChatId(env) {
+  return (await env.TG_AUTH.get('config:chat_id')) || null;
+}
+
 async function checkMember(env, tgId, fetchImpl) {
+  const chatId = await groupChatId(env);
+  if (!chatId) return { ok: true, inGroup: true, status: 'undiscovered' };
   const res = await tgApi(
     env,
     'getChatMember',
-    { chat_id: env.CHAT_ID, user_id: tgId },
+    { chat_id: chatId, user_id: tgId },
     fetchImpl,
   );
   if (!res.ok) return { ok: false, inGroup: false };
@@ -188,7 +199,7 @@ async function boundRecord(env, tgId) {
   try { return JSON.parse(raw); } catch (_) { return null; }
 }
 
-// 发注册 ID：先查在频道，在才发；每人同时只留一个有效 ID（旧的作废）。
+// 发注册 ID：先查鸿蒙群成员，在鸿蒙群内才发（无需关注频道）；每人同时只留一个有效 ID（旧的作废）。
 // 一次性注册：已绑定默认不发（already_bound），只有换设备重绑
 // （rebind=true，面板/机器人二次确认后）才发，且发码即作废旧绑定
 // ——旧设备凭证不能再续期，/check 回 unbound。
@@ -374,19 +385,15 @@ function panelKeyboard(env) {
     [{ text: '打开鸿蒙视界面板', web_app: { url: panelUrl } }],
     [{ text: '使用说明', callback_data: 'help' }],
   ];
-  if (env.CHANNEL_URL) {
-    rows[2].push({ text: '进频道', url: env.CHANNEL_URL });
-  } else {
-    rows[2].push({ text: '进频道', callback_data: 'channel' });
-  }
+  rows[2].push({ text: '进鸿蒙群', url: env.CHANNEL_URL || DEFAULT_GROUP_URL });
   return { inline_keyboard: rows };
 }
 
 const HELP_TEXT =
   '使用说明：\n' +
-  '1. 先关注皇帝频道；\n' +
+  '1. 在鸿蒙群内即可，无需关注频道；\n' +
   '2. 点「要注册 ID」，我会发一串一次性注册 ID（10 分钟有效）；\n' +
-  '3. 回软件「TG 频道鉴权」页把注册 ID 填好点验证；\n' +
+  '3. 回软件「TG 鉴权」页把注册 ID 填好点验证；\n' +
   '4. 验证通过正常使用；没验证软件 2 分钟后自动退出。\n' +
   '面板里还能看绑定状态、站点大厅和最新版软件下载。';
 
@@ -416,14 +423,14 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
       }, fetchImpl);
     } else if (issued.error === 'not_member') {
       await botReply(env, fetchImpl, chatId,
-        '你还不在皇帝频道里，先关注频道再来要注册 ID。');
+        '你还不在鸿蒙群里，进群后再来要注册 ID（无需关注频道）。');
     } else if (issued.error) {
       await botReply(env, fetchImpl, chatId,
-        '暂时查不到频道状态，稍后再试。');
+        '暂时查不到鸿蒙群状态，稍后再试。');
     } else {
       await botReply(env, fetchImpl, chatId,
         `你的注册 ID：${issued.regId}\n` +
-        '10 分钟内有效、只能用一次。回软件「TG 频道鉴权」页填好点验证。' +
+        '10 分钟内有效、只能用一次。回软件「TG 鉴权」页填好点验证。' +
         (issued.rebound ? '\n旧设备绑定已作废。' : ''));
     }
     return;
@@ -437,7 +444,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
     const boundRaw = await env.TG_AUTH.get(`tg:${tgId}`);
     const lines = [
       `TG ID：${tgId}`,
-      `频道状态：${!member.ok ? '查不到' : member.inGroup ? '在频道内' : '不在频道内'}`,
+      `鸿蒙群状态：${!member.ok ? '查不到' : member.inGroup ? '在鸿蒙群内' : '不在鸿蒙群内'}`,
       `绑定状态：${boundRaw ? '已绑定一台设备' : '还没绑定'}`,
     ];
     await botReply(env, fetchImpl, chatId, lines.join('\n'));
@@ -483,7 +490,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
   }
   if (action === 'channel') {
     await botReply(env, fetchImpl, chatId,
-      '在 Telegram 里搜索并关注皇帝频道，关注后回来点「要注册 ID」。');
+      '在鸿蒙群内即可，无需关注频道；不在群点「进鸿蒙群」，再回来点「要注册 ID」。');
     return;
   }
   // /start 与面板入口：欢迎语 + 按钮面板。
@@ -532,7 +539,7 @@ export async function handleRequest(request, env, deps = {}) {
     const member = await checkMember(env, rec.tg_id, fetchImpl);
     if (!member.ok) return json({ in_group: false, reason: 'lookup_failed' });
     if (!member.inGroup) {
-      // 不消费注册 ID：关注频道后同一 ID 还能再填（10 分钟内）。
+      // 不消费注册 ID：进群后同一 ID 还能再填（10 分钟内）。
       return json({ in_group: false, reason: 'not_member', tg_id: rec.tg_id });
     }
     // 一次性：成功才删，防重放。
@@ -619,6 +626,15 @@ export async function handleRequest(request, env, deps = {}) {
         callback.from.id, callback.message.chat.id);
       return json({ ok: true });
     }
+    // 自动识别鸿蒙群号：机器人进群（my_chat_member）或群里有消息，
+    // 记录 chat_id 存 KV，之后鉴权查该群成员。
+    const discovered =
+      body.my_chat_member?.chat?.id ??
+      (body.message?.chat?.type !== 'private' ? body.message?.chat?.id : null);
+    if (discovered) {
+      await env.TG_AUTH.put('config:chat_id', String(discovered));
+      if (body.my_chat_member) return json({ ok: true, discovered });
+    }
     const msg = body.message;
     const tgId = msg?.from?.id;
     const chatId = msg?.chat?.id;
@@ -643,7 +659,7 @@ export async function handleRequest(request, env, deps = {}) {
     } else if (command === '/help' || text.includes('说明') || text.includes('帮助')) {
       await handleBotAction(env, fetchImpl, now, 'help', tgId, chatId);
     } else {
-      // 私聊任意消息：查在频道 → 发注册 ID（用户令流程）。
+      // 私聊任意消息：查鸿蒙群成员 → 发注册 ID（用户令流程）。
       await handleBotAction(env, fetchImpl, now, 'reg', tgId, chatId);
     }
     return json({ ok: true });
@@ -713,7 +729,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
     <div class="card">
       <div class="row"><span>TG 账号</span><b id="u-name">读取中…</b></div>
       <div class="row"><span>TG ID</span><b id="u-id">-</b></div>
-      <div class="row"><span>频道关注</span><b id="u-channel">-</b></div>
+      <div class="row"><span>鸿蒙群状态</span><b id="u-channel">-</b></div>
       <div class="row"><span>鉴权状态</span><b id="u-bound">-</b></div>
       <div class="row hide" id="dev-row"><span>绑定设备</span><b id="u-device">-</b></div>
       <div class="row hide" id="bound-row"><span>绑定时间</span><b id="u-bound-at">-</b></div>
@@ -721,15 +737,16 @@ export const PANEL_HTML = `<!DOCTYPE html>
     </div>
     <div class="card" id="reg-card">
       <div class="muted" id="reg-hint">注册 ID（一次性，10 分钟有效）：点下面按钮领取，
-        回软件「TG 频道鉴权」页填好点验证。没验证软件 2 分钟后自动退出。</div>
+        回软件「TG 鉴权」页填好点验证。没验证软件 2 分钟后自动退出。</div>
       <div class="big" id="reg-id">尚未领取</div>
       <button class="btn" id="claim-btn" onclick="claimReg(false)">要注册 ID</button>
       <button class="btn ghost hide" id="rebind-btn" onclick="confirmRebind()">换设备重新绑定</button>
       <button class="btn ghost" onclick="copyReg()">复制注册 ID</button>
+      <a class="btn ghost" href="https://t.me/+KcwQEM-7SqA0M2Rl" target="_blank" rel="noopener">进鸿蒙群</a>
     </div>
     <div class="card muted">
-      绑定说明：1 先关注皇帝频道；2 在这里或私聊机器人要注册 ID；
-      3 回软件填注册 ID 验证。之后启动自动查在频道，退频道锁死。
+      绑定说明：1 在鸿蒙群内即可，无需关注频道；2 在这里或私聊机器人要注册 ID；
+      3 回软件填注册 ID 验证。之后启动自动查在鸿蒙群，退鸿蒙群锁死。
     </div>
   </section>
   <section id="page-sites" class="hide">
@@ -783,7 +800,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
       (d.user.first_name || '') + (d.user.username ? ' @' + d.user.username : '');
     document.getElementById('u-id').textContent = d.user.id;
     document.getElementById('u-channel').textContent =
-      !d.channel.known ? '查不到' : d.channel.in_channel ? '已关注，在频道内' : '未关注频道';
+      !d.channel.known ? '查不到' : d.channel.in_channel ? '在鸿蒙群内' : '不在鸿蒙群内';
     document.getElementById('u-bound').textContent =
       d.bound ? '已绑定设备' : '还没绑定';
     if (d.bound && d.device) {
@@ -838,12 +855,12 @@ export const PANEL_HTML = `<!DOCTYPE html>
         regId = d.reg_id;
         document.getElementById('reg-id').textContent = regId;
         document.getElementById('reg-hint').textContent =
-          '注册 ID 一次性、10 分钟有效，已自动复制，回软件「TG 频道鉴权」页粘贴点验证。' +
+          '注册 ID 一次性、10 分钟有效，已自动复制，回软件「TG 鉴权」页粘贴点验证。' +
           (d.rebound ? '旧设备绑定已作废。' : '');
         copyReg();
       } else {
         document.getElementById('reg-id').textContent =
-          d.reason === 'not_member' ? '先关注频道'
+          d.reason === 'not_member' ? '不在鸿蒙群内，进群再领'
           : d.reason === 'already_bound' ? '已绑定，不用重复注册'
           : '领取失败，稍后再试';
       }
