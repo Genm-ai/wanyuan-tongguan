@@ -150,9 +150,17 @@ LiveSource liveSourceForSubscription(LiveSubscription sub) => LiveSource(
 /// 一段播放列表文本是不是 TXT 行式：文件名 .txt、带 #genre#
 /// 分组行、或通篇没有 m3u 标记，都按 TXT 解析；否则按 m3u。
 bool livePlaylistIsTxt(String text, {String fileName = ''}) {
+  // m3u 标记优先：市场直播包的 m3u 里混一行 txt 分组行
+  // （`无码,#genre#`，AV兄弟无码/成人点播实包）时，旧判定
+  // 先认 #genre# 把整份 m3u 当 txt 解析，0 频道抛错、包
+  // 装不上。带 #EXTINF/#EXTM3U 的一律按 m3u 解析，分组行
+  // 由 parseM3u 跳过不丢频道。
+  if (text.contains('#EXTINF') || text.trimLeft().startsWith('#EXTM3U')) {
+    return false;
+  }
   if (fileName.toLowerCase().endsWith('.txt')) return true;
   if (text.contains('#genre#')) return true;
-  return !text.contains('#EXTINF') && !text.trimLeft().startsWith('#EXTM3U');
+  return true;
 }
 
 /// 解析播放列表文本为频道表（按扩展名/内容选 parseM3u 或

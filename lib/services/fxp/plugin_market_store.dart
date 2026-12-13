@@ -345,6 +345,10 @@ class PluginMarketStore {
   /// 海阔包装进来的规则 id 账：pluginId → [规则 id]。
   static const String _hikerIdsKey = 'fxp_market_hiker_ids_v1';
 
+  /// 直播包装进来的订阅 id 账：pluginId → [订阅 id]，
+  /// 卸载时按账摘订阅（旧版没记账的按 id 尾段兜底匹配）。
+  static const String _liveIdsKey = 'fxp_market_live_ids_v1';
+
   Future<Map<String, List<String>>> _readIdLedger(String key) async {
     try {
       final raw = (await _prefs).getString(key);
@@ -585,14 +589,13 @@ class PluginMarketStore {
     }
 
     onProgress?.call(0.6, '正在解包…');
-    final parsed = () {
-      try {
-        return parseFxpPackage(bytes);
-      } catch (_) {
-        return null;
-      }
-    }();
-    if (parsed == null) {
+    final ({FxpManifest manifest, Map<String, List<int>> files}) parsed;
+    try {
+      parsed = parseFxpPackage(bytes);
+    } on FormatException catch (e) {
+      // 解包失败明示真实原因，不许只报「格式不识别」。
+      return MarketInstallOutcome(ok: false, message: e.message);
+    } catch (_) {
       return const MarketInstallOutcome(ok: false, message: '这个包不是本机能识别的插件格式');
     }
     onProgress?.call(0.75, '正在释放文件…');
@@ -817,6 +820,8 @@ class PluginMarketStore {
     await registry.load();
     var added = 0;
     final skipped = <String>[];
+    final skippedReasons = <String>[];
+    final liveSubIds = <String>[];
     // 海阔规则载荷：进海阔仓库（同名替换口径），站表走
     // hiker: 零回落同路；规则 id 记账供卸载摘除。
     if (manifest.hikerFile.isNotEmpty) {
@@ -853,10 +858,13 @@ class PluginMarketStore {
         continue;
       }
       if (row.kind == 'liveM3u' || row.kind == 'livePlatform') {
-        if (await _installFxpLiveRow(files, row)) {
+        final reason = await _installFxpLiveRow(files, row);
+        if (reason == null) {
           added++;
+          liveSubIds.add('market_${row.id}');
         } else {
           skipped.add(row.name);
+          skippedReasons.add(reason);
         }
         continue;
       }
@@ -888,8 +896,15 @@ class PluginMarketStore {
         ok: false,
         message: skipped.isEmpty
             ? '包里没有能用的站点'
+            : skippedReasons.isNotEmpty
+            ? '装不上：${skippedReasons.first}'
             : '包里的内容本机装不上（${skipped.length} 项未导入）',
       );
+    }
+    if (liveSubIds.isNotEmpty) {
+      final ledger = await _readIdLedger(_liveIdsKey);
+      ledger[entry.pluginId] = liveSubIds;
+      await _writeIdLedger(_liveIdsKey, ledger);
     }
     onProgress?.call(0.95, '正在登记站点…');
     final installed = await installedVersions();
@@ -907,7 +922,8 @@ class PluginMarketStore {
   /// FXPK 直播行分发：登记进直播订阅，直播页「导入源」组常驻
   /// 显示（同 id 覆盖不重复）。liveM3u 包内载荷存快照、远程
   /// 地址只登记；livePlatform 登记平台地址。
-  Future<bool> _installFxpLiveRow(
+  /// 返回 null = 装上；非空 = 没装上的真实原因（弹窗明示）。
+  Future<String?> _installFxpLiveRow(
     Map<String, List<int>> files,
     FxpStationRow row,
   ) async {
@@ -916,7 +932,7 @@ class PluginMarketStore {
       final store = LiveSubscriptionStore.instance;
       final id = 'market_${row.id}';
       if (row.kind == 'livePlatform') {
-        if (row.homeUrl.isEmpty) return false;
+        if (row.homeUrl.isEmpty) return '「${row.name}」缺少平台直播地址';
         await store.upsertMarket(
           id: id,
           name: row.name,
@@ -926,11 +942,11 @@ class PluginMarketStore {
           adult: row.adult,
           ua: uaEpg.ua,
         );
-        return true;
+        return null;
       }
       if (row.file.isNotEmpty) {
         final payload = files['$fxpLiveDir/${row.file}'];
-        if (payload == null) return false;
+        if (payload == null) return '「${row.name}」包里缺少直播文件 ${row.file}';
         await store.upsertMarket(
           id: id,
           name: row.name,
@@ -940,9 +956,9 @@ class PluginMarketStore {
           adult: row.adult,
           ua: uaEpg.ua,
         );
-        return true;
+        return null;
       }
-      if (row.homeUrl.isEmpty) return false;
+      if (row.homeUrl.isEmpty) return '「${row.name}」缺少直播地址';
       await store.upsertMarket(
         id: id,
         name: row.name,
@@ -952,9 +968,11 @@ class PluginMarketStore {
         adult: row.adult,
         ua: uaEpg.ua,
       );
-      return true;
-    } catch (_) {
-      return false;
+      return null;
+    } on FormatException catch (e) {
+      return '「${row.name}」${e.message}';
+    } catch (e) {
+      return '「${row.name}」登记直播订阅失败：$e';
     }
   }
 
@@ -1118,6 +1136,31 @@ class PluginMarketStore {
             ? '已卸载内置核心，回到空壳（只番茄红果）'
             : '已卸载站点合集（$removedModules 个站点）',
       );
+    }
+    // 直播包卸载：按账摘订阅；旧版装的没记账，按订阅 id
+    // 尾段含 pluginId 尾段兜底匹配（market_m3u_avxiongdi
+    // 对 com.fanren.plugin.live.avxiongdi）。
+    final liveLedger = await _readIdLedger(_liveIdsKey);
+    final liveIds = liveLedger[entry.pluginId] ?? const <String>[];
+    final liveStore = LiveSubscriptionStore.instance;
+    await liveStore.load();
+    final canonTail = entry.pluginId.split('.').last.toLowerCase();
+    for (final sub in liveStore.items.toList()) {
+      final byLedger = liveIds.contains(sub.id);
+      final byTail =
+          entry.fxpKind == 'live' &&
+          sub.id.startsWith('market_') &&
+          canonTail.isNotEmpty &&
+          sub.id.toLowerCase().contains(canonTail);
+      if (byLedger || byTail) {
+        try {
+          await liveStore.remove(sub.id);
+        } catch (_) {}
+      }
+    }
+    if (liveIds.isNotEmpty) {
+      liveLedger.remove(entry.pluginId);
+      await _writeIdLedger(_liveIdsKey, liveLedger);
     }
     // 海阔包卸载：按账摘规则。
     final hikerLedger = await _readIdLedger(_hikerIdsKey);

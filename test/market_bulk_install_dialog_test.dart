@@ -96,7 +96,27 @@ void main() {
     await tester.pumpAndSettle();
 
     // 只列前六个，其余用「等」收口，不把窗口撑爆。
-    expect(find.textContaining('a、b、c、d、e、f 等'), findsOneWidget);
+    expect(find.textContaining('没装上：f'), findsOneWidget);
+    expect(find.textContaining('没装上：g'), findsNothing);
+    expect(find.textContaining('等 7 个没装上'), findsOneWidget);
     expect(find.text('知道了'), findsOneWidget);
+  });
+
+  testWidgets('failure reason is shown next to the name', (tester) async {
+    await tester.pumpWidget(
+      host(
+        const MarketBulkInstallResultDialog(
+          summary: MarketBulkInstallSummary(
+            ok: 0,
+            failed: <String>['🔞AV兄弟无码'],
+            failedReasons: <String>['装不上：未解析到任何频道'],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('AV兄弟无码'), findsOneWidget);
+    expect(find.textContaining('未解析到任何频道'), findsOneWidget);
   });
 }

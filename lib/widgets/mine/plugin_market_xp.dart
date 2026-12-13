@@ -362,6 +362,7 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
     var ok = 0;
     var addedSiteCount = 0;
     final failed = <MarketPluginEntry>[];
+    final failedReasons = <String>[];
     for (var i = 0; i < targets.length; i++) {
       final entry = targets[i];
       if (mounted) {
@@ -379,12 +380,14 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
         addedSiteCount += outcome.addedSites;
       } else {
         failed.add(entry);
+        failedReasons.add(outcome.message);
       }
       if (mounted) setState(() => _bulkDone = i + 1);
     }
     final summary = MarketBulkInstallSummary(
       ok: ok,
       failed: [for (final entry in failed) entry.name],
+      failedReasons: failedReasons,
       addedSites: addedSiteCount,
     );
     if (!mounted) {
@@ -1641,11 +1644,15 @@ class MarketBulkInstallSummary {
   const MarketBulkInstallSummary({
     required this.ok,
     required this.failed,
+    this.failedReasons = const <String>[],
     this.addedSites = 0,
   });
 
   final int ok;
   final List<String> failed;
+
+  /// 与 [failed] 同序的失败真实原因（弹窗明示，不许只报名字）。
+  final List<String> failedReasons;
   final int addedSites;
 }
 
@@ -1711,15 +1718,26 @@ class MarketBulkInstallResultDialog extends StatelessWidget {
                         ],
                         if (!allOk) ...[
                           const SizedBox(height: 6),
-                          Text(
-                            '没装上的：${failed.take(6).join('、')}'
-                            '${failed.length > 6 ? ' 等' : ''}',
-                            key: const Key('mine-market-install-all-failed'),
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: XpPalette.inkSecondary,
+                          for (var i = 0; i < failed.length && i < 6; i++)
+                            Text(
+                              '没装上：${failed[i]}'
+                              '${i < summary.failedReasons.length && summary.failedReasons[i].trim().isNotEmpty ? '（${summary.failedReasons[i]}）' : ''}',
+                              key: i == 0
+                                  ? const Key('mine-market-install-all-failed')
+                                  : null,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: XpPalette.inkSecondary,
+                              ),
                             ),
-                          ),
+                          if (failed.length > 6)
+                            Text(
+                              '等 ${failed.length} 个没装上',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: XpPalette.inkSecondary,
+                              ),
+                            ),
                         ],
                       ],
                     ),
