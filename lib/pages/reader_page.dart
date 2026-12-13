@@ -349,6 +349,9 @@ class _ReaderPageState extends State<ReaderPage>
     _appActive =
         WidgetsBinding.instance.lifecycleState == null ||
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    _deviceActive =
+        _appActive ||
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.inactive;
     _followPoll.sync();
     _index = widget.chapters.isEmpty
         ? 0
@@ -463,19 +466,16 @@ class _ReaderPageState extends State<ReaderPage>
       return;
     }
     final resumed = state == AppLifecycleState.resumed;
+    final focusRegained = resumed && !_appActive;
     if (!resumed && _appActive) {
       _cancelVideoOpen();
       _stopAutoTurn();
-      ++_deviceGeneration;
-      unawaited(_device.suspend());
       _settleReadTime();
       _sessionActive = false;
       _appActive = false;
       unawaited(_persistProgress());
     } else if (resumed && !_appActive) {
       _appActive = true;
-      _syncSystemBars();
-      unawaited(_refreshDevice());
       if (!_loading && _content.isNotEmpty) {
         _readStart = DateTime.now();
         _sessionActive = true;
@@ -484,6 +484,22 @@ class _ReaderPageState extends State<ReaderPage>
         }
       }
     }
+    // Android 沉浸模式确认框会抢焦点（inactive），但阅读页仍可见。此刻
+    // suspend 会恢复系统栏、把确认框中途关掉，焦点回来又重建，循环闪烁；
+    // 只在真正隐藏（hidden/paused/detached）时才释放原生窗口会话。
+    if (!resumed && state != AppLifecycleState.inactive && _deviceActive) {
+      _deviceActive = false;
+      ++_deviceGeneration;
+      unawaited(_device.suspend());
+    } else if (resumed && !_deviceActive) {
+      _deviceActive = true;
+      // 真后台期间 Android 可能已恢复系统栏，回来重新下发一次；
+      // 临时失焦不重发沉浸模式。
+      _syncSystemBars();
+    }
+    // 状态广播可能在 inactive 期间到达，通知栏亮度滑杆也在那时调整；
+    // 焦点回来刷新快照，但不释放/重抢系统栏。
+    if (focusRegained) unawaited(_refreshDevice());
     // 前台/后台切换不影响原生层音量键拦截（在 Activity 层，与 Flutter 生命周期
     // 无关），故此处无需重挂监听；仅同步一次状态即可。
     _followPoll.sync();

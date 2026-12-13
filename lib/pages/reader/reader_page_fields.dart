@@ -101,6 +101,9 @@ mixin _ReaderPageFields on State<ReaderPage> {
   DateTime _readStart = DateTime.now();
   bool _sessionActive = false;
   bool _appActive = true;
+  // 系统窗口临时抢焦点（沉浸确认框等）会让阅读页 inactive 但仍可见；
+  // 原生窗口会话（系统栏/亮度）保留到真正 hidden/paused/detached，不随失焦释放。
+  bool _deviceActive = true;
   bool _routeCurrent = false;
   bool _changingChapter = false;
 

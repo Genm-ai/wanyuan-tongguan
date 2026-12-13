@@ -90,7 +90,7 @@ extension _ReaderPagePreferences on _ReaderPageState {
     if (!_preferencesReady) return;
     unawaited(
       _device.setImmersive(
-        _appActive &&
+        _deviceActive &&
             (_routeCurrent || _ideasSheetOpen) &&
             widget.chapters.isNotEmpty,
         showStatusBar: _preferences.showSystemStatusBar,
@@ -117,24 +117,24 @@ extension _ReaderPagePreferences on _ReaderPageState {
     _syncSystemBars();
     _syncVolumeKeyEnabled();
     await _loadFont(preferences.fontPath);
-    if (mounted && _appActive) unawaited(_refreshDevice());
+    if (mounted && _deviceActive) unawaited(_refreshDevice());
   }
 
   Future<void> _refreshDevice() async {
-    if (!_preferencesReady || !_appActive || widget.chapters.isEmpty) return;
+    if (!_preferencesReady || !_deviceActive || widget.chapters.isEmpty) return;
     final generation = ++_deviceGeneration;
     final status = await _device.start(
       followSystem: _preferences.followSystemBrightness,
       brightness: _preferences.brightness,
     );
-    if (!mounted || generation != _deviceGeneration || !_appActive) return;
+    if (!mounted || generation != _deviceGeneration || !_deviceActive) return;
     _setState(() {
       _deviceAvailable = status != null;
       if (status != null) _deviceStatus = status;
     });
     if (status != null) {
       _deviceSubscription ??= _device.changes.listen((status) {
-        if (mounted && _appActive) _setState(() => _deviceStatus = status);
+        if (mounted && _deviceActive) _setState(() => _deviceStatus = status);
       }, onError: (Object _) {});
     }
     // 进入阅读器即按偏好应用常亮(否则只有动过设置才生效)。
