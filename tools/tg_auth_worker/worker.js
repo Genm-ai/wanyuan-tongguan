@@ -37,7 +37,24 @@ const REG_TTL_SECONDS = 600;
 // 不再和不存在的码混成 invalid（群反馈填了无效分不清原因）。
 const REG_KV_TTL_SECONDS = REG_TTL_SECONDS + 3600;
 const CREDENTIAL_TTL_SECONDS = 24 * 3600;
-const RELEASE_CACHE_SECONDS = 60;
+// 省额度（2026-12-13 KV 写满定根：免费版 KV 写 1000/日先满，
+// Workers 请求/KV 读远未满）：Release 缓存 60 秒一写满流量下
+// 1440 写/日自己就能爆，拉长到 10 分钟（≤144 写/日）+ 内存缓存。
+const RELEASE_CACHE_SECONDS = 600;
+// /check 最近验证落盘节流：此前每次 check 写 device+tg 两次，
+// 是写额度主耗之一。12 小时才刷新一次且只写 tg 一条（面板读它），
+// 写失败也不锁已绑定用户（见 /check）。
+const LAST_SEEN_WRITE_SECONDS = 12 * 3600;
+// 查群正缓存 30 秒（仅 /check 路径）：挡重试风暴的重复
+// getChatMember+KV 读；退群主路靠 webhook 删绑定立即失效，
+// 注册/claim/面板发码不走缓存、实时查群。
+const MEMBER_CACHE_MS = 30 * 1000;
+const GROUP_ID_CACHE_MS = 10 * 60 * 1000;
+// isolate 内存缓存（按 KV 绑定对象隔离，单测多 env 不串）：
+// 群号/查群结果/Release 都不落 KV，不吃写额度。
+const groupIdCache = new WeakMap();
+const memberCache = new WeakMap();
+const releaseMemCache = new WeakMap();
 const INITDATA_MAX_AGE_SECONDS = 24 * 3600;
 const DEFAULT_PANEL_URL = 'https://tgauth.ystv.top/panel';
 const DEFAULT_GROUP_URL = 'https://t.me/+KcwQEM-7SqA0M2Rl'; // 鸿蒙群邀请链接
@@ -137,12 +154,20 @@ async function signCredential(env, payload) {
 // config:chat_id，鉴权查该群成员。未识别前不锁已绑定（放行），
 // env.CHAT_ID 仅作已识别值缺失时的旧兜底不启用——须先识别真群。
 async function groupChatId(env) {
-  return (await env.TG_AUTH.get('config:chat_id')) || null;
+  const hit = groupIdCache.get(env.TG_AUTH);
+  if (hit && Date.now() - hit.at < GROUP_ID_CACHE_MS) return hit.value;
+  const value = (await env.TG_AUTH.get('config:chat_id')) || null;
+  groupIdCache.set(env.TG_AUTH, { value, at: Date.now() });
+  return value;
 }
 
-async function checkMember(env, tgId, fetchImpl) {
+async function checkMember(env, tgId, fetchImpl, { cachePositive = false } = {}) {
   const chatId = await groupChatId(env);
   if (!chatId) return { ok: true, inGroup: true, status: 'undiscovered' };
+  if (cachePositive) {
+    const hit = memberCache.get(env.TG_AUTH)?.get(String(tgId));
+    if (hit && Date.now() - hit.at < MEMBER_CACHE_MS) return hit.value;
+  }
   const res = await tgApi(
     env,
     'getChatMember',
@@ -150,7 +175,13 @@ async function checkMember(env, tgId, fetchImpl) {
     fetchImpl,
   );
   if (!res.ok) return { ok: false, inGroup: false };
-  return { ok: true, inGroup: isInChat(res.result), status: res.result?.status };
+  const value = { ok: true, inGroup: isInChat(res.result), status: res.result?.status };
+  if (cachePositive && value.inGroup) {
+    let perKv = memberCache.get(env.TG_AUTH);
+    if (!perKv) { perKv = new Map(); memberCache.set(env.TG_AUTH, perKv); }
+    perKv.set(String(tgId), { value, at: Date.now() });
+  }
+  return value;
 }
 
 async function issueUnlock(env, deviceId, tgId, now) {
@@ -179,6 +210,13 @@ async function bindDevice(env, deviceId, tgId, now, deviceName = '') {
   const oldRaw = await env.TG_AUTH.get(`tg:${tgId}`);
   if (oldRaw) {
     const old = JSON.parse(oldRaw);
+    // 幂等重放（claim 超时重试/同设备重复验证）：绑定没变不重写
+    // KV，省写额度；设备名有更新才落盘。
+    if (old.device_id === deviceId &&
+        (!cleanDeviceName(deviceName) ||
+         old.device_name === cleanDeviceName(deviceName))) {
+      return;
+    }
     if (old.device_id !== deviceId) {
       await env.TG_AUTH.delete(`device:${old.device_id}`);
     }
@@ -207,10 +245,13 @@ async function boundRecord(env, tgId) {
 async function unbindTg(env, tgId) {
   const bound = await boundRecord(env, tgId);
   if (bound?.device_id) await env.TG_AUTH.delete(`device:${bound.device_id}`);
-  await env.TG_AUTH.delete(`tg:${tgId}`);
+  if (bound) await env.TG_AUTH.delete(`tg:${tgId}`);
   const regId = await env.TG_AUTH.get(`regof:${tgId}`);
-  if (regId) await env.TG_AUTH.delete(`reg:${regId}`);
-  await env.TG_AUTH.delete(`regof:${tgId}`);
+  if (regId) {
+    await env.TG_AUTH.delete(`reg:${regId}`);
+    await env.TG_AUTH.delete(`regof:${tgId}`);
+  }
+  memberCache.get(env.TG_AUTH)?.delete(String(tgId));
 }
 
 // 发注册 ID：先查鸿蒙群成员，在鸿蒙群内才发（无需关注频道）；每人同时只留一个有效 ID（旧的作废）。
@@ -323,13 +364,18 @@ export async function latestRelease(env, fetchImpl, now) {
     sha256_url: null,
     dynamic: false,
   };
-  let stale = null;
+  const mem = releaseMemCache.get(env.TG_AUTH);
+  if (mem && now() - mem.at < RELEASE_CACHE_SECONDS) return mem.data;
+  let stale = mem?.data ?? null;
   const cached = await env.TG_AUTH.get('cache:release');
   if (cached) {
     try {
       const rec = JSON.parse(cached);
       if (rec.data && rec.data.tag) stale = rec.data;
-      if (now() - rec.at < RELEASE_CACHE_SECONDS) return rec.data;
+      if (now() - rec.at < RELEASE_CACHE_SECONDS) {
+        releaseMemCache.set(env.TG_AUTH, rec);
+        return rec.data;
+      }
     } catch (_) {
       // 缓存坏了就现拉。
     }
@@ -370,11 +416,15 @@ export async function latestRelease(env, fetchImpl, now) {
       sha256_url: shaAsset?.browser_download_url ?? null,
       dynamic: true,
     };
-    await env.TG_AUTH.put(
-      'cache:release',
-      JSON.stringify({ at: now(), data }),
-      { expirationTtl: 86400 },
-    );
+    releaseMemCache.set(env.TG_AUTH, { at: now(), data });
+    // KV 缓存写失败（写额度满）不抛错：内存缓存+旧缓存够用。
+    try {
+      await env.TG_AUTH.put(
+        'cache:release',
+        JSON.stringify({ at: now(), data }),
+        { expirationTtl: 86400 },
+      );
+    } catch (_) {}
     return data;
   } catch (_) {
     return stale ?? fallback;
@@ -543,15 +593,37 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
     '点「打开鸿蒙视界面板」看绑定状态、站点大厅和最新版下载。');
 }
 
+// 额度满/存储异常兜底：KV 写超免费额度时 put 抛错，此前整接口
+// 500，壳重试+Telegram webhook 重投把请求/KV 读越打越多。
+// 改回 200 明示 quota_exceeded 止重试风暴；webhook 回 ok 止重投。
+// 鉴权不放行：失败仍是失败，只是不再用 500 制造风暴。
 export async function handleRequest(request, env, deps = {}) {
+  try {
+    return await handleRequestInner(request, env, deps);
+  } catch (_) {
+    const url = new URL(request.url);
+    if (url.pathname === '/bot') return json({ ok: true });
+    if (url.pathname === '/api/panel' || url.pathname === '/api/reg') {
+      return json({ ok: false, reason: 'quota_exceeded' });
+    }
+    return json({ in_group: false, reason: 'quota_exceeded' });
+  }
+}
+
+async function handleRequestInner(request, env, deps = {}) {
   const fetchImpl = deps.fetch ?? fetch;
   const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
   const url = new URL(request.url);
 
   if (request.method === 'GET') {
     if (url.pathname === '/panel') {
+      // 静态页短缓存省 Worker 请求；5 分钟内更新延迟可接受，
+      // 关掉面板重开即新版（此前旧页面问题是无缓存头也缓存）。
       return new Response(PANEL_HTML, {
-        headers: { 'content-type': 'text/html; charset=utf-8' },
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'public, max-age=300',
+        },
       });
     }
     if (url.pathname === '/api/ping') return json({ ok: true, ts: now() });
@@ -619,24 +691,33 @@ export async function handleRequest(request, env, deps = {}) {
     if (!raw) return json({ in_group: false, reason: 'unbound' });
     const rec = JSON.parse(raw);
     const tg_id = rec.tg_id;
-    // 查群不缓存：每次 /check 都实时 getChatMember，退群下一次
-    // 复查即判不在群并立即删绑定失效，不放行旧缓存。
-    const member = await checkMember(env, tg_id, fetchImpl);
+    // 查群正缓存 30 秒挡重试风暴；退群主路 webhook 删绑定后
+    // 本接口先回 unbound，缓存不放行已删绑定。
+    const member = await checkMember(env, tg_id, fetchImpl,
+      { cachePositive: true });
     if (!member.ok) return json({ in_group: false, reason: 'lookup_failed' });
     if (!member.inGroup) {
       await unbindTg(env, tg_id);
       return json({ in_group: false, reason: 'not_member', tg_id });
     }
-    // 最近验证时间+设备名刷新（面板显绑定设备用），绑定时间不动。
-    const seen = {
-      bound_at: rec.bound_at ?? now(),
-      last_seen: now(),
-      device_name: cleanDeviceName(body.device_name) || rec.device_name || '',
-    };
-    await env.TG_AUTH.put(`device:${body.device_id}`,
-      JSON.stringify({ tg_id, ...seen }));
-    await env.TG_AUTH.put(`tg:${tg_id}`,
-      JSON.stringify({ device_id: body.device_id, ...seen }));
+    // 最近验证刷新节流（省 KV 写）：12 小时内不落盘，只写面板读的
+    // tg 一条；设备名变了才顺带刷新。写失败（额度满）不锁人——
+    // 已绑定且在群照常下发凭证，last_seen 旧一点不影响鉴权。
+    try {
+      const tgRec = await boundRecord(env, tg_id);
+      const name = cleanDeviceName(body.device_name) ||
+        tgRec?.device_name || rec.device_name || '';
+      const lastSeen = tgRec?.last_seen ?? tgRec?.bound_at ?? rec.last_seen ?? 0;
+      if (tgRec && (now() - lastSeen >= LAST_SEEN_WRITE_SECONDS ||
+          name !== (tgRec.device_name || ''))) {
+        await env.TG_AUTH.put(`tg:${tg_id}`, JSON.stringify({
+          device_id: body.device_id,
+          bound_at: tgRec.bound_at ?? rec.bound_at ?? now(),
+          last_seen: now(),
+          device_name: name,
+        }));
+      }
+    } catch (_) {}
     return json(await issueUnlock(env, body.device_id, tg_id, now));
   }
 
@@ -731,7 +812,15 @@ export async function handleRequest(request, env, deps = {}) {
       body.my_chat_member?.chat?.id ??
       (body.message?.chat?.type !== 'private' ? body.message?.chat?.id : null);
     if (discovered) {
-      await env.TG_AUTH.put('config:chat_id', String(discovered));
+      // 群号没变不写 KV：此前群里每条消息都 put 一次 config，
+      // 是写额度爆掉的主因之一（免费版写仅 1000/日）。
+      if (String(discovered) !== String(knownChatId)) {
+        try {
+          await env.TG_AUTH.put('config:chat_id', String(discovered));
+          groupIdCache.set(env.TG_AUTH,
+            { value: String(discovered), at: Date.now() });
+        } catch (_) {}
+      }
       if (body.my_chat_member) return json({ ok: true, discovered });
     }
     const msg = body.message;
@@ -937,6 +1026,10 @@ export const PANEL_HTML = `<!DOCTYPE html>
       document.getElementById('reg-hint').textContent =
         '已自动注册：注册 ID 一次性、10 分钟有效，已自动复制，回软件「TG 鉴权」页粘贴点验证。';
       copyReg(true);
+    } else if (d.auto_reg && d.auto_reg.reason === 'quota_exceeded') {
+      document.getElementById('reg-id').textContent = '服务器额度满了';
+      document.getElementById('reg-hint').textContent =
+        '今日注册额度已满，明早 8 点恢复；已绑定的不受影响。';
     } else if (d.auto_reg && d.auto_reg.reason === 'not_member') {
       document.getElementById('reg-id').textContent = '不在鸿蒙群内';
       document.getElementById('reg-hint').textContent =
@@ -1003,6 +1096,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
         document.getElementById('reg-id').textContent =
           d.reason === 'not_member' ? '不在鸿蒙群内，进群再领'
           : d.reason === 'already_bound' ? '已绑定，不用重复注册'
+          : d.reason === 'quota_exceeded' ? '服务器额度满了，明早 8 点恢复'
           : '领取失败，稍后再试';
       }
     }).catch(function () {

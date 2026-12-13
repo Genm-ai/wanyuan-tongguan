@@ -376,15 +376,24 @@ test('一次性注册：已绑定不发码，换设备重绑二次确认后发�
   assert.ok(kb.some((b) => b.callback_data === 'reg_confirm'));
   assert.equal(await env.TG_AUTH.get('regof:42'), null);
 
-  // /check 刷新最近验证+设备名。
+  // /check 最近验证节流落盘（省 KV 写）：12 小时内不写，
+  // 过 12 小时才刷新 last_seen，绑定时间不动。
   const deps2 = { fetch: makeFetch({ sent }), now: () => 1_700_003_600 };
   await handleRequest(req('/check', {
     device_id: 'device-aaaaaaaaaaaaaaaa', device_name: 'HUAWEI ALN-AL00',
   }), env, deps2);
   const panel2 = await (await handleRequest(
     req('/api/panel', { initData }), env, deps2)).json();
-  assert.equal(panel2.device.last_seen, 1_700_003_600);
+  assert.equal(panel2.device.last_seen, 1_700_000_000);
   assert.equal(panel2.device.bound_at, 1_700_000_000);
+  const depsSeen = { fetch: makeFetch({ sent }),
+    now: () => 1_700_000_000 + 12 * 3600 };
+  await handleRequest(req('/check', {
+    device_id: 'device-aaaaaaaaaaaaaaaa', device_name: 'HUAWEI ALN-AL00',
+  }), env, depsSeen);
+  const panelSeen = await (await handleRequest(
+    req('/api/panel', { initData }), env, depsSeen)).json();
+  assert.equal(panelSeen.device.last_seen, 1_700_000_000 + 12 * 3600);
 
   // 二次确认重绑：发新码，旧绑定立即作废，旧设备 /check 回 unbound。
   const re = await (await handleRequest(
@@ -530,4 +539,48 @@ test('退群立即失效：chat_member/left 事件删绑定，check 不在群删
   assert.equal(chk2.reason, 'not_member');
   assert.equal(await env.TG_AUTH.get('tg:44'), null);
   assert.equal(await env.TG_AUTH.get('device:device-ffffffffffffffff'), null);
+});
+
+
+test('省额度：群消息不写群号、check 不写 KV、写满不锁已绑定', async () => {
+  const { env } = await makeEnv();
+  const deps = { fetch: makeFetch(), now: () => 1_700_000_000 };
+  let puts = 0;
+  const origPut = env.TG_AUTH.put.bind(env.TG_AUTH);
+  env.TG_AUTH.put = async (k, v, o) => { puts++; return origPut(k, v, o); };
+  // 群里普通消息：群号没变零 KV 写（此前每条消息写一次爆额度）。
+  await handleRequest(hook({ message: {
+    text: 'hi', from: { id: 7 },
+    chat: { id: -1004456248152, type: 'supergroup' },
+  } }), env, deps);
+  assert.equal(puts, 0);
+  // 已绑定 check：12 小时内零 KV 写，照常下发凭证。
+  env.TG_AUTH.map.set('device:device-qqqqqqqqqqqqqqqq',
+    JSON.stringify({ tg_id: 42, bound_at: 1_700_000_000,
+      last_seen: 1_700_000_000, device_name: 'HUAWEI X' }));
+  env.TG_AUTH.map.set('tg:42',
+    JSON.stringify({ device_id: 'device-qqqqqqqqqqqqqqqq',
+      bound_at: 1_700_000_000, last_seen: 1_700_000_000,
+      device_name: 'HUAWEI X' }));
+  const chk = await (await handleRequest(req('/check', {
+    device_id: 'device-qqqqqqqqqqqqqqqq', device_name: 'HUAWEI X',
+  }), env, deps)).json();
+  assert.equal(chk.in_group, true);
+  assert.equal(puts, 0);
+  // KV 写额度满（put 抛错）：check 仍解锁不锁人；
+  // claim 回 200 quota_exceeded 止壳重试风暴，不抛 500。
+  env.TG_AUTH.put = async () => { throw new Error('KV put limit exceeded'); };
+  const depsLater = { fetch: makeFetch(),
+    now: () => 1_700_000_000 + 13 * 3600 };
+  const chk2 = await (await handleRequest(req('/check', {
+    device_id: 'device-qqqqqqqqqqqqqqqq', device_name: 'HUAWEI X',
+  }), env, depsLater)).json();
+  assert.equal(chk2.in_group, true);
+  env.TG_AUTH.map.set('reg:ABCDEFGHJK',
+    JSON.stringify({ tg_id: 43, exp: 1_700_000_600 }));
+  const claimRes = await handleRequest(req('/bind/claim', {
+    device_id: 'device-rrrrrrrrrrrrrrrr', reg_id: 'ABCDEFGHJK',
+  }), env, deps);
+  assert.equal(claimRes.status, 200);
+  assert.equal((await claimRes.json()).reason, 'quota_exceeded');
 });

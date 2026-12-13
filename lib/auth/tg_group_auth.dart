@@ -87,6 +87,7 @@ class TgGroupAuth {
   static const _kCredential = 'tg_auth_credential_v1';
   static const _kSourceKey = 'tg_auth_source_key_v1';
   static const _kTgId = 'tg_auth_tg_id_v1';
+  static const _kLastOnlineCheck = 'tg_auth_last_online_check_v1';
 
   // 倒计时与运行时复查
   void Function()? _onExpire;
@@ -95,6 +96,7 @@ class TgGroupAuth {
   DateTime? _deadline;
   Timer? _watchdogTimer;
   DateTime? _nextOnlineRecheck;
+  Future<TgAuthState>? _checkInFlight;
   final Random _rnd = Random.secure();
 
   /// 解锁后回调（主批接内置源重装载）；每次进入 unlocked 触发。
@@ -128,6 +130,7 @@ class TgGroupAuth {
     _sourceKey = null;
     _credentialRaw = null;
     _nextOnlineRecheck = null;
+    _checkInFlight = null;
     debugPostOverride = null;
     debugPublicKeyJwkOverride = null;
     _debugEnforcedOverride = null;
@@ -299,6 +302,7 @@ class TgGroupAuth {
       'expired_reg' => (ok: false, message: '注册 ID 已过期（10 分钟有效），私聊机器人重新要一个'),
       'not_member' => (ok: false, message: '不在鸿蒙群内，进鸿蒙群后再重新要注册 ID（无需关注频道）'),
       'lookup_failed' => (ok: false, message: '服务器查不到在群状态，稍后重试'),
+      'quota_exceeded' => (ok: false, message: '服务器今日额度满了，明早 8 点恢复后再验证（已绑定的不受影响）'),
       _ => (ok: false, message: '验证失败，重新要一个注册 ID 再试'),
     };
   }
@@ -316,7 +320,11 @@ class TgGroupAuth {
     final cachedOk = await _loadCachedCredential(prefs);
     if (cachedOk) {
       _setState(TgAuthState.unlocked);
-      unawaited(checkNow());
+      // 省额度：20 分钟内刚联网复查过，启动不重复打 /check
+      // （凭证 24h 有效，运行时随机复查 20~50 分钟照常）。
+      final lastCheck = prefs.getInt(_kLastOnlineCheck) ?? 0;
+      final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      if (nowSec - lastCheck >= 20 * 60) unawaited(checkNow());
     } else {
       _setState(_tgId == null ? TgAuthState.unbound : TgAuthState.locked);
       await checkNow();
@@ -370,13 +378,28 @@ class TgGroupAuth {
   /// 联网查在鸿蒙群。成功下发新凭证+密钥落缓存并解锁（取消倒计时）；
   /// 服务器明确说不在鸿蒙群/未绑定立即锁并清缓存；联网失败时只有
   /// 缓存凭证仍有效才保持解锁，否则保持未验证（倒计时继续）。
-  Future<TgAuthState> checkNow() async {
+  Future<TgAuthState> checkNow() {
+    // 单飞：启动/运行时多点/定时复查并发只打一次 /check，省额度。
+    final inFlight = _checkInFlight;
+    if (inFlight != null) return inFlight;
+    final future = _checkNowInner().whenComplete(() {
+      _checkInFlight = null;
+    });
+    _checkInFlight = future;
+    return future;
+  }
+
+  Future<TgAuthState> _checkNowInner() async {
     if (!enforced) return state.value;
     final res = await _post('/check', {
       'device_id': await deviceId(),
       if ((await deviceName()).isNotEmpty) 'device_name': await deviceName(),
     });
-    if (res == null) {
+    // 联网失败/服务器额度满/查群失败：不锁已有有效凭证（额度满
+    // 不是退群），凭证过期才掉锁定。
+    if (res == null ||
+        res['reason'] == 'quota_exceeded' ||
+        res['reason'] == 'lookup_failed') {
       if (state.value == TgAuthState.unlocked && !_credentialStillValid()) {
         _setState(_tgId == null ? TgAuthState.unbound : TgAuthState.locked);
       }
@@ -415,6 +438,10 @@ class TgGroupAuth {
     await prefs.setString(_kCredential, cred);
     await prefs.setString(_kSourceKey, keyB64);
     if (_tgId!.isNotEmpty) await prefs.setString(_kTgId, _tgId!);
+    await prefs.setInt(
+      _kLastOnlineCheck,
+      DateTime.now().millisecondsSinceEpoch ~/ 1000,
+    );
     _nextOnlineRecheck = DateTime.now().add(
       Duration(minutes: 20 + _rnd.nextInt(31)),
     );
