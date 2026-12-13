@@ -1086,6 +1086,14 @@ export const PANEL_HTML = `<!DOCTYPE html>
   var tg = window.Telegram && window.Telegram.WebApp;
   if (tg) { tg.ready(); tg.expand(); }
   var initData = tg ? tg.initData : '';
+  if (!initData) {
+    // 兜底：telegram-web-app.js 没加载到/时机不对时，initData 在
+    // location.hash 的 tgWebAppData 里，自己解析，别卡「自动检测中」。
+    try {
+      var hp = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+      initData = hp.get('tgWebAppData') || '';
+    } catch (e) { initData = ''; }
+  }
   var regId = '';
   // 软件「一键自动注册」用 ?startapp=dev_<deviceId> 打开本面板，这里
   // 解析出来随请求一起发：Worker 直接绑 device <-> tg，用户不用复制
@@ -1132,7 +1140,14 @@ export const PANEL_HTML = `<!DOCTYPE html>
   }
   post('/api/panel', { initData: initData, device_id: deviceId }).then(function (d) {
     if (!d.ok) {
-      document.getElementById('u-name').textContent = '请从机器人面板打开';
+      document.getElementById('u-name').textContent = '没拿到 TG 身份';
+      document.getElementById('reg-id').textContent = '自动检测失败';
+      document.getElementById('reg-hint').textContent =
+        '这种打开方式没带身份：关掉本页，从机器人聊天底部菜单按钮「鸿蒙视界面板」打开，或点群里「直接注册」。';
+      var cb = document.getElementById('claim-btn');
+      cb.textContent = '重新检测';
+      cb.onclick = function () { window.location.reload(); };
+      cb.classList.remove('hide');
       return;
     }
     document.getElementById('u-name').textContent =
@@ -1208,6 +1223,14 @@ export const PANEL_HTML = `<!DOCTYPE html>
     ping();
   }).catch(function () {
     document.getElementById('api-state').textContent = '连不上';
+    document.getElementById('u-name').textContent = '检测超时';
+    document.getElementById('reg-id').textContent = '自动检测超时';
+    document.getElementById('reg-hint').textContent =
+      '连不上鉴权服务器（梯子/网络问题），确认网络后点「重新检测」。';
+    var cb = document.getElementById('claim-btn');
+    cb.textContent = '重新检测';
+    cb.onclick = function () { window.location.reload(); };
+    cb.classList.remove('hide');
   });
   function confirmRebind() {
     var msg = '换设备重新绑定？发新注册 ID 的同时，旧设备绑定作废、旧凭证不能再续期。';
