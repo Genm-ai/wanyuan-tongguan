@@ -1,0 +1,1490 @@
+// TG 鉴权 Worker（2026-12-12 定版；12-13 用户令：查群号即可，无需关注频道）。
+//
+// 唯一鉴权：原签名鉴权链（仓库 feed.txt → CF hmauth → 24h 缓存）
+// 已整项移除。流程：用户私聊机器人要一次性注册 ID（在鸿蒙群内才发，无需关注频道）
+// → 回软件填 ID → 本 Worker 校验绑定 device ↔ tg → 下发签名凭证
+// + 内置源密钥。未验证软件 2 分钟退出（壳侧），退群拿不到续期。
+//
+// 机器人面板：按钮面板（/start 欢迎语+内联按钮）与 Mini App
+// 网页面板（GET /panel，鸿蒙视界面板）并存——按钮管要注册 ID/
+// 查状态/说明，Mini App 管我的绑定/站点大厅/软件下载三页签，
+// 菜单按钮打开面板（setChatMenuButton 部署侧执行，见 README）。
+//
+// 密钥只放 Worker secret，绝不进仓、绝不进包：
+//   BOT_TOKEN / SOURCE_KEY / SIGNING_KEY_JWK / WEBHOOK_SECRET
+//
+// 接口：
+//   POST /bind/claim {device_id, reg_id} → {in_group, credential?, source_key?}
+//   POST /check      {device_id}         → {in_group, credential?, source_key?}
+//   POST /bot        Telegram webhook（secret 头校验；消息+callback_query）
+//   GET  /panel      Mini App 面板页（鸿蒙视界面板）
+//   POST /api/panel  {initData}          → 面板数据（initData HMAC 验签）
+//   POST /api/reg    {initData}          → 面板内要注册 ID
+//   GET  /api/ping                       → 线路测速探针
+// 旧 /bind/start 发码 + /bind/poll 轮询已下线（壳侧同步改注册 ID）。
+//
+// 存储：KV 命名空间 TG_AUTH。
+//   reg:<ID>       → {tg_id, exp}       一次性注册 ID、10 分钟
+//   regof:<tg_id>  → <ID>               每人同时只留一个有效注册 ID
+//   device:<id>    → {tg_id, bound_at, last_seen, device_name}
+//   tg:<tg_id>     → {device_id, bound_at, last_seen, device_name}
+//                    一号一设备；已绑定再要注册 ID 须走换设备重绑
+//                    （二次确认），发码即作废旧绑定，旧凭证不能续期
+//   cache:release  → 最新 Release 缓存（10 分钟，防 GitHub 限流）
+
+const REG_TTL_SECONDS = 600;
+// KV 多留 1 小时：过期码能明示 expired、已用码能幂等回放/明示 used，
+// 不再和不存在的码混成 invalid（群反馈填了无效分不清原因）。
+const REG_KV_TTL_SECONDS = REG_TTL_SECONDS + 3600;
+const CREDENTIAL_TTL_SECONDS = 24 * 3600;
+// 省额度（2026-12-13 KV 写满定根：免费版 KV 写 1000/日先满，
+// Workers 请求/KV 读远未满）：Release 缓存 60 秒一写满流量下
+// 1440 写/日自己就能爆，拉长到 10 分钟（≤144 写/日）+ 内存缓存。
+const RELEASE_CACHE_SECONDS = 600;
+// /check 最近验证落盘节流：此前每次 check 写 device+tg 两次，
+// 是写额度主耗之一。12 小时才刷新一次且只写 tg 一条（面板读它），
+// 写失败也不锁已绑定用户（见 /check）。
+const LAST_SEEN_WRITE_SECONDS = 12 * 3600;
+// 查群正缓存 30 秒（仅 /check 路径）：挡重试风暴的重复
+// getChatMember+KV 读；退群主路靠 webhook 删绑定立即失效，
+// 注册/claim/面板发码不走缓存、实时查群。
+const MEMBER_CACHE_MS = 30 * 1000;
+const GROUP_ID_CACHE_MS = 10 * 60 * 1000;
+// isolate 内存缓存（按 KV 绑定对象隔离，单测多 env 不串）：
+// 群号/查群结果/Release 都不落 KV，不吃写额度。
+const groupIdCache = new WeakMap();
+const memberCache = new WeakMap();
+const releaseMemCache = new WeakMap();
+const INITDATA_MAX_AGE_SECONDS = 24 * 3600;
+const DEFAULT_PANEL_URL = 'https://tgauth.ystv.top/panel';
+const DEFAULT_GROUP_URL = 'https://t.me/+KcwQEM-7SqA0M2Rl'; // 鸿蒙群邀请链接
+const DEFAULT_RELEASE_REPO = 'hoyittvggfh45/wanyuan-tongguan';
+
+// 2026-12-13（用户报「领取失败，稍后再试」）：CF KV 有每日写入额度，
+// 额度满/瞬时抖动时 put 会抛错——以前一路抛到 handleRequest 外面变成
+// 500，面板只能显示「领取失败」。改成写失败不炸、由调用处决定降级：
+// 凭证下发、check 续期这类写不是为了结果正确性（读到的旧记录照样能
+// 签凭证），写失败绝不该让用户用不了。
+async function safePut(env, key, value, opts) {
+  try {
+    await env.TG_AUTH.put(key, value, opts);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function safeDelete(env, key) {
+  try {
+    await env.TG_AUTH.delete(key);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// /check 的 last_seen 刷新节流：软件每隔几分钟就 /check 一次，原来每次
+// 写两条 KV，一天下来光刷新就能把免费额度写满。半小时内不重复写，
+// 凭证照发（24h 有效，不靠 last_seen）。
+const CHECK_TOUCH_SECONDS = 30 * 60;
+
+function json(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  });
+}
+
+function b64url(bytes) {
+  let s = '';
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function randomRegId() {
+  // 10 位大写字母+数字，去掉易混字符；一次性、10 分钟过期。
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  const buf = new Uint8Array(10);
+  crypto.getRandomValues(buf);
+  return [...buf].map((b) => alphabet[b % alphabet.length]).join('');
+}
+
+function validDeviceId(id) {
+  return typeof id === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(id);
+}
+
+function normalizeRegId(id) {
+  return typeof id === 'string' ? id.trim().toUpperCase().replace(/[\s-]/g, '') : '';
+}
+
+// getChatMember 状态判定：群与频道同口径。
+// creator/administrator/member 在；restricted 看 is_member；
+// left/kicked 不在。频道订阅者 status=member，同样适用。
+export function isInChat(member) {
+  if (!member || typeof member.status !== 'string') return false;
+  switch (member.status) {
+    case 'creator':
+    case 'administrator':
+    case 'member':
+      return true;
+    case 'restricted':
+      return member.is_member === true;
+    default:
+      return false;
+  }
+}
+
+async function tgApi(env, method, payload, fetchImpl) {
+  const res = await fetchImpl(
+    `https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+  return res.json();
+}
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function sourceKeyFingerprint(env) {
+  const raw = Uint8Array.from(atob(env.SOURCE_KEY), (c) => c.charCodeAt(0));
+  const digest = await crypto.subtle.digest('SHA-256', raw);
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+    .slice(0, 16);
+}
+
+async function signCredential(env, payload) {
+  const key = await crypto.subtle.importKey(
+    'jwk',
+    JSON.parse(env.SIGNING_KEY_JWK),
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['sign'],
+  );
+  const body = b64url(new TextEncoder().encode(JSON.stringify(payload)));
+  const sig = await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    key,
+    new TextEncoder().encode(body),
+  );
+  return `${body}.${b64url(new Uint8Array(sig))}`;
+}
+
+// 鸿蒙群号：用户不知群号、只有邀请链接。机器人被拉进鸿蒙群后
+// webhook（my_chat_member/群消息）自动识别 chat_id 存 KV
+// config:chat_id，鉴权查该群成员。未识别前不锁已绑定（放行），
+// env.CHAT_ID 仅作已识别值缺失时的旧兜底不启用——须先识别真群。
+async function groupChatId(env) {
+  const hit = groupIdCache.get(env.TG_AUTH);
+  if (hit && Date.now() - hit.at < GROUP_ID_CACHE_MS) return hit.value;
+  const value = (await env.TG_AUTH.get('config:chat_id')) || null;
+  groupIdCache.set(env.TG_AUTH, { value, at: Date.now() });
+  return value;
+}
+
+async function checkMember(env, tgId, fetchImpl, { cachePositive = false } = {}) {
+  const chatId = await groupChatId(env);
+  if (!chatId) return { ok: true, inGroup: true, status: 'undiscovered' };
+  if (cachePositive) {
+    const hit = memberCache.get(env.TG_AUTH)?.get(String(tgId));
+    if (hit && Date.now() - hit.at < MEMBER_CACHE_MS) return hit.value;
+  }
+  // TG API 偶发抖动/限流会让整次鉴权报 lookup_failed（用户看到「领取
+  // 失败，稍后再试」）。查群成员是幂等只读，失败立刻重试一次即可，
+  // 别让一次 5xx 把用户挡在门外。
+  let res = await tgApi(
+    env,
+    'getChatMember',
+    { chat_id: chatId, user_id: tgId },
+    fetchImpl,
+  );
+  if (!res.ok) {
+    res = await tgApi(
+      env,
+      'getChatMember',
+      { chat_id: chatId, user_id: tgId },
+      fetchImpl,
+    );
+  }
+  if (!res.ok) return { ok: false, inGroup: false };
+  const value = { ok: true, inGroup: isInChat(res.result), status: res.result?.status };
+  if (cachePositive && value.inGroup) {
+    let perKv = memberCache.get(env.TG_AUTH);
+    if (!perKv) { perKv = new Map(); memberCache.set(env.TG_AUTH, perKv); }
+    perKv.set(String(tgId), { value, at: Date.now() });
+  }
+  return value;
+}
+
+async function issueUnlock(env, deviceId, tgId, now) {
+  const exp = now() + CREDENTIAL_TTL_SECONDS;
+  const credential = await signCredential(env, {
+    tg_id: tgId,
+    device_id: deviceId,
+    exp,
+    key_fp: await sourceKeyFingerprint(env),
+  });
+  return {
+    in_group: true,
+    tg_id: tgId,
+    credential,
+    source_key: env.SOURCE_KEY,
+    expires_at: exp,
+  };
+}
+
+function cleanDeviceName(name) {
+  return typeof name === 'string' ? name.trim().slice(0, 80) : '';
+}
+
+async function bindDevice(env, deviceId, tgId, now, deviceName = '') {
+  // 一号一设备防共享：该号旧绑定的设备记录清掉，新绑顶旧绑。
+  const oldRaw = await env.TG_AUTH.get(`tg:${tgId}`);
+  if (oldRaw) {
+    const old = JSON.parse(oldRaw);
+    // 幂等重放（claim 超时重试/同设备重复验证）：绑定没变不重写
+    // KV，省写额度；设备名有更新才落盘。
+    if (old.device_id === deviceId &&
+        (!cleanDeviceName(deviceName) ||
+         old.device_name === cleanDeviceName(deviceName))) {
+      return true; // 幂等重放：本来就已经绑好，算写成功
+    }
+    if (old.device_id !== deviceId) {
+      await safeDelete(env, `device:${old.device_id}`);
+    }
+  }
+  const boundAt = now();
+  const name = cleanDeviceName(deviceName);
+  // 两条记录缺一条都绑不成，所以这里必须都写成功才算成功；额度满时返回
+  // false，由调用处回 busy（面板提示稍等），而不是抛 500 变「领取失败」。
+  const okDevice = await safePut(
+    env,
+    `device:${deviceId}`,
+    JSON.stringify({ tg_id: tgId, bound_at: boundAt, last_seen: boundAt, device_name: name }),
+  );
+  const okTg = await safePut(
+    env,
+    `tg:${tgId}`,
+    JSON.stringify({ device_id: deviceId, bound_at: boundAt, last_seen: boundAt, device_name: name }),
+  );
+  return okDevice && okTg;
+}
+
+/// 2026-12-13 用户令「机器人注册自动注册」：面板从 Mini App 的
+/// startapp 参数带上本机 device_id（壳子点「一键自动注册」时拼
+/// `?startapp=dev_<deviceId>`），面板一打开就把 device <-> tg 绑好，
+/// 用户不用复制注册 ID、不用回软件粘贴——壳子那边 3 秒轮一次 /check，
+/// 绑上就自动解锁。
+/// 返回 {ok:true, already} / {error:'not_member'|'already_bound'|'lookup_failed'|'busy'}。
+async function autoBindByDevice(env, tgId, deviceId, now, fetchImpl, {
+  rebind = false,
+  deviceName = '',
+  member: prefetchedMember = null,
+} = {}) {
+  if (!validDeviceId(deviceId)) return { error: 'bad_device' };
+  const member = prefetchedMember ?? await checkMember(env, tgId, fetchImpl);
+  if (!member.ok) return { error: 'lookup_failed' };
+  if (!member.inGroup) return { error: 'not_member' };
+  const bound = await boundRecord(env, tgId);
+  if (bound) {
+    if (bound.device_id === deviceId) return { ok: true, already: true };
+    if (!rebind) return { error: 'already_bound' };
+    await safeDelete(env, `device:${bound.device_id}`);
+    await safeDelete(env, `tg:${tgId}`);
+  }
+  const wrote = await bindDevice(env, deviceId, tgId, now, deviceName);
+  if (!wrote) return { error: 'busy' };
+  return { ok: true, already: false };
+}
+
+// 已绑定记录（无则 null）。面板显设备信息、重绑门都走它。
+async function boundRecord(env, tgId) {
+  const raw = await env.TG_AUTH.get(`tg:${tgId}`);
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch (_) { return null; }
+}
+
+// 退群立即失效：删绑定+设备记录+未用注册 ID，凭证不能再续期，
+// 壳下次复查 /check 回 unbound/not_member 立即锁死。
+async function unbindTg(env, tgId) {
+  const bound = await boundRecord(env, tgId);
+  if (bound?.device_id) await env.TG_AUTH.delete(`device:${bound.device_id}`);
+  if (bound) await env.TG_AUTH.delete(`tg:${tgId}`);
+  const regId = await env.TG_AUTH.get(`regof:${tgId}`);
+  if (regId) {
+    await env.TG_AUTH.delete(`reg:${regId}`);
+    await env.TG_AUTH.delete(`regof:${tgId}`);
+  }
+  memberCache.get(env.TG_AUTH)?.delete(String(tgId));
+}
+
+// 发注册 ID：先查鸿蒙群成员，在鸿蒙群内才发（无需关注频道）；每人同时只留一个有效 ID（旧的作废）。
+// 一次性注册：已绑定默认不发（already_bound），只有换设备重绑
+// （rebind=true，面板/机器人二次确认后）才发，且发码即作废旧绑定
+// ——旧设备凭证不能再续期，/check 回 unbound。
+async function issueRegId(env, tgId, fetchImpl, now,
+  { rebind = false, reuse = false, member: prefetched = null } = {}) {
+  const member = prefetched ?? await checkMember(env, tgId, fetchImpl);
+  if (!member.ok) return { error: 'lookup_failed' };
+  if (!member.inGroup) return { error: 'not_member' };
+  const bound = await boundRecord(env, tgId);
+  if (bound && !rebind) return { error: 'already_bound' };
+  if (bound && rebind) {
+    if (bound.device_id) await env.TG_AUTH.delete(`device:${bound.device_id}`);
+    await env.TG_AUTH.delete(`tg:${tgId}`);
+  }
+  const oldId = await env.TG_AUTH.get(`regof:${tgId}`);
+  // 面板自动发码：已有未过期码直接复用同一串，重开面板不作废
+  // 用户正在软件里填的码；手动领取/重绑仍发新码作废旧码。
+  if (reuse && oldId) {
+    const raw = await env.TG_AUTH.get(`reg:${oldId}`);
+    if (raw) {
+      try {
+        const rec = JSON.parse(raw);
+        if (rec.tg_id === tgId && rec.exp > now()) {
+          return { regId: oldId, expiresIn: rec.exp - now(), rebound: false };
+        }
+      } catch (_) {}
+    }
+  }
+  if (oldId) await env.TG_AUTH.delete(`reg:${oldId}`);
+  const regId = randomRegId();
+  await env.TG_AUTH.put(
+    `reg:${regId}`,
+    JSON.stringify({ tg_id: tgId, exp: now() + REG_TTL_SECONDS }),
+    { expirationTtl: REG_KV_TTL_SECONDS },
+  );
+  await env.TG_AUTH.put(`regof:${tgId}`, regId, {
+    expirationTtl: REG_KV_TTL_SECONDS,
+  });
+  return { regId, expiresIn: REG_TTL_SECONDS, rebound: Boolean(bound && rebind) };
+}
+
+// ---------------------------------------------------------------------------
+// Mini App initData 验签（Telegram 官方算法，BOT_TOKEN 只在 secret）
+// ---------------------------------------------------------------------------
+
+async function hmacSha256(keyBytes, text) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    keyBytes,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(text));
+  return new Uint8Array(sig);
+}
+
+function hex(bytes) {
+  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/// 验 initData：secret = HMAC("WebAppData", BOT_TOKEN)，
+/// hash = HMAC(secret, 排序后的 k=v\n 串)。通过回 user 对象，
+/// 伪造/过期回 null。
+/// 2026-12-13 深定根：新版客户端 initData 带 Ed25519 `signature`
+/// 字段，官方 data-check-string 须同时排除 hash 与 signature；
+/// 此前只排 hash，带 signature 的客户端验签恒失败、面板恒显
+/// 「没拿到 TG 身份」（initData 明明有）。一并回细分原因供面板
+/// 诊断显因（empty/no_hash/bad_signature/expired/no_user），
+/// 分清「真没带身份」与「带了但验不过」。
+export async function verifyInitDataDetailed(initData, botToken, nowSeconds) {
+  if (typeof initData !== 'string' || !initData) {
+    return { user: null, reason: 'empty' };
+  }
+  const params = new URLSearchParams(initData);
+  const hash = params.get('hash');
+  if (!hash) return { user: null, reason: 'no_hash' };
+  const pairs = [];
+  for (const [k, v] of params.entries()) {
+    if (k !== 'hash' && k !== 'signature') pairs.push(`${k}=${v}`);
+  }
+  pairs.sort();
+  const secret = await hmacSha256(
+    new TextEncoder().encode('WebAppData'),
+    botToken,
+  );
+  const expected = hex(await hmacSha256(secret, pairs.join('\n')));
+  if (expected !== hash.toLowerCase()) {
+    return { user: null, reason: 'bad_signature' };
+  }
+  const authDate = Number(params.get('auth_date') ?? 0);
+  if (!authDate || nowSeconds - authDate > INITDATA_MAX_AGE_SECONDS) {
+    return { user: null, reason: 'expired' };
+  }
+  try {
+    const user = JSON.parse(params.get('user') ?? 'null');
+    if (!user || typeof user.id !== 'number') {
+      return { user: null, reason: 'no_user' };
+    }
+    return { user, reason: null };
+  } catch (_) {
+    return { user: null, reason: 'no_user' };
+  }
+}
+
+export async function verifyInitData(initData, botToken, nowSeconds) {
+  return (await verifyInitDataDetailed(initData, botToken, nowSeconds)).user;
+}
+
+// ---------------------------------------------------------------------------
+// 最新 Release（动态读 GitHub，KV 缓存防限流，不写死版本）
+// 以后每版发布面板自动最新，用户在面板软件下载页签找下载。
+// ---------------------------------------------------------------------------
+
+export async function latestRelease(env, fetchImpl, now) {
+  const repo = env.RELEASE_REPO || DEFAULT_RELEASE_REPO;
+  const fallback = {
+    repo,
+    tag: null,
+    name: null,
+    published_at: null,
+    page_url: `https://github.com/${repo}/releases/latest`,
+    apk: null,
+    sha256: null,
+    sha256_url: null,
+    dynamic: false,
+  };
+  const mem = releaseMemCache.get(env.TG_AUTH);
+  if (mem && now() - mem.at < RELEASE_CACHE_SECONDS) return mem.data;
+  let stale = mem?.data ?? null;
+  const cached = await env.TG_AUTH.get('cache:release');
+  if (cached) {
+    try {
+      const rec = JSON.parse(cached);
+      if (rec.data && rec.data.tag) stale = rec.data;
+      if (now() - rec.at < RELEASE_CACHE_SECONDS) {
+        releaseMemCache.set(env.TG_AUTH, rec);
+        return rec.data;
+      }
+    } catch (_) {
+      // 缓存坏了就现拉。
+    }
+  }
+  try {
+    const res = await fetchImpl(
+      `https://api.github.com/repos/${repo}/releases/latest`,
+      {
+        headers: {
+          'user-agent': 'hongmeng-tg-auth-worker',
+          accept: 'application/vnd.github+json',
+        },
+      },
+    );
+    if (res.status !== 200) return stale ?? fallback; // GitHub 限流/抽风先显旧缓存，不显读取失败
+    const rel = await res.json();
+    const assets = Array.isArray(rel.assets) ? rel.assets : [];
+    const apk = assets.find((a) => /\.apk$/i.test(a.name ?? ''));
+    const shaAsset = assets.find((a) => /\.sha256$/i.test(a.name ?? ''));
+    const data = {
+      repo,
+      tag: rel.tag_name ?? null,
+      name: rel.name ?? null,
+      published_at: rel.published_at ?? null,
+      page_url: rel.html_url ?? fallback.page_url,
+      apk: apk
+        ? {
+            name: apk.name,
+            url: apk.browser_download_url,
+            size: apk.size ?? null,
+          }
+        : null,
+      // GitHub 资产 digest（sha256:…）与 .sha256 附件二选一同显。
+      sha256:
+        typeof apk?.digest === 'string' && apk.digest.startsWith('sha256:')
+          ? apk.digest.slice('sha256:'.length)
+          : null,
+      sha256_url: shaAsset?.browser_download_url ?? null,
+      dynamic: true,
+    };
+    releaseMemCache.set(env.TG_AUTH, { at: now(), data });
+    // KV 缓存写失败（写额度满）不抛错：内存缓存+旧缓存够用。
+    try {
+      await env.TG_AUTH.put(
+        'cache:release',
+        JSON.stringify({ at: now(), data }),
+        { expirationTtl: 86400 },
+      );
+    } catch (_) {}
+    return data;
+  } catch (_) {
+    return stale ?? fallback;
+  }
+}
+
+// 站点大厅口径：env.SITES_JSON 可覆盖（[{name,desc,url?}]），
+// 未配时给壳内分区清单（不编造站址），接口状态/线路测速面板实测。
+function siteHall(env) {
+  if (env.SITES_JSON) {
+    try {
+      const parsed = JSON.parse(env.SITES_JSON);
+      if (Array.isArray(parsed)) return parsed;
+    } catch (_) {
+      // 配置坏了退回默认清单。
+    }
+  }
+  return [
+    { name: '影视区', desc: '内置影视站点，验证通过后在软件内打开' },
+    { name: '短剧区', desc: '短剧与成人短剧档' },
+    { name: '直播区', desc: '直播源安装后在软件内观看' },
+    { name: '演员库', desc: '导入数据库后解锁女优库与影片榜' },
+    { name: '插件市场', desc: '站点合集与插件在软件市场内安装' },
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// 机器人按钮面板
+// ---------------------------------------------------------------------------
+
+function panelKeyboard(env) {
+  const panelUrl = env.PANEL_URL || DEFAULT_PANEL_URL;
+  const rows = [
+    [
+      { text: '直接注册', callback_data: 'reg' },
+      { text: '查绑定状态', callback_data: 'status' },
+    ],
+    [{ text: '打开鸿蒙视界面板', web_app: { url: panelUrl } }],
+    [{ text: '使用说明', callback_data: 'help' }],
+  ];
+  rows[2].push({ text: '进鸿蒙群', url: env.CHANNEL_URL || DEFAULT_GROUP_URL });
+  return { inline_keyboard: rows };
+}
+
+const HELP_TEXT =
+  '使用说明：\n' +
+  '1. 在鸿蒙群内即可，无需关注频道；\n' +
+  '2. 点「直接注册」，在鸿蒙群内直接发一串一次性注册 ID（10 分钟有效），不在群不发码、先点「进鸿蒙群」；\n' +
+  '3. 回软件「TG 鉴权」页把注册 ID 填好点验证；\n' +
+  '4. 验证通过正常使用；没验证软件 2 分钟后自动退出。\n' +
+  '面板里还能看绑定状态、站点大厅和最新版软件下载。';
+
+async function botReply(env, fetchImpl, chatId, text, withPanel = true) {
+  const payload = { chat_id: chatId, text };
+  if (withPanel) payload.reply_markup = panelKeyboard(env);
+  return tgApi(env, 'sendMessage', payload, fetchImpl);
+}
+
+/// 备选注册路（2026-12-13 用户新号面板恒没身份）：不依赖 Mini App
+/// initData，机器人私聊直接查鸿蒙群成员发注册 ID。/start、/start
+/// panel、/start dev_、私聊任意消息、群里点「直接注册」全走这里，
+/// 面板只作展示/下载。未过期码复用同一串省 KV 写；额度满明示
+/// 明早 8 点恢复，不再静默/假装忙。
+async function directRegReply(env, fetchImpl, now, tgId, { rebind = false } = {}) {
+  let issued;
+  try {
+    issued = await issueRegId(env, tgId, fetchImpl, now,
+      { rebind, reuse: !rebind });
+  } catch (_) {
+    return {
+      kind: 'quota',
+      text: '服务器今日注册额度满了，明早 8 点恢复后再发 /start 领取。\n' +
+        '已绑定的设备不受影响，照常使用。',
+    };
+  }
+  if (issued.error === 'already_bound') {
+    const bound = await boundRecord(env, tgId);
+    const dev = bound?.device_name || '已绑定设备';
+    return {
+      kind: 'already_bound',
+      text: `你已经绑定了（${dev}），注册是一次性的，不用重复注册。\n` +
+        '换手机/重装要换设备重新绑定：点下面确认后发新注册 ID，' +
+        '同时旧设备绑定作废、旧凭证不能再续期。',
+      reply_markup: { inline_keyboard: [[
+        { text: '换设备重新绑定', callback_data: 'reg_confirm' },
+        { text: '不用了', callback_data: 'reg_cancel' },
+      ]] },
+    };
+  }
+  if (issued.error === 'not_member') {
+    return {
+      kind: 'not_member',
+      text: '你还不在鸿蒙群里，先点「进鸿蒙群」进群，再发 /start 直接领取注册 ID（无需关注频道）。',
+    };
+  }
+  if (issued.error) {
+    return { kind: 'lookup_failed', text: '暂时查不到鸿蒙群状态，稍后再发 /start 试。' };
+  }
+  const mins = Math.max(1, Math.ceil((issued.expiresIn ?? REG_TTL_SECONDS) / 60));
+  return {
+    kind: 'issued',
+    regId: issued.regId,
+    text: `你的注册 ID：${issued.regId}\n` +
+      `${mins} 分钟内有效、只能用一次。回软件「TG 鉴权」页填好点验证。` +
+      (issued.rebound ? '\n旧设备绑定已作废。' : ''),
+  };
+}
+
+async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
+  // 群里点按钮：注册 ID 等个人信息一律私发本人，绝不发群里防抢用；
+  // 群里只回一句去私聊看的提示（不带码）。
+  const originChat = chatId;
+  const fromGroup = String(chatId) !== String(tgId);
+  if (fromGroup) chatId = tgId;
+  if (action === 'reg' || action === 'reg_confirm') {
+    const reply = await directRegReply(env, fetchImpl, now, tgId,
+      { rebind: action === 'reg_confirm' });
+    if (reply.kind === 'already_bound') {
+      // 一次性注册：已绑定不常驻发码，换设备须二次确认。
+      await tgApi(env, 'sendMessage', {
+        chat_id: chatId,
+        text: reply.text,
+        reply_markup: reply.reply_markup,
+      }, fetchImpl);
+    } else {
+      const sent = await botReply(env, fetchImpl, chatId, reply.text);
+      if (fromGroup) {
+        await tgApi(env, 'sendMessage', {
+          chat_id: originChat,
+          text: sent?.ok
+            ? '注册 ID 已私发给你，打开与 @minsaav_bot 的私聊查看（10 分钟内有效）。'
+            : '注册 ID 私发不到你：先私聊 @minsaav_bot 点「开始」，再回群里点「直接注册」。',
+        }, fetchImpl);
+      }
+    }
+    return;
+  }
+  if (action === 'reg_cancel') {
+    await botReply(env, fetchImpl, chatId, '好，保持现在的绑定不变。');
+    return;
+  }
+  if (action === 'status') {
+    const member = await checkMember(env, tgId, fetchImpl);
+    const boundRaw = await env.TG_AUTH.get(`tg:${tgId}`);
+    const lines = [
+      `TG ID：${tgId}`,
+      `鸿蒙群状态：${!member.ok ? '查不到' : member.inGroup ? '在鸿蒙群内' : '不在鸿蒙群内'}`,
+      `绑定状态：${boundRaw ? '已绑定一台设备' : '还没绑定'}`,
+    ];
+    await botReply(env, fetchImpl, chatId, lines.join('\n'));
+    return;
+  }
+  if (action === 'help') {
+    await botReply(env, fetchImpl, chatId, HELP_TEXT);
+    return;
+  }
+  if (action === 'mydev') {
+    const boundRaw = await env.TG_AUTH.get(`tg:${tgId}`);
+    if (!boundRaw) {
+      await botReply(env, fetchImpl, chatId,
+        '我的设备：还没绑定。点「直接注册」拿到注册 ID，回软件填好验证即绑定本机。');
+    } else {
+      const rec = JSON.parse(boundRaw);
+      const tail = String(rec.device_id ?? '').slice(-6);
+      const fmt = (t) => t
+        ? new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ')
+        : '-';
+      await botReply(env, fetchImpl, chatId,
+        `我的设备：${rec.device_name || '已绑定设备'}（尾号 …${tail}）\n` +
+        `绑定时间：${fmt(rec.bound_at)}（UTC）\n` +
+        `最近验证：${fmt(rec.last_seen ?? rec.bound_at)}（UTC）\n` +
+        '一号一设备：换手机走「换设备重新绑定」，旧设备凭证作废。');
+    }
+    return;
+  }
+  if (action === 'download') {
+    const rel = await latestRelease(env, fetchImpl, now);
+    const lines = ['软件下载（最新版，面板里也能找）：'];
+    if (rel.tag) lines.push(`版本：${rel.tag}`);
+    if (rel.apk) lines.push(`安装包：${rel.apk.url}`);
+    if (rel.sha256) lines.push(`SHA-256：${rel.sha256}`);
+    lines.push(`发布页：${rel.page_url}`);
+    await botReply(env, fetchImpl, chatId, lines.join('\n'));
+    return;
+  }
+  if (action === 'panel') {
+    await botReply(env, fetchImpl, chatId,
+      '点下面「打开鸿蒙视界面板」进面板：我的绑定 / 站点大厅 / 软件下载。');
+    return;
+  }
+  if (action === 'channel') {
+    await botReply(env, fetchImpl, chatId,
+      '鸿蒙群鉴权：在鸿蒙群内即可，无需关注频道；不在群点「进鸿蒙群」，再回来点「直接注册」。');
+    return;
+  }
+  // /start 与面板入口：欢迎语 + 按钮面板。
+  await botReply(env, fetchImpl, chatId,
+    '欢迎使用鸿蒙视界鉴权机器人（鸿蒙群鉴权）。\n' +
+    '点「直接注册」：在鸿蒙群内直接发注册 ID，回软件填好验证即可；不在群先点「进鸿蒙群」；' +
+    '点「打开鸿蒙视界面板」看绑定状态、站点大厅和最新版下载。');
+}
+
+// 额度满/存储异常兜底：KV 写超免费额度时 put 抛错，此前整接口
+// 500，壳重试+Telegram webhook 重投把请求/KV 读越打越多。
+// 改回 200 明示 quota_exceeded 止重试风暴；webhook 回 ok 止重投。
+// 鉴权不放行：失败仍是失败，只是不再用 500 制造风暴。
+export async function handleRequest(request, env, deps = {}) {
+  try {
+    return await handleRequestInner(request, env, deps);
+  } catch (_) {
+    const url = new URL(request.url);
+    if (url.pathname === '/bot') return json({ ok: true });
+    if (url.pathname === '/api/panel' || url.pathname === '/api/reg') {
+      return json({ ok: false, reason: 'quota_exceeded' });
+    }
+    return json({ in_group: false, reason: 'quota_exceeded' });
+  }
+}
+
+async function handleRequestInner(request, env, deps = {}) {
+  const fetchImpl = deps.fetch ?? fetch;
+  const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
+  const url = new URL(request.url);
+
+  if (request.method === 'GET') {
+    if (url.pathname === '/panel') {
+      // 不缓存：旧页面残留曾致自动注册/身份逻辑不生效，用户关掉
+      // 重开仍旧版。页面小、打开频次低，每次现拉换确定性。
+      return new Response(PANEL_HTML, {
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-store',
+        },
+      });
+    }
+    if (url.pathname === '/api/ping') return json({ ok: true, ts: now() });
+    return json({ ok: true, service: 'hongmeng-tg-auth' });
+  }
+  if (request.method !== 'POST') return json({ error: 'method' }, 405);
+
+  let body = {};
+  try {
+    body = await request.json();
+  } catch (_) {
+    return json({ error: 'bad_json' }, 400);
+  }
+
+  if (url.pathname === '/bind/claim') {
+    if (!validDeviceId(body.device_id)) return json({ error: 'device_id' }, 400);
+    const regId = normalizeRegId(body.reg_id);
+    if (!/^[A-Z2-9]{10}$/.test(regId)) {
+      return json({ in_group: false, reason: 'bad_format' });
+    }
+    const raw = await env.TG_AUTH.get(`reg:${regId}`);
+    if (!raw) {
+      // 幂等回放：壳超时重试/响应丢失时码已被本机消费，
+      // 同设备重复 claim 直接补发凭证，不再报无效（没反应根因）。
+      const doneRaw = await env.TG_AUTH.get(`regdone:${regId}`);
+      if (doneRaw) {
+        const done = JSON.parse(doneRaw);
+        if (done.device_id === body.device_id) {
+          const member = await checkMember(env, done.tg_id, fetchImpl);
+          if (!member.ok) return json({ in_group: false, reason: 'lookup_failed' });
+          if (!member.inGroup) {
+            return json({ in_group: false, reason: 'not_member', tg_id: done.tg_id });
+          }
+          const wrote = await bindDevice(env, body.device_id, done.tg_id, now, body.device_name);
+          if (!wrote) return json({ in_group: false, reason: 'quota_exceeded' });
+          return json(await issueUnlock(env, body.device_id, done.tg_id, now));
+        }
+        return json({ in_group: false, reason: 'used_reg' });
+      }
+      return json({ in_group: false, reason: 'invalid_reg' });
+    }
+    const rec = JSON.parse(raw);
+    if (rec.exp < now()) {
+      await env.TG_AUTH.delete(`reg:${regId}`);
+      return json({ in_group: false, reason: 'expired_reg' });
+    }
+    const member = await checkMember(env, rec.tg_id, fetchImpl);
+    if (!member.ok) return json({ in_group: false, reason: 'lookup_failed' });
+    if (!member.inGroup) {
+      // 不消费注册 ID：进群后同一 ID 还能再填（10 分钟内）。
+      return json({ in_group: false, reason: 'not_member', tg_id: rec.tg_id });
+    }
+    // 一次性：成功才删，防重放；先落回执再删码，响应丢失可幂等补发。
+    await safePut(env, `regdone:${regId}`,
+      JSON.stringify({ device_id: body.device_id, tg_id: rec.tg_id }),
+      { expirationTtl: REG_KV_TTL_SECONDS });
+    const wrote = await bindDevice(env, body.device_id, rec.tg_id, now, body.device_name);
+    if (!wrote) {
+      // 设备绑定没写进去：码先不删（还能再用）。KV 写满才会走到这，
+      // 明示 quota_exceeded（面板提示额度满、明早恢复），不伪装成普通忙。
+      return json({ in_group: false, reason: 'quota_exceeded' });
+    }
+    await safeDelete(env, `reg:${regId}`);
+    await safeDelete(env, `regof:${rec.tg_id}`);
+    return json(await issueUnlock(env, body.device_id, rec.tg_id, now));
+  }
+
+  if (url.pathname === '/check') {
+    if (!validDeviceId(body.device_id)) return json({ error: 'device_id' }, 400);
+    const raw = await env.TG_AUTH.get(`device:${body.device_id}`);
+    if (!raw) return json({ in_group: false, reason: 'unbound' });
+    const rec = JSON.parse(raw);
+    const tg_id = rec.tg_id;
+    // 查群正缓存 30 秒挡重试风暴；退群主路 webhook 删绑定后
+    // 本接口先回 unbound，缓存不放行已删绑定。
+    const member = await checkMember(env, tg_id, fetchImpl,
+      { cachePositive: true });
+    if (!member.ok) return json({ in_group: false, reason: 'lookup_failed' });
+    if (!member.inGroup) {
+      await unbindTg(env, tg_id);
+      return json({ in_group: false, reason: 'not_member', tg_id });
+    }
+    // 最近验证刷新节流（省 KV 写）：12 小时内不落盘，只写面板读的
+    // tg 一条；设备名变了才顺带刷新。写失败（额度满）不锁人——
+    // 已绑定且在群照常下发凭证，last_seen 旧一点不影响鉴权。
+    try {
+      const tgRec = await boundRecord(env, tg_id);
+      const name = cleanDeviceName(body.device_name) ||
+        tgRec?.device_name || rec.device_name || '';
+      const lastSeen = tgRec?.last_seen ?? tgRec?.bound_at ?? rec.last_seen ?? 0;
+      if (tgRec && (now() - lastSeen >= LAST_SEEN_WRITE_SECONDS ||
+          name !== (tgRec.device_name || ''))) {
+        await env.TG_AUTH.put(`tg:${tg_id}`, JSON.stringify({
+          device_id: body.device_id,
+          bound_at: tgRec.bound_at ?? rec.bound_at ?? now(),
+          last_seen: now(),
+          device_name: name,
+        }));
+      }
+    } catch (_) {}
+    return json(await issueUnlock(env, body.device_id, tg_id, now));
+  }
+
+  if (url.pathname === '/api/panel' || url.pathname === '/api/reg') {
+    const { user, reason: idReason } =
+      await verifyInitDataDetailed(body.initData, env.BOT_TOKEN, now());
+    if (!user) {
+      return json({ ok: false, error: 'bad_init_data', reason: idReason }, 403);
+    }
+    if (url.pathname === '/api/reg') {
+      // 2026-12-13「一键自动注册」：面板带着本机 device_id 来，直接
+      // 绑好就返回，不用发码再回软件粘。失败再退回发码老路。
+      if (validDeviceId(body.device_id)) {
+        const auto = await autoBindByDevice(env, user.id, body.device_id, now,
+          fetchImpl, { rebind: body.rebind === true, deviceName: body.device_name });
+        if (auto.ok) {
+          return json({ ok: true, bound: true, auto: true, already: !!auto.already });
+        }
+        if (auto.error !== 'busy' && auto.error !== 'lookup_failed') {
+          return json({ ok: false, reason: auto.error });
+        }
+      }
+      const issued = await issueRegId(env, user.id, fetchImpl, now,
+        { rebind: body.rebind === true });
+      if (issued.error) return json({ ok: false, reason: issued.error });
+      return json({ ok: true, reg_id: issued.regId,
+        expires_in: issued.expiresIn, rebound: issued.rebound });
+    }
+    const [member, bound, release] = await Promise.all([
+      checkMember(env, user.id, fetchImpl),
+      boundRecord(env, user.id),
+      latestRelease(env, fetchImpl, now),
+    ]);
+    // 点开面板自动注册：自动检测在不在鸿蒙群，在群且未绑定自动
+    // 分发注册 ID（不用点注册按钮）；不在群不发码提示进群；
+    // 已绑定不发码显设备，换设备仍走按钮二次确认重绑。
+    // 2026-12-13：面板若带着本机 device_id 来（软件「一键自动注册」），
+    // 直接绑好，连码都不用，壳子轮 /check 就解锁。
+    let autoBind = null;
+    if (validDeviceId(body.device_id)) {
+      autoBind = await autoBindByDevice(env, user.id, body.device_id, now,
+        fetchImpl, { deviceName: body.device_name, member });
+    }
+    const nowBound = bound != null || autoBind?.ok === true;
+    let autoReg = null;
+    if (!nowBound) {
+      if (!member.ok) autoReg = { ok: false, reason: 'lookup_failed' };
+      else if (!member.inGroup) autoReg = { ok: false, reason: 'not_member' };
+      else {
+        const issued = await issueRegId(env, user.id, fetchImpl, now,
+          { reuse: true, member });
+        autoReg = issued.error
+          ? { ok: false, reason: issued.error }
+          : { ok: true, reg_id: issued.regId, expires_in: issued.expiresIn };
+      }
+    }
+    return json({
+      ok: true,
+      user: {
+        id: user.id,
+        first_name: user.first_name ?? '',
+        username: user.username ?? '',
+      },
+      channel: {
+        known: member.ok,
+        in_channel: member.inGroup,
+        status: member.status ?? null,
+      },
+      bound: nowBound,
+      auto_bound: autoBind?.ok === true,
+      auto_reason: autoBind && !autoBind.ok ? autoBind.error : null,
+      device: bound ? {
+        name: bound.device_name || '',
+        tail: String(bound.device_id ?? '').slice(-6),
+        bound_at: bound.bound_at ?? null,
+        last_seen: bound.last_seen ?? bound.bound_at ?? null,
+      } : (autoBind?.ok ? {
+        name: '',
+        tail: String(body.device_id ?? '').slice(-6),
+        bound_at: now(),
+        last_seen: now(),
+      } : null),
+      auto_reg: autoReg,
+      sites: siteHall(env),
+      release,
+    });
+  }
+
+  if (url.pathname === '/bot') {
+    // webhook 密钥头：setWebhook 时设 secret_token，防伪造更新。
+    if (request.headers.get('x-telegram-bot-api-secret-token') !== env.WEBHOOK_SECRET) {
+      return json({ error: 'forbidden' }, 403);
+    }
+    const callback = body.callback_query;
+    if (callback?.from?.id && callback?.message?.chat?.id) {
+      await tgApi(env, 'answerCallbackQuery',
+        { callback_query_id: callback.id }, fetchImpl);
+      await handleBotAction(env, fetchImpl, now,
+        String(callback.data ?? 'start'),
+        callback.from.id, callback.message.chat.id);
+      return json({ ok: true });
+    }
+    // 退群立即失效：chat_member 更新（须 webhook allowed_updates
+    // 含 chat_member、机器人为群管理员）或群消息 left_chat_member，
+    // 一旦确认退出鸿蒙群立即删绑定，凭证作废不能续期。
+    const knownChatId = await groupChatId(env);
+    const cm = body.chat_member;
+    if (cm?.chat?.id && cm?.new_chat_member?.user?.id &&
+        String(cm.chat.id) === String(knownChatId) &&
+        !isInChat(cm.new_chat_member)) {
+      await unbindTg(env, cm.new_chat_member.user.id);
+      return json({ ok: true, left: cm.new_chat_member.user.id });
+    }
+    const leftUser = body.message?.left_chat_member;
+    if (leftUser?.id && String(body.message.chat?.id) === String(knownChatId)) {
+      await unbindTg(env, leftUser.id);
+      return json({ ok: true, left: leftUser.id });
+    }
+    // 自动识别鸿蒙群号：机器人进群（my_chat_member）或群里有消息，
+    // 记录 chat_id 存 KV，之后鉴权查该群成员。
+    const discovered =
+      body.my_chat_member?.chat?.id ??
+      (body.message?.chat?.type !== 'private' ? body.message?.chat?.id : null);
+    if (discovered) {
+      // 群号没变不写 KV：此前群里每条消息都 put 一次 config，
+      // 是写额度爆掉的主因之一（免费版写仅 1000/日）。
+      if (String(discovered) !== String(knownChatId)) {
+        try {
+          await env.TG_AUTH.put('config:chat_id', String(discovered));
+          groupIdCache.set(env.TG_AUTH,
+            { value: String(discovered), at: Date.now() });
+        } catch (_) {}
+      }
+      if (body.my_chat_member) return json({ ok: true, discovered });
+    }
+    const msg = body.message;
+    const tgId = msg?.from?.id;
+    const chatId = msg?.chat?.id;
+    if (!tgId || !chatId || msg.chat.type !== 'private') return json({ ok: true });
+    const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+    const command = text.split(/\s+/)[0].toLowerCase().replace(/@\w+$/, '');
+    // 命令菜单（setMyCommands 清单见 README）：
+    // /start 主菜单·要注册ID /panel 打开面板 /mydev 我的设备
+    // /status 鉴权状态 /download 软件下载 /help 使用帮助
+    if (command === '/start') {
+      // 软件「一键自动注册」用 https://t.me/bot?startapp=dev_<id> 打开，
+      // 这里拿到 payload 就直接给一个带 device 的面板按钮：点一下面板
+      // 自动绑定，用户不用复制注册 ID。
+      const payloadArg = text.split(/\s+/)[1] || '';
+      if (payloadArg === 'panel') {
+        // 群里 web_app 按钮 Telegram 不让发，群按钮走 t.me/bot?start=panel
+        // 深链进私聊，这里回一个 web_app 按钮：点开面板带 initData 身份。
+        // startapp 直达未配 Main Mini App 时不带身份，新号打开就是
+        // 「没拿到 TG 身份」，一律不走 startapp。
+        // 备选路：同一条私聊直接附注册 ID，面板没身份也能注册，
+        // 面板只作展示/下载，不再是注册必经之路。
+        const reply = await directRegReply(env, fetchImpl, now, tgId);
+        await tgApi(env, 'sendMessage', {
+          chat_id: chatId,
+          text: reply.text + '\n\n点下面「打开鸿蒙视界面板」看绑定状态和下载'
+            + '（也可以点聊天底部菜单按钮打开）。',
+          reply_markup: {
+            inline_keyboard: [[{
+              text: '打开鸿蒙视界面板',
+              web_app: { url: env.PANEL_URL || DEFAULT_PANEL_URL },
+            }]],
+          },
+        }, fetchImpl);
+        return json({ ok: true });
+      }
+      const autoDevice = /^dev_([A-Za-z0-9_-]{16,128})$/.exec(payloadArg);
+      if (autoDevice) {
+        const reply = await directRegReply(env, fetchImpl, now, tgId);
+        await tgApi(env, 'sendMessage', {
+          chat_id: chatId,
+          text: '点下面「打开面板并自动绑定」，新设备就绑好了（在鸿蒙群内即可），'
+            + '回软件几秒后自动解锁，不用复制注册 ID。\n'
+            + '面板若显没拿到 TG 身份，直接用下面这个注册 ID 回软件填：\n'
+            + reply.text,
+          reply_markup: {
+            inline_keyboard: [[{
+              text: '打开面板并自动绑定',
+              web_app: { url: `${env.PANEL_URL || DEFAULT_PANEL_URL}?startapp=dev_${autoDevice[1]}` },
+            }]],
+          },
+        }, fetchImpl);
+        return json({ ok: true });
+      }
+      // /start 私聊直接发注册 ID（查鸿蒙群成员），不依赖面板身份；
+      // 已绑定显设备+换设备确认，不在群提示进群，额度满明示。
+      await handleBotAction(env, fetchImpl, now, 'reg', tgId, chatId);
+    } else if (command === '/panel' || text === '面板') {
+      await handleBotAction(env, fetchImpl, now, 'panel', tgId, chatId);
+    } else if (command === '/mydev' || text.includes('设备')) {
+      await handleBotAction(env, fetchImpl, now, 'mydev', tgId, chatId);
+    } else if (command === '/download' || text.includes('下载')) {
+      await handleBotAction(env, fetchImpl, now, 'download', tgId, chatId);
+    } else if (command === '/reg' || text.includes('注册')) {
+      await handleBotAction(env, fetchImpl, now, 'reg', tgId, chatId);
+    } else if (command === '/status' || text.includes('状态')) {
+      await handleBotAction(env, fetchImpl, now, 'status', tgId, chatId);
+    } else if (command === '/help' || text.includes('说明') || text.includes('帮助')) {
+      await handleBotAction(env, fetchImpl, now, 'help', tgId, chatId);
+    } else {
+      // 私聊任意消息：查鸿蒙群成员 → 发注册 ID（用户令流程）。
+      await handleBotAction(env, fetchImpl, now, 'reg', tgId, chatId);
+    }
+    return json({ ok: true });
+  }
+
+  return json({ error: 'not_found' }, 404);
+}
+
+export default {
+  fetch(request, env) {
+    return handleRequest(request, env);
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Mini App 面板页（鸿蒙视界面板）：我的绑定 / 站点大厅 / 软件下载。
+// 版式参考同类机器人面板，名称内容用咱们自己的；积分签到等无关件不搬。
+// ---------------------------------------------------------------------------
+
+export const PANEL_HTML = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>鸿蒙视界面板</title>
+<!-- 身份不依赖此 CDN：initData 先从 location.hash 自解析（见下方脚本），
+     telegram.org 被墙/慢时异步加载不堵页面，tg 对象只作 ready/expand/
+     openTelegramLink 等 UI 增强，加载成败记进诊断行显因。 -->
+<script async src="https://telegram.org/js/telegram-web-app.js"
+  onload="window.__tgScript='loaded'" onerror="window.__tgScript='failed'"></script>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+    background:var(--tg-theme-bg-color,#fff); color:var(--tg-theme-text-color,#111); }
+  header { padding:16px; font-size:20px; font-weight:700; }
+  .tabs { display:flex; gap:8px; padding:0 16px 12px; }
+  .tabs button { flex:1; padding:10px 0; border:0; border-radius:10px; font-size:15px;
+    background:var(--tg-theme-secondary-bg-color,#f0f0f0); color:inherit; }
+  .tabs button.on { background:var(--tg-theme-button-color,#2481cc);
+    color:var(--tg-theme-button-text-color,#fff); font-weight:700; }
+  main { padding:0 16px 32px; }
+  .card { background:var(--tg-theme-secondary-bg-color,#f6f6f6); border-radius:14px;
+    padding:14px; margin-bottom:12px; }
+  .row { display:flex; justify-content:space-between; padding:6px 0; font-size:15px; }
+  .row b { font-weight:600; }
+  .muted { color:var(--tg-theme-hint-color,#888); font-size:13px; line-height:1.6; }
+  .big { font-size:26px; font-weight:800; letter-spacing:3px; text-align:center;
+    padding:10px 0; user-select:all; }
+  .btn { display:block; width:100%; padding:13px 0; border:0; border-radius:12px;
+    font-size:16px; font-weight:700; text-align:center; text-decoration:none;
+    background:var(--tg-theme-button-color,#2481cc);
+    color:var(--tg-theme-button-text-color,#fff); margin-top:10px; }
+  .btn.ghost { background:transparent; color:var(--tg-theme-link-color,#2481cc);
+    border:1px solid var(--tg-theme-link-color,#2481cc); }
+  .site { padding:10px 0; border-bottom:1px solid rgba(128,128,128,.18); }
+  .site:last-child { border-bottom:0; }
+  .sha { word-break:break-all; font-size:12px; }
+  .hide { display:none; }
+</style>
+</head>
+<body>
+<header>鸿蒙视界面板</header>
+<nav class="tabs">
+  <button id="tab-bind" class="on" onclick="show('bind')">我的绑定</button>
+  <button id="tab-sites" onclick="show('sites')">站点大厅</button>
+  <button id="tab-dl" onclick="show('dl')">软件下载</button>
+</nav>
+<main>
+  <section id="page-bind">
+    <div class="card">
+      <div class="row"><span>TG 账号</span><b id="u-name">读取中…</b></div>
+      <div class="row"><span>TG ID</span><b id="u-id">-</b></div>
+      <div class="row"><span>鸿蒙群状态</span><b id="u-channel">-</b></div>
+      <div class="row"><span>鉴权状态</span><b id="u-bound">-</b></div>
+      <div class="row hide" id="dev-row"><span>绑定设备</span><b id="u-device">-</b></div>
+      <div class="row hide" id="bound-row"><span>绑定时间</span><b id="u-bound-at">-</b></div>
+      <div class="row hide" id="seen-row"><span>最近验证</span><b id="u-last-seen">-</b></div>
+    </div>
+    <div class="card" id="reg-card">
+      <div class="muted" id="reg-hint">打开面板自动检测在不在鸿蒙群，
+        在群自动发注册 ID（一次性，10 分钟有效），不用点注册。</div>
+      <div class="big" id="reg-id">自动检测中…</div>
+      <button class="btn hide" id="claim-btn" onclick="claimReg(false)">重新领取</button>
+      <button class="btn ghost hide" id="rebind-btn" onclick="confirmRebind()">换设备重新绑定</button>
+      <button class="btn ghost" onclick="copyReg()">复制注册 ID</button>
+      <a class="btn hide" id="bot-btn" href="https://t.me/minsaav_bot?start=panel"
+        onclick="return openTgLink(this.href)">私聊机器人直接拿注册 ID</a>
+      <a class="btn ghost" href="https://t.me/+KcwQEM-7SqA0M2Rl"
+        onclick="return openTgLink(this.href)">进鸿蒙群</a>
+      <div class="muted" id="id-diag" style="margin-top:10px"></div>
+    </div>
+    <div class="card muted">
+      绑定说明：1 在鸿蒙群内即可，无需关注频道；2 打开本面板自动检测发注册 ID，
+      面板没身份就私聊机器人发 /start 直接拿注册 ID；3 回软件填注册 ID 验证。之后启动自动查在鸿蒙群，退鸿蒙群锁死。
+    </div>
+  </section>
+  <section id="page-sites" class="hide">
+    <div class="card">
+      <div class="row"><span>鉴权接口状态</span><b id="api-state">检测中…</b></div>
+      <div class="row"><span>线路测速</span><b id="api-ping">-</b></div>
+      <button class="btn ghost" onclick="ping()">重新测速</button>
+    </div>
+    <div class="card" id="site-list"><div class="muted">读取中…</div></div>
+  </section>
+  <section id="page-dl" class="hide">
+    <div class="card">
+      <div class="row"><span>最新版本</span><b id="dl-tag">读取中…</b></div>
+      <div class="row"><span>发布时间</span><b id="dl-date">-</b></div>
+      <div class="row"><span>安装包</span><b id="dl-apk">-</b></div>
+      <div class="muted sha" id="dl-sha"></div>
+      <a class="btn" id="dl-btn" href="#" target="_blank" rel="noopener">下载最新版</a>
+      <a class="btn ghost" id="dl-page" href="#" target="_blank" rel="noopener">打开发布页</a>
+      <div class="muted" style="margin-top:10px">
+        以后每版发布这里自动变最新版，找下载就来面板，不用翻聊天记录。
+      </div>
+    </div>
+  </section>
+</main>
+<script>
+  // 身份诊断（只记参数名/长度，绝不记 initData 值）：截图即可定因——
+  // 脚本没加载/hash 没参数=打开方式没带身份；initData 有长度但服务端
+  // 回 bad_signature=验签问题；expired=打开太久。
+  var diag = { script: window.__tgScript || 'pending', hashKeys: [],
+    searchKeys: [], source: 'none', initLen: 0, serverReason: '' };
+  function paramKeys(qs) {
+    try { return Array.from(new URLSearchParams(qs).keys()); }
+    catch (e) { return []; }
+  }
+  function getTg() { return window.Telegram && window.Telegram.WebApp; }
+  var tg = getTg();
+  // hash 优先自解析：不依赖 telegram-web-app.js 加载成败/时机。
+  // Telegram 把身份放 #tgWebAppData=<urlencoded initData>&tgWebAppVersion=…
+  var initData = '';
+  try {
+    var hp = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+    diag.hashKeys = Array.from(hp.keys());
+    initData = hp.get('tgWebAppData') || '';
+    if (initData) diag.source = 'hash';
+  } catch (e) { initData = ''; }
+  if (!initData) {
+    // 个别客户端/直达链接把 tgWebAppData 放 query 里。
+    try {
+      var sp = new URLSearchParams(window.location.search || '');
+      diag.searchKeys = Array.from(sp.keys());
+      initData = sp.get('tgWebAppData') || '';
+      if (initData) diag.source = 'search';
+    } catch (e) { initData = ''; }
+  }
+  if (!initData && tg && tg.initData) {
+    initData = tg.initData;
+    diag.source = 'webapp';
+  }
+  diag.initLen = initData.length;
+  function renderDiag() {
+    diag.script = window.__tgScript || (getTg() ? 'loaded' : 'pending');
+    var el = document.getElementById('id-diag');
+    if (el) el.textContent = '身份诊断：脚本' + diag.script
+      + ' · 来源' + diag.source + ' · initData长度' + diag.initLen
+      + ' · hash参数[' + diag.hashKeys.join(',') + ']'
+      + (diag.serverReason ? ' · 服务端' + diag.serverReason : '');
+  }
+  // CDN 异步加载：tg 对象晚到也补 ready/expand，并刷新诊断行。
+  (function waitTg(n) {
+    tg = getTg();
+    if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} renderDiag(); return; }
+    if (n < 20) setTimeout(function () { waitTg(n + 1); }, 250);
+    else renderDiag();
+  })(0);
+  function openTgLink(url) {
+    // Mini App WebView 里 target=_blank 的 t.me 链接常打不开/不触发
+    // 深链；优先 openTelegramLink，兜底同页跳转。
+    var t = getTg();
+    if (t && t.openTelegramLink) { t.openTelegramLink(url); return false; }
+    window.location.href = url;
+    return false;
+  }
+  var regId = '';
+  // 软件「一键自动注册」用 ?startapp=dev_<deviceId> 打开本面板，这里
+  // 解析出来随请求一起发：Worker 直接绑 device <-> tg，用户不用复制
+  // 注册 ID、不用回软件粘贴，壳子轮 /check 就自动解锁。
+  var startParam =
+    tg && tg.initDataUnsafe ? String(tg.initDataUnsafe.start_param || '') : '';
+  if (!startParam) {
+    // 兜底：inline web_app 按钮/直接带 query 打开时 start_param 可能没注进
+    // initData，从地址栏再捞一遍。
+    try {
+      var qs = new URLSearchParams(window.location.search);
+      startParam = qs.get('tgWebAppStartParam') || qs.get('startapp') || '';
+    } catch (e) { startParam = ''; }
+  }
+  var deviceId = '';
+  (function () {
+    var m = /^dev_([A-Za-z0-9_-]{16,128})$/.exec(startParam);
+    if (m) deviceId = m[1];
+  })();
+  function show(name) {
+    ['bind','sites','dl'].forEach(function (n) {
+      document.getElementById('page-' + n).classList.toggle('hide', n !== name);
+      document.getElementById('tab-' + n).classList.toggle('on', n === name);
+    });
+  }
+  function post(path, body) {
+    // 接口约 9 秒才回：25 秒超时，超时/断网抛错明示，不再点不动没反应。
+    var ctl = window.AbortController ? new AbortController() : null;
+    var timer = ctl ? setTimeout(function () { ctl.abort(); }, 25000) : null;
+    return fetch(path, { method:'POST',
+      headers:{'content-type':'application/json'},
+      signal: ctl ? ctl.signal : undefined,
+      body: JSON.stringify(body) }).then(function (r) {
+        if (timer) clearTimeout(timer);
+        return r.json();
+      }, function (e) {
+        if (timer) clearTimeout(timer);
+        throw e;
+      });
+  }
+  function fmtSize(n) {
+    if (!n) return '-';
+    return (n / 1048576).toFixed(1) + ' MB';
+  }
+  renderDiag();
+  post('/api/panel', { initData: initData, device_id: deviceId }).then(function (d) {
+    if (!d.ok) {
+      diag.serverReason = d.reason || d.error || '';
+      renderDiag();
+      document.getElementById('u-name').textContent = '没拿到 TG 身份';
+      document.getElementById('reg-id').textContent = '自动检测失败';
+      document.getElementById('reg-hint').textContent =
+        '面板没拿到 TG 身份不用等：点下面「私聊机器人直接拿注册 ID」，'
+        + '进私聊发 /start，机器人查在鸿蒙群就直接发注册 ID，不依赖面板身份；'
+        + '也可以回群里点「直接注册」。下方身份诊断截图发群里可定因。';
+      document.getElementById('bot-btn').classList.remove('hide');
+      var cb = document.getElementById('claim-btn');
+      cb.textContent = '重新检测';
+      cb.onclick = function () { window.location.reload(); };
+      cb.classList.remove('hide');
+      return;
+    }
+    diag.serverReason = 'ok'; renderDiag();
+    document.getElementById('u-name').textContent =
+      (d.user.first_name || '') + (d.user.username ? ' @' + d.user.username : '');
+    document.getElementById('u-id').textContent = d.user.id;
+    document.getElementById('u-channel').textContent =
+      !d.channel.known ? '查不到' : d.channel.in_channel ? '在鸿蒙群内' : '不在鸿蒙群内';
+    document.getElementById('u-bound').textContent =
+      d.bound ? '已绑定设备' : '还没绑定';
+    if (d.auto_bound) {
+      // 一键自动注册：面板已经把本机绑好，回软件即可（软件 3 秒内自动解锁）。
+      document.getElementById('reg-id').textContent = '已自动绑定本机';
+      document.getElementById('reg-hint').textContent =
+        '不用复制注册 ID：本机已绑定成功，正在回软件自动解锁…';
+      document.getElementById('claim-btn').classList.add('hide');
+      document.getElementById('rebind-btn').classList.remove('hide');
+      setTimeout(function () { if (tg && tg.close) tg.close(); }, 1800);
+    }
+    if (d.bound && d.device) {
+      var fmtT = function (t) {
+        return t ? new Date(t * 1000).toLocaleString('zh-CN', { hour12: false }) : '-';
+      };
+      document.getElementById('u-device').textContent =
+        (d.device.name || '已绑定设备') +
+        (d.device.tail ? '（尾号 …' + d.device.tail + '）' : '');
+      document.getElementById('u-bound-at').textContent = fmtT(d.device.bound_at);
+      document.getElementById('u-last-seen').textContent = fmtT(d.device.last_seen);
+      ['dev-row','bound-row','seen-row'].forEach(function (id) {
+        document.getElementById(id).classList.remove('hide');
+      });
+      // 一次性注册：已绑定不再常驻「要注册 ID」，只留换设备重绑。
+      document.getElementById('claim-btn').classList.add('hide');
+      document.getElementById('rebind-btn').classList.remove('hide');
+      document.getElementById('reg-hint').textContent =
+        '注册是一次性的，已绑定不用重复注册。换手机/重装点「换设备重新绑定」，旧设备凭证作废。';
+      document.getElementById('reg-id').textContent = '已绑定';
+    } else if (d.auto_reg && d.auto_reg.ok) {
+      // 在群未绑定：已自动分发注册 ID，显示+自动复制（不弹窗）。
+      regId = d.auto_reg.reg_id;
+      document.getElementById('reg-id').textContent = regId;
+      document.getElementById('reg-hint').textContent =
+        '已自动注册：注册 ID 一次性、10 分钟有效，已自动复制，回软件「TG 鉴权」页粘贴点验证。';
+      copyReg(true);
+    } else if (d.auto_reg && d.auto_reg.reason === 'quota_exceeded') {
+      document.getElementById('reg-id').textContent = '服务器额度满了';
+      document.getElementById('reg-hint').textContent =
+        '今日注册额度已满，明早 8 点恢复；已绑定的不受影响。';
+    } else if (d.auto_reg && d.auto_reg.reason === 'not_member') {
+      document.getElementById('reg-id').textContent = '不在鸿蒙群内';
+      document.getElementById('reg-hint').textContent =
+        '先点下面「进鸿蒙群」进群，再重新打开本面板，自动发注册 ID。';
+    } else {
+      document.getElementById('reg-id').textContent = '自动检测失败';
+      document.getElementById('reg-hint').textContent =
+        '查不到群成员状态（网络问题），点「重新领取」重试。';
+      document.getElementById('claim-btn').classList.remove('hide');
+    }
+    document.getElementById('api-state').textContent = '正常';
+    document.getElementById('site-list').innerHTML = d.sites.map(function (s) {
+      return '<div class="site"><b>' + s.name + '</b>' +
+        '<div class="muted">' + (s.desc || '') + '</div></div>';
+    }).join('');
+    var r = d.release;
+    document.getElementById('dl-tag').textContent = r.tag || '动态读取失败，看发布页';
+    document.getElementById('dl-date').textContent =
+      r.published_at ? r.published_at.slice(0, 10) : '-';
+    document.getElementById('dl-apk').textContent =
+      r.apk ? r.apk.name + '（' + fmtSize(r.apk.size) + '）' : '-';
+    document.getElementById('dl-sha').textContent =
+      r.sha256 ? 'SHA-256：' + r.sha256 : '';
+    document.getElementById('dl-btn').href = r.apk ? r.apk.url : r.page_url;
+    document.getElementById('dl-page').href = r.page_url;
+    ping();
+  }).catch(function () {
+    diag.serverReason = 'network'; renderDiag();
+    document.getElementById('api-state').textContent = '连不上';
+    document.getElementById('u-name').textContent = '检测超时';
+    document.getElementById('reg-id').textContent = '自动检测超时';
+    document.getElementById('reg-hint').textContent =
+      '连不上鉴权服务器（梯子/网络问题），确认网络后点「重新检测」。';
+    var cb = document.getElementById('claim-btn');
+    cb.textContent = '重新检测';
+    cb.onclick = function () { window.location.reload(); };
+    cb.classList.remove('hide');
+  });
+  function confirmRebind() {
+    var msg = '换设备重新绑定？发新注册 ID 的同时，旧设备绑定作废、旧凭证不能再续期。';
+    if (tg && tg.showConfirm) {
+      tg.showConfirm(msg, function (ok) { if (ok) claimReg(true); });
+    } else if (window.confirm(msg)) {
+      claimReg(true);
+    }
+  }
+  var claiming = false;
+  function claimReg(rebind, retried) {
+    if (claiming) return;
+    claiming = true;
+    var btn = document.getElementById(rebind ? 'rebind-btn' : 'claim-btn');
+    var oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '注册中…请稍等';
+    document.getElementById('reg-id').textContent = '领取中…';
+    document.getElementById('reg-hint').textContent =
+      '正在注册，接口较慢请等几秒，不要重复点。';
+    var done = function () {
+      claiming = false;
+      btn.disabled = false;
+      btn.textContent = oldText;
+    };
+    var body = { initData: initData, rebind: !!rebind };
+    if (deviceId) body.device_id = deviceId;
+    post('/api/reg', body).then(function (d) {
+      done();
+      if (d.ok && d.bound) {
+        // 本机直接绑好（一键自动注册）：不用码，回软件自动解锁。
+        document.getElementById('reg-id').textContent = '已自动绑定本机';
+        document.getElementById('reg-hint').textContent =
+          '不用复制注册 ID：本机已绑定成功，正在回软件自动解锁…';
+        setTimeout(function () { if (tg && tg.close) tg.close(); }, 1800);
+        return;
+      }
+      if (d.ok) {
+        regId = d.reg_id;
+        document.getElementById('reg-id').textContent = regId;
+        document.getElementById('reg-hint').textContent =
+          '注册 ID 一次性、10 分钟有效，已自动复制，回软件「TG 鉴权」页粘贴点验证。' +
+          (d.rebound ? '旧设备绑定已作废。' : '');
+        copyReg(true);
+      } else {
+        var reason = d.reason;
+        if (!retried && (reason === 'busy' || reason === 'lookup_failed')) {
+          // 服务端忙/KV 额度瞬时满/TG 抖动：等一会儿自己再来一次，
+          // 不让用户看到「领取失败」就懵在那儿。
+          document.getElementById('reg-id').textContent = '正在自动重试…';
+          document.getElementById('reg-hint').textContent =
+            '服务器忙了一下，正在自动重试，请稍等。';
+          setTimeout(function () { claimReg(rebind, true); }, 1800);
+          return;
+        }
+        document.getElementById('reg-id').textContent =
+          d.reason === 'not_member' ? '不在鸿蒙群内，进群再领'
+          : d.reason === 'already_bound' ? '已绑定，不用重复注册'
+          : d.reason === 'quota_exceeded' ? '服务器额度满了，明早 8 点恢复'
+          : d.reason === 'busy' || d.reason === 'lookup_failed'
+            ? '服务器忙，点按钮再来一次'
+          : '领取失败，点按钮重试';
+      }
+    }).catch(function () {
+      done();
+      document.getElementById('reg-id').textContent = '网络超时，点按钮重试';
+      document.getElementById('reg-hint').textContent =
+        '连不上鉴权服务器（梯子/网络问题），确认网络后点「直接注册」重试。';
+    });
+  }
+  function copyReg(silent) {
+    if (!regId) {
+      if (tg && tg.showAlert) tg.showAlert('先领取注册 ID 再复制');
+      return;
+    }
+    var done = function () {
+      if (!silent && tg && tg.showAlert) tg.showAlert('注册 ID 已复制：' + regId);
+    };
+    var fallback = function () {
+      // Mini App WebView 常无 clipboard API/被拒：临时 textarea 兜底，
+      // 再不行选中 ID 让用户长按复制。
+      var ta = document.createElement('textarea');
+      ta.value = regId;
+      ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus(); ta.select();
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) {}
+      document.body.removeChild(ta);
+      if (ok) { done(); return; }
+      var el = document.getElementById('reg-id');
+      var range = document.createRange();
+      range.selectNodeContents(el);
+      var sel = window.getSelection();
+      sel.removeAllRanges(); sel.addRange(range);
+      if (!silent && tg && tg.showAlert) tg.showAlert('自动复制失败，已选中注册 ID，长按复制：' + regId);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(regId).then(done, fallback);
+    } else {
+      fallback();
+    }
+  }
+  function ping() {
+    var t0 = Date.now();
+    fetch('/api/ping').then(function () {
+      document.getElementById('api-ping').textContent = (Date.now() - t0) + ' ms';
+    }).catch(function () {
+      document.getElementById('api-ping').textContent = '超时';
+    });
+  }
+</script>
+</body>
+</html>`;

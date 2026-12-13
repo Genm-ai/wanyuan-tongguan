@@ -1,0 +1,57 @@
+// Vercel Functions 入口：Node req/res ↔ Web Request/Response 适配，
+// 业务全走 lib/worker.js（与 CF 版 tools/tg_auth_worker/worker.js
+// 同一份代码，scripts/sync_worker.sh 同步，单测守漂移）。
+// 路由：vercel.json rewrites 把 /panel /bot /check /bind/claim
+// /api/panel /api/reg /api/ping 全指到本函数并带 ?__path=原路径，
+// 这里按原路径重建 Request，worker.js 路由表一行不用改。
+
+import { handleRequest } from '../lib/worker.js';
+import { makeRedisKv } from '../lib/store.js';
+
+let kvSingleton = null;
+
+export function buildEnv(env = process.env) {
+  if (!kvSingleton) kvSingleton = makeRedisKv(env);
+  return {
+    TG_AUTH: kvSingleton,
+    BOT_TOKEN: env.BOT_TOKEN,
+    SOURCE_KEY: env.SOURCE_KEY,
+    SIGNING_KEY_JWK: env.SIGNING_KEY_JWK,
+    WEBHOOK_SECRET: env.WEBHOOK_SECRET,
+    CHAT_ID: env.CHAT_ID,
+    PANEL_URL: env.PANEL_URL,
+    RELEASE_REPO: env.RELEASE_REPO,
+    CHANNEL_URL: env.CHANNEL_URL,
+    SITES_JSON: env.SITES_JSON,
+  };
+}
+
+async function readBody(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
+
+export default async function handler(req, res) {
+  const host = req.headers.host || 'localhost';
+  const incoming = new URL(req.url, `https://${host}`);
+  const path = incoming.searchParams.get('__path') || incoming.pathname;
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (Array.isArray(v)) v.forEach((item) => headers.append(k, item));
+    else if (v != null) headers.set(k, v);
+  }
+  const method = req.method || 'GET';
+  const body = method === 'GET' || method === 'HEAD'
+    ? undefined
+    : await readBody(req);
+  const request = new Request(`https://${host}${path}`, {
+    method,
+    headers,
+    body: body && body.length ? body : undefined,
+  });
+  const response = await handleRequest(request, buildEnv());
+  res.statusCode = response.status;
+  response.headers.forEach((v, k) => res.setHeader(k, v));
+  res.end(Buffer.from(await response.arrayBuffer()));
+}

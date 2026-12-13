@@ -1,0 +1,1 @@
+{"engines":{"node":">=20"},"name":"hongmeng-tg-auth-vercel","private":true,"scripts":{"sync":"bash scripts/sync_worker.sh","test":"node --test test.mjs"},"type":"module"}
