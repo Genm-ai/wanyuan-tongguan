@@ -1587,12 +1587,28 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
     ),
   );
 
-  /// 顶部淡色带：只铺在状态栏 + 顶栏后面（高度 = 安全区顶 + 顶栏），在
-  /// 顶栏下缘淡出到画布。墨水屏 / 灰色系时整页就是画布色。
+  /// 整页背景图地址：生效剧照优先，其次 TMDB 背景、海报回落。
+  String _filmBackgroundUrl() {
+    final stills = _effectiveStills();
+    if (stills.isNotEmpty) {
+      return ApiClient.instance.absoluteUrl(stills.first);
+    }
+    final tmdb = _tmdbFill?.backdropUrl ?? '';
+    if (tmdb.isNotEmpty) return tmdb;
+    return ApiClient.instance.absoluteUrl(_effectiveCover());
+  }
+
+  /// 整页背景层（Stack 底层 Positioned.fill）：背景图全页面
+  /// 显示（2026-12-13 用户令），原只包头区一块、选集/剧照/
+  /// 推荐区黑底；改整页铺满，滚动全程背景都在。全透明口径：
+  /// 中性黑底+中性渐变罩，不带主题红。非影视区（短剧等）
+  /// 保持中性黑底。
   Widget _backdrop(HomePalette palette) {
-    // 全透明口径（2026-12-13 用户令）：详情底中性黑，不铺
-    // 主题色顶带，海报/剧照整图透出。
-    return const ColoredBox(color: Colors.black);
+    if (!_isFilmSite) return const ColoredBox(color: Colors.black);
+    return MoyiDetailBackground(
+      imageUrl: _filmBackgroundUrl(),
+      child: const SizedBox.expand(),
+    );
   }
 
   Widget _hero() => ValueListenableBuilder<int>(
@@ -2021,133 +2037,122 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
     final count = _episodes.isNotEmpty
         ? _episodes.length
         : (_detail.episodeCount > 0 ? _detail.episodeCount : 0);
-    // 剧照背景取生效剧照（与「本片剧照」同一来源），没有剧照时
-    // 回落到海报原图。
-    final stills = _effectiveStills();
-    final backgroundUrl = stills.isNotEmpty
-        ? ApiClient.instance.absoluteUrl(stills.first)
-        : (_tmdbFill?.backdropUrl.isNotEmpty ?? false)
-        ? _tmdbFill!.backdropUrl
-        : cover;
+    // 背景图已提到整页底层全页面显示（见 _backdrop），头区
+    // 本身透明，不再单独包一块背景。
     return Theme(
       data: Theme.of(context).copyWith(brightness: Brightness.dark),
-      child: MoyiDetailBackground(
-        imageUrl: backgroundUrl,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // 标题区布局（12.89 用户参考图）：小封面独立占左
-                  // 一列；封面右边信息区第一行标题平铺占右侧整宽
-                  // 换行（芯片不再占标题右边把标题挤成窄列）；
-                  // 标题下面信息胶囊/分类标签/集数行，再下面追剧/
-                  // 刷剧/一起看小芯片一行；站源卡、选集照旧在后。
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _filmPoster(cover),
-                      const SizedBox(width: 14),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            _filmTitleRow(),
-                            ..._filmMetaLines(),
-                            ..._filmInfoCapsules(),
-                            const SizedBox(height: 8),
-                            // 分类标签（站原字段 category + tags，见 _filmCategories）：
-                            // 横排小标签，照原始版 fqapp 可点，点后按
-                            // 标签筛出本站电影；没数据时整行不占位。
-                            ..._filmCategoryTags(),
-                            if (count > 0)
-                              Text(
-                                '共 $count 集 · 当前第 ${_currentIndex + 1} 集',
-                                key: const ValueKey(
-                                  'film-detail-episode-count',
-                                ),
-                                style: moyiGoldLineStyle,
-                              ),
-                            const SizedBox(height: 8),
-                            Row(children: _titleActionChips()),
-                          ],
-                        ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // 标题区布局（12.89 用户参考图）：小封面独立占左
+                // 一列；封面右边信息区第一行标题平铺占右侧整宽
+                // 换行（芯片不再占标题右边把标题挤成窄列）；
+                // 标题下面信息胶囊/分类标签/集数行，再下面追剧/
+                // 刷剧/一起看小芯片一行；站源卡、选集照旧在后。
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _filmPoster(cover),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _filmTitleRow(),
+                          ..._filmMetaLines(),
+                          ..._filmInfoCapsules(),
+                          const SizedBox(height: 8),
+                          // 分类标签（站原字段 category + tags，见 _filmCategories）：
+                          // 横排小标签，照原始版 fqapp 可点，点后按
+                          // 标签筛出本站电影；没数据时整行不占位。
+                          ..._filmCategoryTags(),
+                          if (count > 0)
+                            Text(
+                              '共 $count 集 · 当前第 ${_currentIndex + 1} 集',
+                              key: const ValueKey('film-detail-episode-count'),
+                              style: moyiGoldLineStyle,
+                            ),
+                          const SizedBox(height: 8),
+                          Row(children: _titleActionChips()),
+                        ],
                       ),
-                    ],
-                  ),
-                  // 头区演员行（番号匹配）：演员小头像 + 只留名字，放在
-                  // 分类标签行下面、站源卡片上面；查不到不画本行。
-                  ..._filmActorRow(),
-                  const SizedBox(height: 12),
-                  // 站源卡片：圆角卡片 + 紫色描边，线路名在卡片里各占一行。
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 10,
                     ),
-                    decoration: moyiCardDecoration(radius: 12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: _filmSourceLines(lines),
-                    ),
+                  ],
+                ),
+                // 头区演员行（番号匹配）：演员小头像 + 只留名字，放在
+                // 分类标签行下面、站源卡片上面；查不到不画本行。
+                ..._filmActorRow(),
+                const SizedBox(height: 12),
+                // 站源卡片：圆角卡片 + 紫色描边，线路名在卡片里各占一行。
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
                   ),
-                  // 追剧 / 刷剧 / 一起看已上移至标题行小芯片（2026-12-10
-                  // 用户令），这里不再另占一整行大按钮；详情工具行
-                  // （分享 / 复制 / 刷新 / 页面净化开关）整行已删
-                  // （同日用户令：那行没有用，开关一起去掉，不留空行）。
-                  // 信息卡（番号补全）：站源卡片之后、选集之前；
-                  // 整卡无任何行时不画。
-                  ..._filmInfoCardBlock(),
-                  // 磁力区（番号补全的磁力项）：库里这个番号挂
-                  // 有磁力才画，信息卡之后、选集之前。
-                  ..._filmMagnetBlock(),
-                ],
+                  decoration: moyiCardDecoration(radius: 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: _filmSourceLines(lines),
+                  ),
+                ),
+                // 追剧 / 刷剧 / 一起看已上移至标题行小芯片（2026-12-10
+                // 用户令），这里不再另占一整行大按钮；详情工具行
+                // （分享 / 复制 / 刷新 / 页面净化开关）整行已删
+                // （同日用户令：那行没有用，开关一起去掉，不留空行）。
+                // 信息卡（番号补全）：站源卡片之后、选集之前；
+                // 整卡无任何行时不画。
+                ..._filmInfoCardBlock(),
+                // 磁力区（番号补全的磁力项）：库里这个番号挂
+                // 有磁力才画，信息卡之后、选集之前。
+                ..._filmMagnetBlock(),
+              ],
+            ),
+          ),
+          // 选集与简介复用现有区（自带左右 16 间距，与上面对齐）。
+          _episodeSection(),
+          _filmIntroSection(),
+          // 短评区（三源聚合去重）：有番号才挂，拿不到整区
+          // 隐藏；站内评论取站详情原字段。
+          if (_filmCode.isNotEmpty)
+            FilmShortReviewsSection(
+              code: _filmCode,
+              siteExtra: _filmDetail?.extra ?? const {},
+              loader: widget.shortReviewsLoader,
+            ),
+          ..._filmTmdbCastSection(),
+          // JavDB 三件（评论/相关清单/在线播放）：只挂影视布局
+          // （_filmMoyiDetail，磁力区所在的那套；短剧布局不走
+          // 这里），且只在有番号时挂——无番号作品整块不出现。
+          if (javdbSectionsVisibleFor(_filmCode))
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: JavdbDetailSections(
+                code: _filmCode,
+                client: _javdb,
+                repository: XiuxianAppRepository.shared,
+                onPlayLine: _playJavdbOnlineLine,
+                localPlans: _localPlansForJavdbSections,
+                onAutoPlayLine: _autoPlayJavdbOnlineLine,
+                // 进页自动播（2026-11-30）：本站无可播线路
+                // 落定后开门，在线搜线第一条可用自动开播。
+                entryAutoPlay: _entryAutoPlayOnline,
+                // 预约切线（2026-11-30）：片库页开预约模
+                // 式，点候选 = 预约，起播判死先切预约线。
+                reserveEnabled: true,
+                onReserveChanged: (version, line) {
+                  _reservedJavdbVersion = version;
+                  _reservedJavdbLine = line;
+                },
               ),
             ),
-            // 选集与简介复用现有区（自带左右 16 间距，与上面对齐）。
-            _episodeSection(),
-            _filmIntroSection(),
-            // 短评区（三源聚合去重）：有番号才挂，拿不到整区
-            // 隐藏；站内评论取站详情原字段。
-            if (_filmCode.isNotEmpty)
-              FilmShortReviewsSection(
-                code: _filmCode,
-                siteExtra: _filmDetail?.extra ?? const {},
-                loader: widget.shortReviewsLoader,
-              ),
-            ..._filmTmdbCastSection(),
-            // JavDB 三件（评论/相关清单/在线播放）：只挂影视布局
-            // （_filmMoyiDetail，磁力区所在的那套；短剧布局不走
-            // 这里），且只在有番号时挂——无番号作品整块不出现。
-            if (javdbSectionsVisibleFor(_filmCode))
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-                child: JavdbDetailSections(
-                  code: _filmCode,
-                  client: _javdb,
-                  repository: XiuxianAppRepository.shared,
-                  onPlayLine: _playJavdbOnlineLine,
-                  localPlans: _localPlansForJavdbSections,
-                  onAutoPlayLine: _autoPlayJavdbOnlineLine,
-                  // 进页自动播（2026-11-30）：本站无可播线路
-                  // 落定后开门，在线搜线第一条可用自动开播。
-                  entryAutoPlay: _entryAutoPlayOnline,
-                  // 预约切线（2026-11-30）：片库页开预约模
-                  // 式，点候选 = 预约，起播判死先切预约线。
-                  reserveEnabled: true,
-                  onReserveChanged: (version, line) {
-                    _reservedJavdbVersion = version;
-                    _reservedJavdbLine = line;
-                  },
-                ),
-              ),
-            _filmFillEmptyNote(),
-          ],
-        ),
+          _filmFillEmptyNote(),
+        ],
       ),
     );
   }

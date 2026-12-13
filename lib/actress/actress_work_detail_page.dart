@@ -2537,20 +2537,60 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
 
   // ================= 界面 =================
 
+  /// 整页背景图：本片剧照优先、海报回落。
+  String get _backdropUrl => _stills.isNotEmpty ? _stills.first : _poster;
+
   @override
   Widget build(BuildContext context) {
+    final backdrop = _backdropUrl;
     return Scaffold(
-      // 全透明口径：底只用中性黑承接海报留白，不带主题红。
+      // 全透明口径：底只用中性黑，不带主题红。
       backgroundColor: Colors.black,
-      body: SafeArea(
-        bottom: false,
-        child: Column(
-          children: [
-            _topBar(),
-            _posterArea(),
-            Expanded(child: _scrollBody()),
-          ],
-        ),
+      body: Stack(
+        children: [
+          const Positioned.fill(child: ColoredBox(color: Colors.black)),
+          // 背景图全页面显示（2026-12-13 用户令）：原只铺在
+          // 滚动区上半（contain 顶对齐），选集/推荐区黑底；
+          // 改整页底层 cover 铺满，顶栏/海报区/滚动区全程
+          // 透出同一张背景，滚动到哪背景都在。
+          if (backdrop.isNotEmpty)
+            Positioned.fill(
+              key: const ValueKey('work-detail-backdrop'),
+              child: ActressNetImage(
+                url: backdrop,
+                fit: BoxFit.cover,
+                alignment: Alignment.topCenter,
+              ),
+            ),
+          // 中性黑渐变罩保文字可读：上部透明透出原图，向下
+          // 渐深但背景仍透出，不带红色、不黑死下半页。
+          const Positioned.fill(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    Colors.transparent,
+                    Color(0x59000000),
+                    Color(0x8C000000),
+                  ],
+                  stops: [0.0, 0.45, 1.0],
+                ),
+              ),
+            ),
+          ),
+          SafeArea(
+            bottom: false,
+            child: Column(
+              children: [
+                _topBar(),
+                _posterArea(),
+                Expanded(child: _scrollBody()),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -2752,10 +2792,8 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
           : Stack(
               fit: StackFit.expand,
               children: [
-                // 舞台底就是页面底色：不拿同图放大打底、不模糊
-                // （2026-12-04 用户纠正：演员库详情页不是海报
-                // 墙，否掉 12.22 的同图模糊补边）。
-                const ColoredBox(color: Colors.black),
+                // 舞台透明：整页背景图透出（2026-12-13 全页
+                // 背景令），不另铺黑底、不模糊补边。
                 // 海报按自身比例完整显示：框随图比例走——宽图
                 // 宽度占满舞台、高度按比例；舞台本身是最大高
                 // 度上限（16/10 钉顶区兼内嵌播放器框），高图超
@@ -2872,176 +2910,154 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
         ),
       );
     }
-    // 网盘版式背景：本片剧照/海报完整显示全貌、清晰不模糊
-    // （2026-12-12 用户令：放大裁切看不了全面貌、不要模糊），
-    // contain 顶对齐，图外留白由纯色底 + 深色渐变罩补齐，
-    // 与网盘/影视详情同一呈现（无图回落纯色底）。
-    final backdrop = _stills.isNotEmpty ? _stills.first : _poster;
-    return Stack(
+    // 背景图已提到整页底层全页面显示（见 build），滚动区
+    // 本身透明，选集/推荐区不再黑底。
+    return ListView(
+      key: const ValueKey('work-detail-scroll'),
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 36),
       children: [
-        const Positioned.fill(child: ColoredBox(color: Colors.black)),
-        if (backdrop.isNotEmpty)
-          Positioned.fill(
-            key: const ValueKey('work-detail-backdrop'),
-            child: ActressNetImage(
-              url: backdrop,
-              fit: BoxFit.contain,
-              alignment: Alignment.topCenter,
-            ),
-          ),
-        // 全透明：不盖主题色渐变罩，海报/剧照整图透出。
-        ListView(
-          key: const ValueKey('work-detail-scroll'),
-          padding: const EdgeInsets.fromLTRB(16, 14, 16, 36),
-          children: [
-            // 统一版式（2026-12-12 用户令）：与网盘/影视详情
-            // 同一顺序——海报左标题右头区（标题/集数/分类/演员/
-            // 追剧刷剧一起看芯片）→ 站源卡 → 信息卡全字段 →
-            // 磁力 → 选集 → 简介 → 演员 → 剧照 → 相关推荐；
-            // 演员库特有数据（女优关联/磁力/JavDB 三件）保留
-            // 在统一版式内不丢。
-            _unifiedHeader(),
-            const SizedBox(height: 12),
-            _sourceCard(),
-            const SizedBox(height: 12),
-            _infoCard(),
-            if (_magnets.isNotEmpty || _dbMagnets.isNotEmpty) ...[
-              const SizedBox(height: 18),
-              _sectionTitle('磁力链接'),
-              const SizedBox(height: 8),
-              if (_magnets.isNotEmpty) _magnetsSection(),
-              if (_dbMagnets.isNotEmpty) ...[
-                if (_magnets.isNotEmpty) const SizedBox(height: 10),
-                _dbMagnetsSection(),
-              ],
-            ],
-            const SizedBox(height: 18),
-            _episodeSection(),
-            // 底线（2026-11-27 用户实报详情页全空白后定）：补全
-            // 链全部落定、仍没补到任何资料时，给一行中文说明，
-            // 不留海报标题以下全空白；番号信息卡与播放入口在
-            // 上面照常。有任何一区补到内容，这行就不出。
-            if (_fillSettled &&
-                _synopsis.isEmpty &&
-                _cast.isEmpty &&
-                _stills.isEmpty &&
-                _tags.isEmpty &&
-                _magnets.isEmpty &&
-                _alsoStarred.isEmpty &&
-                _mayLike.isEmpty) ...[
-              const SizedBox(height: 12),
-              Text(
-                _code.isNotEmpty
-                    ? '详细资料暂时没补到（各源都没查到这部片的资料），播放不受影响。'
-                    : '这部片暂时没有更多资料，播放不受影响。',
-                key: const ValueKey('work-detail-fill-note'),
-                style: TextStyle(color: Neon.textDim, fontSize: 12.5),
-              ),
-            ],
-            if (_synopsis.isNotEmpty) ...[
-              const SizedBox(height: 16),
-              _sectionTitle('简介'),
-              const SizedBox(height: 6),
-              Text(
-                // 有落盘译文默认中文显示，翻译失败回原文。
-                _synopsisZh.isNotEmpty ? _synopsisZh : _synopsis,
-                style: TextStyle(
-                  color: Neon.textDim,
-                  fontSize: 13,
-                  height: 1.55,
-                ),
-              ),
-            ],
-            if (_tags.isNotEmpty) ...[
-              const SizedBox(height: 18),
-              _sectionTitle('相关分类'),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final tag in _tags)
-                    ActressNeonPill(
-                      detailTransparent: true,
-                      label: tag,
-                      selected: false,
-                      onTap: () => _openTag(tag),
-                    ),
-                ],
-              ),
-            ],
-            if (_cast.isNotEmpty) ...[
-              const SizedBox(height: 18),
-              _sectionTitle('演员'),
-              const SizedBox(height: 8),
-              _castRow(),
-            ],
-            if (_stills.isNotEmpty) ...[
-              const SizedBox(height: 18),
-              Row(
-                children: [
-                  _sectionTitle('剧照'),
-                  const Spacer(),
-                  if (_stills.length > 3)
-                    InkWell(
-                      key: const ValueKey('work-detail-stills-all'),
-                      onTap: () => _openStills(0, all: true),
-                      child: Text(
-                        '全部 ${_stills.length} >',
-                        style: TextStyle(color: Neon.textDim, fontSize: 12),
-                      ),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              _stillsRow(),
-            ],
-            // 播放线路列表不上屏（2026-11-27 用户令隐藏）：海报
-            // 播放键背后自动竞速（本地 → 123AV → PH），全灭在播
-            // 放区显示「暂无可播线路」；线路状态文案不上屏。
-            // 裁决：AvPlay 的「在线平台」行与隐藏令相撞，以隐藏
-            // 令为准——不摆线路/平台列表、不单列平台行。
-            if (_alsoStarred.isNotEmpty || _mayLike.isNotEmpty) ...[
-              const SizedBox(height: 18),
-              _sectionTitle('相关推荐'),
-            ],
-            if (_alsoStarred.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              _sectionTitle('她们还演出过'),
-              const SizedBox(height: 8),
-              _worksRail(_alsoStarred, 'also'),
-            ],
-            if (_mayLike.isNotEmpty) ...[
-              const SizedBox(height: 18),
-              _sectionTitle('你可能也喜欢'),
-              const SizedBox(height: 8),
-              _worksRail(_mayLike, 'like'),
-            ],
-            // JavDB 三件（评论/相关清单/在线播放）：滚动内容最末尾的
-            // 独立内容区，与海报播放键背后的竞速/隐藏线路口径无关；
-            // 番号解析无精确命中时组件自己不渲染。在线页签除固定
-            // 六家外一并搜本地站（localPlans）；探到的线路经
-            // onProbeFound 接入本页线路池当真线路（新令 5），自动
-            // 播受数据库优先压住（新令 6，见 _javdbAutoPlaySuppressed）。
-            if (_code.isNotEmpty) ...[
-              const SizedBox(height: 18),
-              JavdbDetailSections(
-                code: _code,
-                client: _javdb,
-                repository: widget.repository,
-                onPlayLine: _playJavdbOnlineLine,
-                probeService: widget.javdbProbeService,
-                localPlans: _localPlansForJavdbSections,
-                onAutoPlayLine: _autoPlayJavdbOnlineLine,
-                onProbeFound: _adoptCrossSiteResult,
-                autoPlaySuppressed: _javdbAutoPlaySuppressed,
-                // 裁决 #13：本页进页自动起播，预搜批「未开页签
-                // 不自动播」的门在本页摘除（片库详情页仍保留）。
-                autoPlayNeedsTabOpen: false,
-              ),
-            ],
+        // 统一版式（2026-12-12 用户令）：与网盘/影视详情
+        // 同一顺序——海报左标题右头区（标题/集数/分类/演员/
+        // 追剧刷剧一起看芯片）→ 站源卡 → 信息卡全字段 →
+        // 磁力 → 选集 → 简介 → 演员 → 剧照 → 相关推荐；
+        // 演员库特有数据（女优关联/磁力/JavDB 三件）保留
+        // 在统一版式内不丢。
+        _unifiedHeader(),
+        const SizedBox(height: 12),
+        _sourceCard(),
+        const SizedBox(height: 12),
+        _infoCard(),
+        if (_magnets.isNotEmpty || _dbMagnets.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          _sectionTitle('磁力链接'),
+          const SizedBox(height: 8),
+          if (_magnets.isNotEmpty) _magnetsSection(),
+          if (_dbMagnets.isNotEmpty) ...[
+            if (_magnets.isNotEmpty) const SizedBox(height: 10),
+            _dbMagnetsSection(),
           ],
-        ),
+        ],
+        const SizedBox(height: 18),
+        _episodeSection(),
+        // 底线（2026-11-27 用户实报详情页全空白后定）：补全
+        // 链全部落定、仍没补到任何资料时，给一行中文说明，
+        // 不留海报标题以下全空白；番号信息卡与播放入口在
+        // 上面照常。有任何一区补到内容，这行就不出。
+        if (_fillSettled &&
+            _synopsis.isEmpty &&
+            _cast.isEmpty &&
+            _stills.isEmpty &&
+            _tags.isEmpty &&
+            _magnets.isEmpty &&
+            _alsoStarred.isEmpty &&
+            _mayLike.isEmpty) ...[
+          const SizedBox(height: 12),
+          Text(
+            _code.isNotEmpty
+                ? '详细资料暂时没补到（各源都没查到这部片的资料），播放不受影响。'
+                : '这部片暂时没有更多资料，播放不受影响。',
+            key: const ValueKey('work-detail-fill-note'),
+            style: TextStyle(color: Neon.textDim, fontSize: 12.5),
+          ),
+        ],
+        if (_synopsis.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          _sectionTitle('简介'),
+          const SizedBox(height: 6),
+          Text(
+            // 有落盘译文默认中文显示，翻译失败回原文。
+            _synopsisZh.isNotEmpty ? _synopsisZh : _synopsis,
+            style: TextStyle(color: Neon.textDim, fontSize: 13, height: 1.55),
+          ),
+        ],
+        if (_tags.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          _sectionTitle('相关分类'),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final tag in _tags)
+                ActressNeonPill(
+                  detailTransparent: true,
+                  label: tag,
+                  selected: false,
+                  onTap: () => _openTag(tag),
+                ),
+            ],
+          ),
+        ],
+        if (_cast.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          _sectionTitle('演员'),
+          const SizedBox(height: 8),
+          _castRow(),
+        ],
+        if (_stills.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          Row(
+            children: [
+              _sectionTitle('剧照'),
+              const Spacer(),
+              if (_stills.length > 3)
+                InkWell(
+                  key: const ValueKey('work-detail-stills-all'),
+                  onTap: () => _openStills(0, all: true),
+                  child: Text(
+                    '全部 ${_stills.length} >',
+                    style: TextStyle(color: Neon.textDim, fontSize: 12),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          _stillsRow(),
+        ],
+        // 播放线路列表不上屏（2026-11-27 用户令隐藏）：海报
+        // 播放键背后自动竞速（本地 → 123AV → PH），全灭在播
+        // 放区显示「暂无可播线路」；线路状态文案不上屏。
+        // 裁决：AvPlay 的「在线平台」行与隐藏令相撞，以隐藏
+        // 令为准——不摆线路/平台列表、不单列平台行。
+        if (_alsoStarred.isNotEmpty || _mayLike.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          _sectionTitle('相关推荐'),
+        ],
+        if (_alsoStarred.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          _sectionTitle('她们还演出过'),
+          const SizedBox(height: 8),
+          _worksRail(_alsoStarred, 'also'),
+        ],
+        if (_mayLike.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          _sectionTitle('你可能也喜欢'),
+          const SizedBox(height: 8),
+          _worksRail(_mayLike, 'like'),
+        ],
+        // JavDB 三件（评论/相关清单/在线播放）：滚动内容最末尾的
+        // 独立内容区，与海报播放键背后的竞速/隐藏线路口径无关；
+        // 番号解析无精确命中时组件自己不渲染。在线页签除固定
+        // 六家外一并搜本地站（localPlans）；探到的线路经
+        // onProbeFound 接入本页线路池当真线路（新令 5），自动
+        // 播受数据库优先压住（新令 6，见 _javdbAutoPlaySuppressed）。
+        if (_code.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          JavdbDetailSections(
+            code: _code,
+            client: _javdb,
+            repository: widget.repository,
+            onPlayLine: _playJavdbOnlineLine,
+            probeService: widget.javdbProbeService,
+            localPlans: _localPlansForJavdbSections,
+            onAutoPlayLine: _autoPlayJavdbOnlineLine,
+            onProbeFound: _adoptCrossSiteResult,
+            autoPlaySuppressed: _javdbAutoPlaySuppressed,
+            // 裁决 #13：本页进页自动起播，预搜批「未开页签
+            // 不自动播」的门在本页摘除（片库详情页仍保留）。
+            autoPlayNeedsTabOpen: false,
+          ),
+        ],
       ],
     );
   }

@@ -1,3 +1,4 @@
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/actress/actress_neon.dart';
@@ -27,6 +28,34 @@ void main() {
         expect(c.g, c.b);
       }
     }
+  });
+
+  testWidgets('详情背景图全页面铺满：cover 不再只占上半', (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: MoyiDetailBackground(
+          imageUrl: 'https://example.com/backdrop.jpg',
+          child: SizedBox.expand(),
+        ),
+      ),
+    );
+    final image = tester.widget<CachedNetworkImage>(
+      find.byKey(const ValueKey('moyi-detail-background-image')),
+    );
+    // cover 铺满整页，下半选集/推荐区也有背景，不再黑底。
+    expect(image.fit, BoxFit.cover);
+    expect(image.alignment, Alignment.topCenter);
+    // 背景层占满整页（Positioned.fill），不是只包头区一块。
+    final positioned = tester.widget<Positioned>(
+      find.ancestor(
+        of: find.byKey(const ValueKey('moyi-detail-background-image')),
+        matching: find.byType(Positioned),
+      ),
+    );
+    expect(positioned.left, 0);
+    expect(positioned.right, 0);
+    expect(positioned.top, 0);
+    expect(positioned.bottom, 0);
   });
 
   testWidgets('详情胶囊半透明黑底白描边，不跟主题', (tester) async {

@@ -183,13 +183,15 @@ TextStyle moyiGoldLineStyle = TextStyle(
   color: moyiGold,
 );
 
-/// 剧照背景：剧照/海报原图**完整显示全貌、清晰不模糊**
-/// （2026-12-12 用户令：背景图放大裁切看不了全面貌、不要模糊）——
-/// 主图 contain 按比例整图放进页面顶部，不放大不裁切；图外留白
-/// 由深紫蓝渐变底补齐，再盖一层深色渐变罩保证文字可读。
+/// 剧照背景：剧照/海报原图**全页面显示、清晰不模糊**
+/// （2026-12-13 用户令：背景图只在上半、下半黑底没显示——
+/// 改 cover 铺满整页，滚动全程背景都在；海报本体仍在头区
+/// 按比例完整显示，背景层只作整页底图）。全透明口径不变：
+/// 不带主题红/紫，只盖中性黑渐变罩保证文字可读。
 ///
-/// [imageUrl] 为空时只画深紫蓝渐变底。调用方按「剧照优先、海报回落」
-/// 算好地址传进来。
+/// [imageUrl] 为空时只画中性黑底。调用方按「剧照优先、海报回落」
+/// 算好地址传进来，并把本组件放在整页 Stack 底层
+/// （Positioned.fill），不要只包头区一块。
 class MoyiDetailBackground extends StatelessWidget {
   const MoyiDetailBackground({
     super.key,
@@ -204,32 +206,36 @@ class MoyiDetailBackground extends StatelessWidget {
   Widget build(BuildContext context) {
     return Stack(
       children: [
-        // 全透明口径（2026-12-13 用户令）：底只用中性黑承接
-        // 主图留白，不带主题红/紫渐变，海报整图透出。
+        // 全透明口径（2026-12-13 用户令）：底只用中性黑，
+        // 不带主题红/紫渐变。
         const Positioned.fill(child: ColoredBox(color: Colors.black)),
         if (imageUrl.isNotEmpty)
           Positioned.fill(
             child: CachedNetworkImage(
               key: const ValueKey('moyi-detail-background-image'),
               imageUrl: imageUrl,
-              // contain 整图全貌、顶部对齐：横图按宽适配、
-              // 竖海报按高适配，都不放大裁切。
-              fit: BoxFit.contain,
+              // cover 铺满整页（2026-12-13 用户令）：横图不再
+              // 只占上半、下半黑底；顶对齐保画面主体在上部。
+              fit: BoxFit.cover,
               alignment: Alignment.topCenter,
               errorWidget: (_, _, _) => const SizedBox.shrink(),
               placeholder: (_, _) => const SizedBox.shrink(),
             ),
           ),
-        // 只留底部中性黑渐变保文字可读，上部全透明透出原图，
-        // 不盖主题色罩。
+        // 中性黑渐变罩保文字可读：上部透明透出原图，向下
+        // 渐深但背景仍透出，不盖主题色罩、不黑死下半页。
         const Positioned.fill(
           child: DecoratedBox(
             decoration: BoxDecoration(
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                colors: [Colors.transparent, Color(0xCC000000)],
-                stops: [0.45, 1.0],
+                colors: [
+                  Colors.transparent,
+                  Color(0x59000000),
+                  Color(0x8C000000),
+                ],
+                stops: [0.0, 0.45, 1.0],
               ),
             ),
           ),
