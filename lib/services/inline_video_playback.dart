@@ -1279,6 +1279,8 @@ class InlineVideoPlayback {
     if (!_current(generation, player) || !player.firstFrameRendered) return;
     if (!_hasDisplayed) _hasDisplayed = true;
     firstFrame.value = true;
+    // 真出画了：本集自动重取额度恢复，下次断链还能再救一次。
+    _freshRetried.clear();
   }
 
   /// 边播边预解析下一集的播放地址（只解析地址、不下载媒体字节）：
@@ -1348,8 +1350,40 @@ class InlineVideoPlayback {
     completed.value = true;
   }
 
+  /// 已自动重取过的集（seriesId|itemId）：每集只自动重取一次，
+  /// 出首帧即清，防死链无限重试。
+  final _freshRetried = <String>{};
+
   Future<void> _fail(Object failure) async {
     if (_disposed) return;
+    // 网盘直链是会话链（115 f 校验/过期即 403「视频暂时无法
+    // 播放」，HEYZO-2821 实报）：失败先逐出本集源缓存，否则
+    // 重试按钮 10 分钟内一直命中同一条死链；再自动重取一次
+    // 新链起播（115 重取时引擎探到直链被拒会落转码兜底），
+    // 重取仍败才显错误层。
+    final series = _active;
+    final index = _activeIndex;
+    final episodeId =
+        (index != null && index >= 0 && index < _episodes.length)
+        ? _episodes[index].itemId
+        : null;
+    if (episodeId != null) _sources.invalidate(episodeId);
+    final retryKey = series == null || episodeId == null
+        ? null
+        : '${series.seriesId ?? series.id}|$episodeId';
+    final issue = PlaybackIssue.fromError(failure);
+    if (series != null &&
+        index != null &&
+        retryKey != null &&
+        !_freshRetried.contains(retryKey) &&
+        (issue == PlaybackIssue.unavailable ||
+            issue == PlaybackIssue.service)) {
+      _freshRetried.add(retryKey);
+      await _teardown();
+      if (_disposed) return;
+      await activate(series, startEpisodeIndex: index);
+      return;
+    }
     ++_generation;
     error.value = failure is NativePlaybackException
         ? PlaybackIssue.fromError(failure).title

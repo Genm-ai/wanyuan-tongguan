@@ -3302,6 +3302,17 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     );
   }
 
+  /// 站源卡第二行起的线路名：在播线路名优先；没在播时网盘
+  /// 池有线就显网盘名（115网盘等）；都没有才回在线播放。
+  List<String> _sourceLineLabels() {
+    final playing = _lines.where((line) => line.id == _playingLineId);
+    if (playing.isNotEmpty) return [playing.first.label];
+    final drive = _lines.where((line) => line.id.startsWith('cloud-'));
+    if (drive.isNotEmpty) return [drive.first.label];
+    if (widget.onlineSource != null) return const ['在线播放'];
+    return const [];
+  }
+
   /// 站源卡（照网盘/影视详情）：演员库来源一行，在线入口
   /// 再加在线播放一行；线路列表不上屏口径不变。
   Widget _sourceCard() {
@@ -3314,9 +3325,11 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text('站源：演员库', style: TextStyle(color: Neon.text, fontSize: 13.5)),
-          if (widget.onlineSource != null) ...[
+          // 显示是哪个网盘/哪条线路（2026-12-13 用户令）：
+          // 在播线路优先，其次网盘池线路，不只显「在线播放」。
+          for (final label in _sourceLineLabels()) ...[
             const SizedBox(height: 6),
-            Text('站源：在线播放', style: TextStyle(color: Neon.text, fontSize: 13.5)),
+            Text('站源：$label', style: TextStyle(color: Neon.text, fontSize: 13.5)),
           ],
         ],
       ),

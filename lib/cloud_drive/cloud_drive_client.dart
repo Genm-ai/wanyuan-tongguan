@@ -143,6 +143,21 @@ class CloudDriveContentClient implements DramaSiteContentClient {
 
   String get _source => 'cloud:$providerId';
 
+  /// 网盘显示名（2026-12-13 用户令「应该要显示那个网盘」）：
+  /// 详情站源/线路行显具体网盘，不再落默认「在线播放」。
+  /// 与各 provider 的 displayName 同口径，未知 id 回「网盘」。
+  String get providerDisplayName => switch (providerId) {
+    'pan115' => '115网盘',
+    'pikpak' => 'PikPak网盘',
+    'guangya' => '光鸭云盘',
+    'telegram' => 'TG网盘',
+    'quark' => '夸克网盘',
+    'baidu' => '百度网盘',
+    'aliyun' => '阿里云盘',
+    'yun139' => '移动云盘',
+    _ => '网盘',
+  };
+
   /// catalog/search 见过的引擎 Drama 原样缓存（detail 重建用），
   /// 简单 FIFO，上限与引擎条目缓存同量级。
   final Map<String, Drama> _seen = {};
@@ -290,6 +305,11 @@ class CloudDriveContentClient implements DramaSiteContentClient {
       cover: detailDrama.cover,
       synopsis: synopsisParts.join('\n'),
       extra: {
+        // 线路名带具体网盘（详情 _filmLines 读 vod_play_from）：
+        // 此前不带，网盘详情一律显「在线播放」，用户分不清
+        // 是哪个网盘在播（HEYZO-2821 实报）。
+        'vod_play_from': providerDisplayName,
+        'source': providerDisplayName,
         if (result.tags.isNotEmpty)
           '标签': result.tags.map((tag) => tag.name).join(' · '),
       },
