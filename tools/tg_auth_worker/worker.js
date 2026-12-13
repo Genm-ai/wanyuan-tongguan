@@ -60,6 +60,34 @@ const DEFAULT_PANEL_URL = 'https://tgauth.ystv.top/panel';
 const DEFAULT_GROUP_URL = 'https://t.me/+KcwQEM-7SqA0M2Rl'; // 鸿蒙群邀请链接
 const DEFAULT_RELEASE_REPO = 'hoyittvggfh45/wanyuan-tongguan';
 
+// 2026-12-13（用户报「领取失败，稍后再试」）：CF KV 有每日写入额度，
+// 额度满/瞬时抖动时 put 会抛错——以前一路抛到 handleRequest 外面变成
+// 500，面板只能显示「领取失败」。改成写失败不炸、由调用处决定降级：
+// 凭证下发、check 续期这类写不是为了结果正确性（读到的旧记录照样能
+// 签凭证），写失败绝不该让用户用不了。
+async function safePut(env, key, value, opts) {
+  try {
+    await env.TG_AUTH.put(key, value, opts);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function safeDelete(env, key) {
+  try {
+    await env.TG_AUTH.delete(key);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// /check 的 last_seen 刷新节流：软件每隔几分钟就 /check 一次，原来每次
+// 写两条 KV，一天下来光刷新就能把免费额度写满。半小时内不重复写，
+// 凭证照发（24h 有效，不靠 last_seen）。
+const CHECK_TOUCH_SECONDS = 30 * 60;
+
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -168,12 +196,23 @@ async function checkMember(env, tgId, fetchImpl, { cachePositive = false } = {})
     const hit = memberCache.get(env.TG_AUTH)?.get(String(tgId));
     if (hit && Date.now() - hit.at < MEMBER_CACHE_MS) return hit.value;
   }
-  const res = await tgApi(
+  // TG API 偶发抖动/限流会让整次鉴权报 lookup_failed（用户看到「领取
+  // 失败，稍后再试」）。查群成员是幂等只读，失败立刻重试一次即可，
+  // 别让一次 5xx 把用户挡在门外。
+  let res = await tgApi(
     env,
     'getChatMember',
     { chat_id: chatId, user_id: tgId },
     fetchImpl,
   );
+  if (!res.ok) {
+    res = await tgApi(
+      env,
+      'getChatMember',
+      { chat_id: chatId, user_id: tgId },
+      fetchImpl,
+    );
+  }
   if (!res.ok) return { ok: false, inGroup: false };
   const value = { ok: true, inGroup: isInChat(res.result), status: res.result?.status };
   if (cachePositive && value.inGroup) {
@@ -215,22 +254,54 @@ async function bindDevice(env, deviceId, tgId, now, deviceName = '') {
     if (old.device_id === deviceId &&
         (!cleanDeviceName(deviceName) ||
          old.device_name === cleanDeviceName(deviceName))) {
-      return;
+      return true; // 幂等重放：本来就已经绑好，算写成功
     }
     if (old.device_id !== deviceId) {
-      await env.TG_AUTH.delete(`device:${old.device_id}`);
+      await safeDelete(env, `device:${old.device_id}`);
     }
   }
   const boundAt = now();
   const name = cleanDeviceName(deviceName);
-  await env.TG_AUTH.put(
+  // 两条记录缺一条都绑不成，所以这里必须都写成功才算成功；额度满时返回
+  // false，由调用处回 busy（面板提示稍等），而不是抛 500 变「领取失败」。
+  const okDevice = await safePut(
+    env,
     `device:${deviceId}`,
     JSON.stringify({ tg_id: tgId, bound_at: boundAt, last_seen: boundAt, device_name: name }),
   );
-  await env.TG_AUTH.put(
+  const okTg = await safePut(
+    env,
     `tg:${tgId}`,
     JSON.stringify({ device_id: deviceId, bound_at: boundAt, last_seen: boundAt, device_name: name }),
   );
+  return okDevice && okTg;
+}
+
+/// 2026-12-13 用户令「机器人注册自动注册」：面板从 Mini App 的
+/// startapp 参数带上本机 device_id（壳子点「一键自动注册」时拼
+/// `?startapp=dev_<deviceId>`），面板一打开就把 device <-> tg 绑好，
+/// 用户不用复制注册 ID、不用回软件粘贴——壳子那边 3 秒轮一次 /check，
+/// 绑上就自动解锁。
+/// 返回 {ok:true, already} / {error:'not_member'|'already_bound'|'lookup_failed'|'busy'}。
+async function autoBindByDevice(env, tgId, deviceId, now, fetchImpl, {
+  rebind = false,
+  deviceName = '',
+  member: prefetchedMember = null,
+} = {}) {
+  if (!validDeviceId(deviceId)) return { error: 'bad_device' };
+  const member = prefetchedMember ?? await checkMember(env, tgId, fetchImpl);
+  if (!member.ok) return { error: 'lookup_failed' };
+  if (!member.inGroup) return { error: 'not_member' };
+  const bound = await boundRecord(env, tgId);
+  if (bound) {
+    if (bound.device_id === deviceId) return { ok: true, already: true };
+    if (!rebind) return { error: 'already_bound' };
+    await safeDelete(env, `device:${bound.device_id}`);
+    await safeDelete(env, `tg:${tgId}`);
+  }
+  const wrote = await bindDevice(env, deviceId, tgId, now, deviceName);
+  if (!wrote) return { error: 'busy' };
+  return { ok: true, already: false };
 }
 
 // 已绑定记录（无则 null）。面板显设备信息、重绑门都走它。
@@ -657,7 +728,8 @@ async function handleRequestInner(request, env, deps = {}) {
           if (!member.inGroup) {
             return json({ in_group: false, reason: 'not_member', tg_id: done.tg_id });
           }
-          await bindDevice(env, body.device_id, done.tg_id, now, body.device_name);
+          const wrote = await bindDevice(env, body.device_id, done.tg_id, now, body.device_name);
+          if (!wrote) return json({ in_group: false, reason: 'quota_exceeded' });
           return json(await issueUnlock(env, body.device_id, done.tg_id, now));
         }
         return json({ in_group: false, reason: 'used_reg' });
@@ -676,12 +748,17 @@ async function handleRequestInner(request, env, deps = {}) {
       return json({ in_group: false, reason: 'not_member', tg_id: rec.tg_id });
     }
     // 一次性：成功才删，防重放；先落回执再删码，响应丢失可幂等补发。
-    await env.TG_AUTH.put(`regdone:${regId}`,
+    await safePut(env, `regdone:${regId}`,
       JSON.stringify({ device_id: body.device_id, tg_id: rec.tg_id }),
       { expirationTtl: REG_KV_TTL_SECONDS });
-    await env.TG_AUTH.delete(`reg:${regId}`);
-    await env.TG_AUTH.delete(`regof:${rec.tg_id}`);
-    await bindDevice(env, body.device_id, rec.tg_id, now, body.device_name);
+    const wrote = await bindDevice(env, body.device_id, rec.tg_id, now, body.device_name);
+    if (!wrote) {
+      // 设备绑定没写进去：码先不删（还能再用）。KV 写满才会走到这，
+      // 明示 quota_exceeded（面板提示额度满、明早恢复），不伪装成普通忙。
+      return json({ in_group: false, reason: 'quota_exceeded' });
+    }
+    await safeDelete(env, `reg:${regId}`);
+    await safeDelete(env, `regof:${rec.tg_id}`);
     return json(await issueUnlock(env, body.device_id, rec.tg_id, now));
   }
 
@@ -725,6 +802,18 @@ async function handleRequestInner(request, env, deps = {}) {
     const user = await verifyInitData(body.initData, env.BOT_TOKEN, now());
     if (!user) return json({ error: 'bad_init_data' }, 403);
     if (url.pathname === '/api/reg') {
+      // 2026-12-13「一键自动注册」：面板带着本机 device_id 来，直接
+      // 绑好就返回，不用发码再回软件粘。失败再退回发码老路。
+      if (validDeviceId(body.device_id)) {
+        const auto = await autoBindByDevice(env, user.id, body.device_id, now,
+          fetchImpl, { rebind: body.rebind === true, deviceName: body.device_name });
+        if (auto.ok) {
+          return json({ ok: true, bound: true, auto: true, already: !!auto.already });
+        }
+        if (auto.error !== 'busy' && auto.error !== 'lookup_failed') {
+          return json({ ok: false, reason: auto.error });
+        }
+      }
       const issued = await issueRegId(env, user.id, fetchImpl, now,
         { rebind: body.rebind === true });
       if (issued.error) return json({ ok: false, reason: issued.error });
@@ -739,8 +828,16 @@ async function handleRequestInner(request, env, deps = {}) {
     // 点开面板自动注册：自动检测在不在鸿蒙群，在群且未绑定自动
     // 分发注册 ID（不用点注册按钮）；不在群不发码提示进群；
     // 已绑定不发码显设备，换设备仍走按钮二次确认重绑。
+    // 2026-12-13：面板若带着本机 device_id 来（软件「一键自动注册」），
+    // 直接绑好，连码都不用，壳子轮 /check 就解锁。
+    let autoBind = null;
+    if (validDeviceId(body.device_id)) {
+      autoBind = await autoBindByDevice(env, user.id, body.device_id, now,
+        fetchImpl, { deviceName: body.device_name, member });
+    }
+    const nowBound = bound != null || autoBind?.ok === true;
     let autoReg = null;
-    if (!bound) {
+    if (!nowBound) {
       if (!member.ok) autoReg = { ok: false, reason: 'lookup_failed' };
       else if (!member.inGroup) autoReg = { ok: false, reason: 'not_member' };
       else {
@@ -763,13 +860,20 @@ async function handleRequestInner(request, env, deps = {}) {
         in_channel: member.inGroup,
         status: member.status ?? null,
       },
-      bound: bound != null,
+      bound: nowBound,
+      auto_bound: autoBind?.ok === true,
+      auto_reason: autoBind && !autoBind.ok ? autoBind.error : null,
       device: bound ? {
         name: bound.device_name || '',
         tail: String(bound.device_id ?? '').slice(-6),
         bound_at: bound.bound_at ?? null,
         last_seen: bound.last_seen ?? bound.bound_at ?? null,
-      } : null,
+      } : (autoBind?.ok ? {
+        name: '',
+        tail: String(body.device_id ?? '').slice(-6),
+        bound_at: now(),
+        last_seen: now(),
+      } : null),
       auto_reg: autoReg,
       sites: siteHall(env),
       release,
@@ -833,6 +937,25 @@ async function handleRequestInner(request, env, deps = {}) {
     // /start 主菜单·要注册ID /panel 打开面板 /mydev 我的设备
     // /status 鉴权状态 /download 软件下载 /help 使用帮助
     if (command === '/start') {
+      // 软件「一键自动注册」用 https://t.me/bot?startapp=dev_<id> 打开，
+      // 这里拿到 payload 就直接给一个带 device 的面板按钮：点一下面板
+      // 自动绑定，用户不用复制注册 ID。
+      const payloadArg = text.split(/\s+/)[1] || '';
+      const autoDevice = /^dev_([A-Za-z0-9_-]{16,128})$/.exec(payloadArg);
+      if (autoDevice) {
+        await tgApi(env, 'sendMessage', {
+          chat_id: chatId,
+          text: '点下面「打开面板并自动绑定」，新设备就绑好了（在鸿蒙群内即可），'
+            + '回软件几秒后自动解锁，不用复制注册 ID。',
+          reply_markup: {
+            inline_keyboard: [[{
+              text: '打开面板并自动绑定',
+              web_app: { url: `${env.PANEL_URL || DEFAULT_PANEL_URL}?startapp=dev_${autoDevice[1]}` },
+            }]],
+          },
+        }, fetchImpl);
+        return json({ ok: true });
+      }
       await handleBotAction(env, fetchImpl, now, 'start', tgId, chatId);
     } else if (command === '/panel' || text === '面板') {
       await handleBotAction(env, fetchImpl, now, 'panel', tgId, chatId);
@@ -964,6 +1087,24 @@ export const PANEL_HTML = `<!DOCTYPE html>
   if (tg) { tg.ready(); tg.expand(); }
   var initData = tg ? tg.initData : '';
   var regId = '';
+  // 软件「一键自动注册」用 ?startapp=dev_<deviceId> 打开本面板，这里
+  // 解析出来随请求一起发：Worker 直接绑 device <-> tg，用户不用复制
+  // 注册 ID、不用回软件粘贴，壳子轮 /check 就自动解锁。
+  var startParam =
+    tg && tg.initDataUnsafe ? String(tg.initDataUnsafe.start_param || '') : '';
+  if (!startParam) {
+    // 兜底：inline web_app 按钮/直接带 query 打开时 start_param 可能没注进
+    // initData，从地址栏再捞一遍。
+    try {
+      var qs = new URLSearchParams(window.location.search);
+      startParam = qs.get('tgWebAppStartParam') || qs.get('startapp') || '';
+    } catch (e) { startParam = ''; }
+  }
+  var deviceId = '';
+  (function () {
+    var m = /^dev_([A-Za-z0-9_-]{16,128})$/.exec(startParam);
+    if (m) deviceId = m[1];
+  })();
   function show(name) {
     ['bind','sites','dl'].forEach(function (n) {
       document.getElementById('page-' + n).classList.toggle('hide', n !== name);
@@ -989,7 +1130,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
     if (!n) return '-';
     return (n / 1048576).toFixed(1) + ' MB';
   }
-  post('/api/panel', { initData: initData }).then(function (d) {
+  post('/api/panel', { initData: initData, device_id: deviceId }).then(function (d) {
     if (!d.ok) {
       document.getElementById('u-name').textContent = '请从机器人面板打开';
       return;
@@ -1001,6 +1142,15 @@ export const PANEL_HTML = `<!DOCTYPE html>
       !d.channel.known ? '查不到' : d.channel.in_channel ? '在鸿蒙群内' : '不在鸿蒙群内';
     document.getElementById('u-bound').textContent =
       d.bound ? '已绑定设备' : '还没绑定';
+    if (d.auto_bound) {
+      // 一键自动注册：面板已经把本机绑好，回软件即可（软件 3 秒内自动解锁）。
+      document.getElementById('reg-id').textContent = '已自动绑定本机';
+      document.getElementById('reg-hint').textContent =
+        '不用复制注册 ID：本机已绑定成功，正在回软件自动解锁…';
+      document.getElementById('claim-btn').classList.add('hide');
+      document.getElementById('rebind-btn').classList.remove('hide');
+      setTimeout(function () { if (tg && tg.close) tg.close(); }, 1800);
+    }
     if (d.bound && d.device) {
       var fmtT = function (t) {
         return t ? new Date(t * 1000).toLocaleString('zh-CN', { hour12: false }) : '-';
@@ -1068,7 +1218,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
     }
   }
   var claiming = false;
-  function claimReg(rebind) {
+  function claimReg(rebind, retried) {
     if (claiming) return;
     claiming = true;
     var btn = document.getElementById(rebind ? 'rebind-btn' : 'claim-btn');
@@ -1077,14 +1227,24 @@ export const PANEL_HTML = `<!DOCTYPE html>
     btn.textContent = '注册中…请稍等';
     document.getElementById('reg-id').textContent = '领取中…';
     document.getElementById('reg-hint').textContent =
-      '正在发注册 ID，接口较慢请等几秒，不要重复点。';
+      '正在注册，接口较慢请等几秒，不要重复点。';
     var done = function () {
       claiming = false;
       btn.disabled = false;
       btn.textContent = oldText;
     };
-    post('/api/reg', { initData: initData, rebind: !!rebind }).then(function (d) {
+    var body = { initData: initData, rebind: !!rebind };
+    if (deviceId) body.device_id = deviceId;
+    post('/api/reg', body).then(function (d) {
       done();
+      if (d.ok && d.bound) {
+        // 本机直接绑好（一键自动注册）：不用码，回软件自动解锁。
+        document.getElementById('reg-id').textContent = '已自动绑定本机';
+        document.getElementById('reg-hint').textContent =
+          '不用复制注册 ID：本机已绑定成功，正在回软件自动解锁…';
+        setTimeout(function () { if (tg && tg.close) tg.close(); }, 1800);
+        return;
+      }
       if (d.ok) {
         regId = d.reg_id;
         document.getElementById('reg-id').textContent = regId;
@@ -1093,11 +1253,23 @@ export const PANEL_HTML = `<!DOCTYPE html>
           (d.rebound ? '旧设备绑定已作废。' : '');
         copyReg(true);
       } else {
+        var reason = d.reason;
+        if (!retried && (reason === 'busy' || reason === 'lookup_failed')) {
+          // 服务端忙/KV 额度瞬时满/TG 抖动：等一会儿自己再来一次，
+          // 不让用户看到「领取失败」就懵在那儿。
+          document.getElementById('reg-id').textContent = '正在自动重试…';
+          document.getElementById('reg-hint').textContent =
+            '服务器忙了一下，正在自动重试，请稍等。';
+          setTimeout(function () { claimReg(rebind, true); }, 1800);
+          return;
+        }
         document.getElementById('reg-id').textContent =
           d.reason === 'not_member' ? '不在鸿蒙群内，进群再领'
           : d.reason === 'already_bound' ? '已绑定，不用重复注册'
           : d.reason === 'quota_exceeded' ? '服务器额度满了，明早 8 点恢复'
-          : '领取失败，稍后再试';
+          : d.reason === 'busy' || d.reason === 'lookup_failed'
+            ? '服务器忙，点按钮再来一次'
+          : '领取失败，点按钮重试';
       }
     }).catch(function () {
       done();

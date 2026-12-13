@@ -27,3 +27,12 @@ const Duration kTgAuthVerifyWindow = Duration(minutes: 2);
 
 /// 鸿蒙群邀请链接（鉴权查鸿蒙群成员，无需关注频道）。
 const String kTgGroupInviteUrl = 'https://t.me/+KcwQEM-7SqA0M2Rl';
+
+/// 一键自动注册链接（2026-12-13 用户令「机器人注册自动注册」）：
+/// 带着本机 device_id 直接打开机器人面板（Mini App startapp 参数），
+/// Worker 收到后在面板里就把 device <-> tg 绑好，用户不用复制注册 ID、
+/// 不用回软件粘贴——软件这边轮询 /check，绑上就自动解锁。
+Uri tgAuthAutoBindUri(String deviceId) => Uri.parse(
+      'https://t.me/${kTgAuthBotUsername.replaceFirst('@', '')}'
+      '?startapp=dev_${Uri.encodeComponent(deviceId)}',
+    );
