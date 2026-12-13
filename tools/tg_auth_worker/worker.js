@@ -298,10 +298,12 @@ export async function latestRelease(env, fetchImpl, now) {
     sha256_url: null,
     dynamic: false,
   };
+  let stale = null;
   const cached = await env.TG_AUTH.get('cache:release');
   if (cached) {
     try {
       const rec = JSON.parse(cached);
+      if (rec.data && rec.data.tag) stale = rec.data;
       if (now() - rec.at < RELEASE_CACHE_SECONDS) return rec.data;
     } catch (_) {
       // 缓存坏了就现拉。
@@ -317,7 +319,7 @@ export async function latestRelease(env, fetchImpl, now) {
         },
       },
     );
-    if (res.status !== 200) return fallback;
+    if (res.status !== 200) return stale ?? fallback; // GitHub 限流/抽风先显旧缓存，不显读取失败
     const rel = await res.json();
     const assets = Array.isArray(rel.assets) ? rel.assets : [];
     const apk = assets.find((a) => /\.apk$/i.test(a.name ?? ''));
@@ -346,11 +348,11 @@ export async function latestRelease(env, fetchImpl, now) {
     await env.TG_AUTH.put(
       'cache:release',
       JSON.stringify({ at: now(), data }),
-      { expirationTtl: RELEASE_CACHE_SECONDS * 2 },
+      { expirationTtl: 86400 },
     );
     return data;
   } catch (_) {
-    return fallback;
+    return stale ?? fallback;
   }
 }
 
@@ -807,9 +809,19 @@ export const PANEL_HTML = `<!DOCTYPE html>
     });
   }
   function post(path, body) {
+    // 接口约 9 秒才回：25 秒超时，超时/断网抛错明示，不再点不动没反应。
+    var ctl = window.AbortController ? new AbortController() : null;
+    var timer = ctl ? setTimeout(function () { ctl.abort(); }, 25000) : null;
     return fetch(path, { method:'POST',
       headers:{'content-type':'application/json'},
-      body: JSON.stringify(body) }).then(function (r) { return r.json(); });
+      signal: ctl ? ctl.signal : undefined,
+      body: JSON.stringify(body) }).then(function (r) {
+        if (timer) clearTimeout(timer);
+        return r.json();
+      }, function (e) {
+        if (timer) clearTimeout(timer);
+        throw e;
+      });
   }
   function fmtSize(n) {
     if (!n) return '-';
@@ -873,8 +885,24 @@ export const PANEL_HTML = `<!DOCTYPE html>
       claimReg(true);
     }
   }
+  var claiming = false;
   function claimReg(rebind) {
+    if (claiming) return;
+    claiming = true;
+    var btn = document.getElementById(rebind ? 'rebind-btn' : 'claim-btn');
+    var oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '注册中…请稍等';
+    document.getElementById('reg-id').textContent = '领取中…';
+    document.getElementById('reg-hint').textContent =
+      '正在发注册 ID，接口较慢请等几秒，不要重复点。';
+    var done = function () {
+      claiming = false;
+      btn.disabled = false;
+      btn.textContent = oldText;
+    };
     post('/api/reg', { initData: initData, rebind: !!rebind }).then(function (d) {
+      done();
       if (d.ok) {
         regId = d.reg_id;
         document.getElementById('reg-id').textContent = regId;
@@ -888,6 +916,11 @@ export const PANEL_HTML = `<!DOCTYPE html>
           : d.reason === 'already_bound' ? '已绑定，不用重复注册'
           : '领取失败，稍后再试';
       }
+    }).catch(function () {
+      done();
+      document.getElementById('reg-id').textContent = '网络超时，点按钮重试';
+      document.getElementById('reg-hint').textContent =
+        '连不上鉴权服务器（梯子/网络问题），确认网络后点「直接注册」重试。';
     });
   }
   function copyReg() {
