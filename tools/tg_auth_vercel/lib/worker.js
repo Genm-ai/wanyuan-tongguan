@@ -29,7 +29,7 @@
 // 旧 /bind/start 发码 + /bind/poll 轮询已下线（壳侧同步改注册 ID）。
 //
 // 存储：KV 命名空间 TG_AUTH。
-//   reg:<ID>       → {tg_id, exp}       一次性注册 ID、10 分钟
+//   reg:<ID>       → {tg_id, exp}       一次性注册 ID、24 小时
 //   regof:<tg_id>  → <ID>               每人同时只留一个有效注册 ID
 //   device:<id>    → {tg_id, bound_at, last_seen, device_name}
 //   tg:<tg_id>     → {device_id, bound_at, last_seen, device_name}
@@ -40,7 +40,7 @@
 //                    预设注册 ID 池 2000 个单 key（只写 1 次）；注册时
 //                    随机抽一个私发本人，用过作废不重复，未发放不可抢。
 
-const REG_TTL_SECONDS = 600;
+const REG_TTL_SECONDS = 24 * 3600; // 未绑定 ID 有效期 24 小时（2026-12-13 用户令），过期作废；一号只领一个，换 ID 旧报废
 // KV 多留 1 小时：过期码能明示 expired、已用码能幂等回放/明示 used，
 // 不再和不存在的码混成 invalid（群反馈填了无效分不清原因）。
 const REG_KV_TTL_SECONDS = REG_TTL_SECONDS + 3600;
@@ -99,6 +99,9 @@ const DEFAULT_RELEASE_REPO = 'hoyittvggfh45/wanyuan-tongguan';
 // 500，面板只能显示「领取失败」。改成写失败不炸、由调用处决定降级：
 // 凭证下发、check 续期这类写不是为了结果正确性（读到的旧记录照样能
 // 签凭证），写失败绝不该让用户用不了。
+async function safeGet(env, key) {
+  try { return await env.TG_AUTH.get(key); } catch (_) { return null; }
+}
 async function safePut(env, key, value, opts) {
   try {
     await env.TG_AUTH.put(key, value, opts);
@@ -143,7 +146,7 @@ function b64url(bytes) {
 }
 
 function randomRegId() {
-  // 10 位大写字母+数字，去掉易混字符；一次性、10 分钟过期。
+  // 10 位大写字母+数字，去掉易混字符；一次性、24 小时过期。
   const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
   const buf = new Uint8Array(10);
   crypto.getRandomValues(buf);
@@ -225,7 +228,7 @@ async function signCredential(env, payload) {
 async function groupChatId(env) {
   const hit = groupIdCache.get(env.TG_AUTH);
   if (hit && Date.now() - hit.at < GROUP_ID_CACHE_MS) return hit.value;
-  const value = (await env.TG_AUTH.get('config:chat_id')) || null;
+  const value = (await safeGet(env, 'config:chat_id')) || null;
   groupIdCache.set(env.TG_AUTH, { value, at: Date.now() });
   return value;
 }
@@ -321,7 +324,7 @@ function cleanDeviceName(name) {
 
 async function bindDevice(env, deviceId, tgId, now, deviceName = '') {
   // 一号一设备防共享：该号旧绑定的设备记录清掉，新绑顶旧绑。
-  const oldRaw = await env.TG_AUTH.get(`tg:${tgId}`);
+  const oldRaw = await safeGet(env, `tg:${tgId}`);
   if (oldRaw) {
     const old = JSON.parse(oldRaw);
     // 幂等重放（claim 超时重试/同设备重复验证）：绑定没变不重写
@@ -381,7 +384,7 @@ async function autoBindByDevice(env, tgId, deviceId, now, fetchImpl, {
 
 // 已绑定记录（无则 null）。面板显设备信息、重绑门都走它。
 async function boundRecord(env, tgId) {
-  const raw = await env.TG_AUTH.get(`tg:${tgId}`);
+  const raw = await safeGet(env, `tg:${tgId}`);
   if (!raw) return null;
   try { return JSON.parse(raw); } catch (_) { return null; }
 }
@@ -392,7 +395,7 @@ async function unbindTg(env, tgId) {
   const bound = await boundRecord(env, tgId);
   if (bound?.device_id) await env.TG_AUTH.delete(`device:${bound.device_id}`);
   if (bound) await env.TG_AUTH.delete(`tg:${tgId}`);
-  const regId = await env.TG_AUTH.get(`regof:${tgId}`);
+  const regId = await safeGet(env, `regof:${tgId}`);
   if (regId) {
     await env.TG_AUTH.delete(`reg:${regId}`);
     await env.TG_AUTH.delete(`regof:${tgId}`);
@@ -415,7 +418,7 @@ async function issueRegId(env, tgId, fetchImpl, now,
     if (bound.device_id) await env.TG_AUTH.delete(`device:${bound.device_id}`);
     await env.TG_AUTH.delete(`tg:${tgId}`);
   }
-  const oldId = await env.TG_AUTH.get(`regof:${tgId}`);
+  const oldId = await safeGet(env, `regof:${tgId}`);
   // 面板自动发码：已有未过期码直接复用同一串，重开面板不作废
   // 用户正在软件里填的码；手动领取/重绑仍发新码作废旧码。
   if (reuse && oldId) {
@@ -424,7 +427,7 @@ async function issueRegId(env, tgId, fetchImpl, now,
         (pool0.assigned?.[oldId] ?? 0) > now()) {
       return { regId: oldId, expiresIn: pool0.assigned[oldId] - now(), rebound: false };
     }
-    const raw = await env.TG_AUTH.get(`reg:${oldId}`);
+    const raw = await safeGet(env, `reg:${oldId}`);
     if (raw) {
       try {
         const rec = JSON.parse(raw);
@@ -467,7 +470,7 @@ async function issueRegId(env, tgId, fetchImpl, now,
 // 重复，未发放的 ID 填了也不认（防抢用）。claim 后绑真实 tg，
 // 退群失效/一号一设备口径与正常注册完全一致。池抽空回落原随机
 // 生成发码。ids 值：0 未用 / tg_id 已发放 / -1 已用或作废；
-// assigned 记发放过期时间（10 分钟，同正常码）。
+// assigned 记发放过期时间（24 小时，同正常码）。
 // ---------------------------------------------------------------------------
 
 async function presetPool(env) {
@@ -482,7 +485,7 @@ async function presetPool(env) {
   // Blob 只作无 Redis 时的兜底。
   let raw;
   try {
-    raw = await env.TG_AUTH.get('preset:pool');
+    raw = await safeGet(env, 'preset:pool');
   } catch (_) { return null; }
   if (!raw) return null;
   try {
@@ -649,7 +652,7 @@ export async function latestRelease(env, fetchImpl, now) {
   const mem = releaseMemCache.get(env.TG_AUTH);
   if (mem && now() - mem.at < RELEASE_CACHE_SECONDS) return mem.data;
   let stale = mem?.data ?? null;
-  const cached = await env.TG_AUTH.get('cache:release');
+  const cached = await safeGet(env, 'cache:release');
   if (cached) {
     try {
       const rec = JSON.parse(cached);
@@ -754,7 +757,7 @@ function panelKeyboard(env) {
 const HELP_TEXT =
   '使用说明：\n' +
   '1. 在鸿蒙群内即可，无需关注频道；\n' +
-  '2. 点「直接注册」，在鸿蒙群内直接发一串一次性注册 ID（10 分钟有效），不在群不发码、先点「进鸿蒙群」；\n' +
+  '2. 点「直接注册」，在鸿蒙群内直接发一串一次性注册 ID（24 小时有效），不在群不发码、先点「进鸿蒙群」；\n' +
   '3. 回软件「TG 鉴权」页把注册 ID 填好点验证；\n' +
   '4. 验证通过正常使用；没验证软件 2 分钟后自动退出。\n' +
   '面板里还能看绑定状态、站点大厅和最新版软件下载。';
@@ -810,7 +813,7 @@ async function directRegReply(env, fetchImpl, now, tgId, { rebind = false } = {}
     kind: 'issued',
     regId: issued.regId,
     text: `你的注册 ID：${issued.regId}\n` +
-      `${mins} 分钟内有效、只能用一次。回软件「TG 鉴权」页填好点验证。` +
+      `${Math.round(mins/60)} 小时内有效、只能用一次，一个 TG 号只领一个，换 ID 旧的报废。回软件「TG 鉴权」页填好点验证。` +
       (issued.rebound ? '\n旧设备绑定已作废。' : ''),
   };
 }
@@ -837,7 +840,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
         await tgApi(env, 'sendMessage', {
           chat_id: originChat,
           text: sent?.ok
-            ? `注册 ID 已私发给你，打开与 @${botUsernameOf(env)} 的私聊查看（10 分钟内有效）。`
+            ? `注册 ID 已私发给你，打开与 @${botUsernameOf(env)} 的私聊查看（24 小时内有效）。`
             : `注册 ID 私发不到你：先私聊 @${botUsernameOf(env)} 点「开始」，再回群里点「直接注册」。`,
         }, fetchImpl);
       }
@@ -850,7 +853,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
   }
   if (action === 'status') {
     const member = await checkMember(env, tgId, fetchImpl);
-    const boundRaw = await env.TG_AUTH.get(`tg:${tgId}`);
+    const boundRaw = await safeGet(env, `tg:${tgId}`);
     const lines = [
       `TG ID：${tgId}`,
       `鸿蒙群状态：${!member.ok ? '查不到' : member.inGroup ? '在鸿蒙群内' : '不在鸿蒙群内'}`,
@@ -864,7 +867,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
     return;
   }
   if (action === 'mydev') {
-    const boundRaw = await env.TG_AUTH.get(`tg:${tgId}`);
+    const boundRaw = await safeGet(env, `tg:${tgId}`);
     if (!boundRaw) {
       await botReply(env, fetchImpl, chatId,
         '我的设备：还没绑定。点「直接注册」拿到注册 ID，回软件填好验证即绑定本机。');
@@ -992,11 +995,11 @@ async function handleRequestInner(request, env, deps = {}) {
     if (!/^[A-Z2-9]{10}$/.test(regId)) {
       return json({ in_group: false, reason: 'bad_format' });
     }
-    const raw = await env.TG_AUTH.get(`reg:${regId}`);
+    const raw = await safeGet(env, `reg:${regId}`);
     if (!raw) {
       // 幂等回放：壳超时重试/响应丢失时码已被本机消费，
       // 同设备重复 claim 直接补发凭证，不再报无效（没反应根因）。
-      const doneRaw = await env.TG_AUTH.get(`regdone:${regId}`);
+      const doneRaw = await safeGet(env, `regdone:${regId}`);
       if (doneRaw) {
         const done = JSON.parse(doneRaw);
         if (done.device_id === body.device_id) {
@@ -1031,7 +1034,7 @@ async function handleRequestInner(request, env, deps = {}) {
     const member = await checkMember(env, rec.tg_id, fetchImpl);
     if (!member.ok) return json({ in_group: false, reason: 'lookup_failed' });
     if (!member.inGroup) {
-      // 不消费注册 ID：进群后同一 ID 还能再填（10 分钟内）。
+      // 不消费注册 ID：进群后同一 ID 还能再填（24 小时内）。
       return json({ in_group: false, reason: 'not_member', tg_id: rec.tg_id });
     }
     // 一次性：成功才删，防重放；先落回执再删码，响应丢失可幂等补发。
@@ -1051,7 +1054,7 @@ async function handleRequestInner(request, env, deps = {}) {
 
   if (url.pathname === '/check') {
     if (!validDeviceId(body.device_id)) return json({ error: 'device_id' }, 400);
-    const raw = await env.TG_AUTH.get(`device:${body.device_id}`);
+    const raw = await safeGet(env, `device:${body.device_id}`);
     if (!raw) return json({ in_group: false, reason: 'unbound' });
     const rec = JSON.parse(raw);
     const tg_id = rec.tg_id;
@@ -1385,7 +1388,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
     </div>
     <div class="card" id="reg-card">
       <div class="muted" id="reg-hint">打开面板自动检测在不在鸿蒙群，
-        在群自动发注册 ID（一次性，10 分钟有效），不用点注册。</div>
+        在群自动发注册 ID（一次性，24 小时有效），不用点注册。</div>
       <div class="big" id="reg-id">自动检测中…</div>
       <button class="btn hide" id="claim-btn" onclick="claimReg(false)">重新领取</button>
       <button class="btn ghost hide" id="rebind-btn" onclick="confirmRebind()">换设备重新绑定</button>
@@ -1606,7 +1609,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
       regId = d.auto_reg.reg_id;
       document.getElementById('reg-id').textContent = regId;
       document.getElementById('reg-hint').textContent =
-        '已自动注册：注册 ID 一次性、10 分钟有效，已自动复制，回软件「TG 鉴权」页粘贴点验证。';
+        '已自动注册：注册 ID 一次性、24 小时有效，已自动复制，回软件「TG 鉴权」页粘贴点验证。';
       copyReg(true);
     } else if (d.auto_reg && d.auto_reg.reason === 'quota_exceeded') {
       document.getElementById('reg-id').textContent = '服务器额度满了';
@@ -1690,7 +1693,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
         regId = d.reg_id;
         document.getElementById('reg-id').textContent = regId;
         document.getElementById('reg-hint').textContent =
-          '注册 ID 一次性、10 分钟有效，已自动复制，回软件「TG 鉴权」页粘贴点验证。' +
+          '注册 ID 一次性、24 小时有效，已自动复制，回软件「TG 鉴权」页粘贴点验证。' +
           (d.rebound ? '旧设备绑定已作废。' : '');
         copyReg(true);
       } else {

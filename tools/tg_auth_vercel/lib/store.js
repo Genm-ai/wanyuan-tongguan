@@ -129,9 +129,58 @@ export function makeBlobKv(env = process.env, sdk = null) {
   };
 }
 
-export function makeKv(env = process.env, fetchImpl = fetch) {
-  if (env.UPSTASH_REDIS_REST_URL || env.KV_REST_API_URL) {
-    return makeRedisKv(env, fetchImpl);
+
+// GitHub 私有仓 KV 兜底（2026-12-13：Blob 额度封、Upstash 待用户
+// 接受条款时启用；令牌只存 Vercel env，壳不带令牌）。每 key 一文件，
+// 内存缓存 60 秒节流防刷 API 额度；写带 sha 乐观锁，冲突重试一次。
+export function makeGithubKv(env = process.env, fetchImpl = fetch) {
+  const repo = env.GH_KV_REPO, token = env.GH_KV_TOKEN;
+  const cache = new Map();
+  const pathOf = (key) => `kv/${Buffer.from(key).toString('base64url')}.json`;
+  async function api(method, path, body) {
+    const res = await fetchImpl(`https://api.github.com/repos/${repo}/contents/${path}`, {
+      method, headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'content-type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (res.status === 404) return null;
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(`github kv ${method} ${res.status}`);
+    return data;
   }
+  async function readRaw(key) {
+    const data = await api('GET', pathOf(key));
+    if (!data) return null;
+    const wrapped = JSON.parse(Buffer.from(data.content, 'base64').toString());
+    return { sha: data.sha, wrapped };
+  }
+  return {
+    async get(key) {
+      const hit = cache.get(key);
+      if (hit && Date.now() - hit.at < 60000) return hit.v;
+      const raw = await readRaw(key);
+      let v = null;
+      if (raw && !(raw.wrapped.exp && raw.wrapped.exp * 1000 < Date.now())) v = raw.wrapped.v ?? null;
+      cache.set(key, { v, at: Date.now(), sha: raw?.sha });
+      return v;
+    },
+    async put(key, value, opts = {}) {
+      const wrapped = JSON.stringify({ v: value, exp: opts.expirationTtl ? Math.floor(Date.now()/1000)+opts.expirationTtl : null });
+      const body = { message: 'kv', content: Buffer.from(wrapped).toString('base64') };
+      const sha = cache.get(key)?.sha ?? (await readRaw(key))?.sha;
+      if (sha) body.sha = sha;
+      try { const d = await api('PUT', pathOf(key), body); cache.set(key,{v:value,at:Date.now(),sha:d.content.sha}); }
+      catch (_) { const cur = await readRaw(key); if (cur) body.sha = cur.sha; const d = await api('PUT', pathOf(key), body); cache.set(key,{v:value,at:Date.now(),sha:d.content.sha}); }
+    },
+    async delete(key) {
+      const sha = cache.get(key)?.sha ?? (await readRaw(key))?.sha;
+      cache.delete(key);
+      if (sha) await api('DELETE', pathOf(key), { message: 'kv del', sha });
+    },
+  };
+}
+
+export function makeKv(env = process.env, fetchImpl = fetch) {
+  if (env.UPSTASH_REDIS_REST_URL || env.KV_REST_API_URL) return makeRedisKv(env, fetchImpl);
+  if (env.GH_KV_REPO && env.GH_KV_TOKEN) return makeGithubKv(env, fetchImpl);
   return makeBlobKv(env);
 }
