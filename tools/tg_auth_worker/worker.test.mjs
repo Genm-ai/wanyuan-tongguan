@@ -892,3 +892,154 @@ test('新人邀请：进鸿蒙群自动发注册邀请，防重复，别群不�
   }), env, deps);
   assert.equal(msgs().length, 3);
 });
+
+test('签到保活：连签计数/积分等级/榜单，重复签到不重写不重发群', async () => {
+  const { env } = await makeEnv();
+  const sent = [];
+  let now = 1_700_000_000; // 北京时间 2023-11-15 06:13
+  const deps = { fetch: makeFetch({ sent }), now: () => now };
+  const user = { id: 42, first_name: '小明' };
+  const groupCards = () => sent.filter((m) =>
+    String(m.payload.chat_id) === '-1004456248152' &&
+    m.payload.text?.includes('今日签到'));
+
+  // 伪造身份拒绝。
+  const forged = await handleRequest(
+    req('/api/checkin', { initData: 'x' }), env, deps);
+  assert.equal(forged.status, 403);
+
+  // 面板先显未签到。
+  let initData = await makeInitData('test-bot-token', user, now);
+  let panel = await (await handleRequest(
+    req('/api/panel', { initData }), env, deps)).json();
+  assert.equal(panel.checkin.signed_today, false);
+
+  // 第一天签到：连签 1、+12 分、战绩卡发群带打开面板签到按钮。
+  let res = await (await handleRequest(
+    req('/api/checkin', { initData }), env, deps)).json();
+  assert.equal(res.ok, true);
+  assert.equal(res.checkin.already, false);
+  assert.equal(res.checkin.streak, 1);
+  assert.equal(res.checkin.gained, 12);
+  assert.equal(res.checkin.points, 12);
+  assert.equal(res.checkin.rank, 1);
+  assert.equal(groupCards().length, 1);
+  assert.match(groupCards()[0].payload.text, /连续签到：1 天/);
+  assert.match(JSON.stringify(groupCards()[0].payload.reply_markup),
+    /打开面板签到/);
+
+  // 重复签到：already 回执，KV 零写、群卡不重发。
+  let writes = 0;
+  const origPut = env.TG_AUTH.put.bind(env.TG_AUTH);
+  env.TG_AUTH.put = async (k, v, o) => { writes++; return origPut(k, v, o); };
+  res = await (await handleRequest(
+    req('/api/checkin', { initData }), env, deps)).json();
+  assert.equal(res.checkin.already, true);
+  assert.equal(writes, 0);
+  assert.equal(groupCards().length, 1);
+  env.TG_AUTH.put = origPut;
+
+  // 第二天连签 2、积分累加；断签一天后连签清零重计。
+  now += 24 * 3600;
+  initData = await makeInitData('test-bot-token', user, now);
+  res = await (await handleRequest(
+    req('/api/checkin', { initData }), env, deps)).json();
+  assert.equal(res.checkin.streak, 2);
+  assert.equal(res.checkin.points, 12 + 14);
+  assert.equal(res.checkin.total_days, 2);
+  now += 2 * 24 * 3600;
+  initData = await makeInitData('test-bot-token', user, now);
+  res = await (await handleRequest(
+    req('/api/checkin', { initData }), env, deps)).json();
+  assert.equal(res.checkin.streak, 1);
+  assert.equal(res.checkin.total_days, 3);
+
+  // 面板显已签到+榜单。
+  panel = await (await handleRequest(
+    req('/api/panel', { initData }), env, deps)).json();
+  assert.equal(panel.checkin.signed_today, true);
+  assert.equal(panel.board[0].name, '小明');
+});
+
+test('签到保活 ID：未绑定注册 ID 续满 24 小时，过期不复活，退群不签', async () => {
+  const { env } = await makeEnv();
+  const sent = [];
+  const now = 1_700_000_000;
+  const deps = { fetch: makeFetch({ sent }), now: () => now };
+  // 手里有快过期的注册 ID（剩 1 小时）。
+  env.TG_AUTH.map.set('reg:ABCD234567',
+    JSON.stringify({ tg_id: 42, exp: now + 3600 }));
+  env.TG_AUTH.map.set('regof:42', 'ABCD234567');
+  const initData = await makeInitData('test-bot-token',
+    { id: 42, first_name: '小明' }, now);
+  const res = await (await handleRequest(
+    req('/api/checkin', { initData }), env, deps)).json();
+  assert.equal(res.checkin.keepalive, 'reg_extended');
+  const rec = JSON.parse(env.TG_AUTH.map.get('reg:ABCD234567'));
+  assert.equal(rec.exp, now + 24 * 3600);
+
+  // 已过期 ID 签到不复活。
+  const { env: env2 } = await makeEnv();
+  env2.TG_AUTH.map.set('reg:ABCD234567',
+    JSON.stringify({ tg_id: 42, exp: now - 60 }));
+  env2.TG_AUTH.map.set('regof:42', 'ABCD234567');
+  const res2 = await (await handleRequest(
+    req('/api/checkin', { initData }), env2, deps)).json();
+  assert.equal(res2.checkin.keepalive, 'none');
+  assert.equal(JSON.parse(env2.TG_AUTH.map.get('reg:ABCD234567')).exp,
+    now - 60);
+
+  // 不在群：签到拒绝且零写（退群照常锁，不保活）。
+  const { env: env3 } = await makeEnv();
+  const deps3 = { fetch: makeFetch({ memberStatus: 'left', sent: [] }),
+    now: () => now };
+  const res3 = await (await handleRequest(
+    req('/api/checkin', { initData }), env3, deps3)).json();
+  assert.equal(res3.ok, false);
+  assert.equal(res3.reason, 'not_member');
+  assert.equal(env3.TG_AUTH.map.has('checkin:42'), false);
+});
+
+test('check 回执带今日签到状态；群里点直接签到发战绩卡', async () => {
+  const { env } = await makeEnv();
+  const sent = [];
+  const now = 1_700_000_000;
+  const deps = { fetch: makeFetch({ sent }), now: () => now };
+  const device = 'device-1234567890abcdef';
+  env.TG_AUTH.map.set(`device:${device}`, JSON.stringify(
+    { tg_id: 42, bound_at: now - 3600, last_seen: now - 3600 }));
+  env.TG_AUTH.map.set('tg:42', JSON.stringify(
+    { device_id: device, bound_at: now - 3600, last_seen: now - 3600 }));
+
+  // 未签到：/check 带 signed_today=false 供壳盖提示页。
+  let check = await (await handleRequest(
+    req('/check', { device_id: device }), env, deps)).json();
+  assert.equal(check.in_group, true);
+  assert.equal(check.checkin.signed_today, false);
+
+  // 群里点「直接签到」按钮：战绩卡发群 + 私聊回执。
+  await handleRequest(hook({
+    callback_query: {
+      id: 'cb1', data: 'checkin',
+      from: { id: 42, first_name: '小明' },
+      message: { chat: { id: -1004456248152, type: 'supergroup' } },
+    },
+  }), env, deps);
+  const cards = sent.filter((m) =>
+    String(m.payload.chat_id) === '-1004456248152' &&
+    m.payload.text?.includes('今日签到'));
+  assert.equal(cards.length, 1);
+  assert.ok(sent.some((m) => String(m.payload.chat_id) === '42' &&
+    m.payload.text?.includes('签到成功')));
+
+  // 签完 /check 带 signed_today=true，壳自动放行。
+  check = await (await handleRequest(
+    req('/check', { device_id: device }), env, deps)).json();
+  assert.equal(check.checkin.signed_today, true);
+  assert.equal(check.checkin.streak, 1);
+
+  // 面板页带签到卡。
+  const html = await (await handleRequest(get('/panel'), env, deps)).text();
+  assert.match(html, /每日签到保活/);
+  assert.match(html, /今日签到/);
+});

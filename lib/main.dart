@@ -673,7 +673,20 @@ class _FqAppState extends State<FqApp> {
                             child: const RootShell(),
                           ),
                           if (tgLocked)
-                            const Positioned.fill(child: TgGroupAuthPage()),
+                            const Positioned.fill(child: TgGroupAuthPage())
+                          else
+                            // 今日签到门（用户令）：已绑定但今天没
+                            // 签到盖签到提示页去群里签到，签完轮询
+                            // 自动撤页进界面；已签到当天不提示。
+                            ValueListenableBuilder<bool>(
+                              valueListenable:
+                                  TgGroupAuth.instance.checkinGate,
+                              builder: (context, gate, _) => gate &&
+                                      TgGroupAuth.instance.enforced
+                                  ? const Positioned.fill(
+                                      child: TgCheckinGatePage())
+                                  : const SizedBox.shrink(),
+                            ),
                         ],
                       );
                     },

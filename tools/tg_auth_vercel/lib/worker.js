@@ -25,6 +25,7 @@
 //   GET  /panel      Mini App 面板页（鸿蒙视界面板）
 //   POST /api/panel  {initData}          → 面板数据（initData HMAC 验签）
 //   POST /api/reg    {initData}          → 面板内要注册 ID
+//   POST /api/checkin {initData}         → 面板签到保活（连签/积分/等级/榜）
 //   GET  /api/ping                       → 线路测速探针
 // 旧 /bind/start 发码 + /bind/poll 轮询已下线（壳侧同步改注册 ID）。
 //
@@ -39,6 +40,12 @@
 //   preset:pool    → {exp, ids:{<ID>:0|tg_id|-1}, assigned:{<ID>:exp}}
 //                    预设注册 ID 池 300000 个分片存 preset:meta+preset:shard:<n>；注册时
 //                    随机抽一个私发本人，用过作废不重复，未发放不可抢。
+//   checkin:<tg_id> → {day, streak, points, total_days, last_at, name}
+//                    每日签到保活（2026-12-14 用户令）：当天没签到
+//                    软件盖提示页去群里签到，签完才进界面；每人每天
+//                    只写一次，重复签到读缓存回执不重写不重发群。
+//   checkin:board  → {entries:{<tg_id>:{name,points,streak,day}}}
+//                    积分榜聚合（只在签到成功时写、留前 100 名）。
 
 const REG_TTL_SECONDS = 24 * 3600; // 未绑定 ID 有效期 24 小时（2026-12-13 用户令），过期作废；一号只领一个，换 ID 旧报废
 // KV 多留 1 小时：过期码能明示 expired、已用码能幂等回放/明示 used，
@@ -421,6 +428,309 @@ async function unbindTg(env, tgId) {
   // 退群清新人邀请记录，重新进群再发注册邀请。
   await safeDelete(env, `welcome:${tgId}`);
   memberCache.get(env.TG_AUTH)?.delete(String(tgId));
+}
+
+
+// ---------------------------------------------------------------------------
+// 每日签到保活（2026-12-14 用户令「机器人面板新增签到保活鉴权ID
+// 签到完成显示在群里」+「没有签到提示群里签到才能进软件界面」）
+// 版式照同类群签到卡参考（等级/连签/签到分/成就/积分榜），名称
+// 文案用咱们自己的。口径：
+// - 在鸿蒙群内才可签（群外不回口径不变，面板显不在群）；退群
+//   照常锁，签到不复活已报废/已过期 ID、不绕过退群失效。
+// - 签到保活：已绑定刷新最近验证（12 小时节流同 /check）；未绑定
+//   且手里有未过期注册 ID 的，把 ID 有效期续满 24 小时（剩余
+//   >12 小时不重写，节流）。
+// - 节流：每人每天只写一次签到记录（+榜单一次），重复签到走
+//   isolate 内存缓存/读记录回执，不重复写、不重复发群防刷屏。
+// - /check 与 claim 成功回执带 checkin 今日状态供壳判定盖不盖
+//   签到提示页；字段缺失（旧服务端）壳不盖，不把人锁死。
+// ---------------------------------------------------------------------------
+
+const CHECKIN_TZ_OFFSET_SECONDS = 8 * 3600; // 按北京时间算「今天」。
+const CHECKIN_LEVELS = [
+  [2500, '👑 元老'],
+  [1000, '🏆 核心'],
+  [500, '⭐ 老友'],
+  [200, '🌿 熟客'],
+  [50, '🍃 常客'],
+  [0, '🌱 新客'],
+];
+
+export function checkinDay(nowSeconds) {
+  return new Date((nowSeconds + CHECKIN_TZ_OFFSET_SECONDS) * 1000)
+    .toISOString().slice(0, 10);
+}
+
+function checkinPrevDay(day) {
+  const t = Date.parse(`${day}T00:00:00Z`) - 24 * 3600 * 1000;
+  return new Date(t).toISOString().slice(0, 10);
+}
+
+export function checkinLevel(points) {
+  for (const [min, name] of CHECKIN_LEVELS) {
+    if (points >= min) return name;
+  }
+  return '🌱 新客';
+}
+
+export function checkinPointsFor(streak) {
+  return 10 + Math.min(streak, 10) * 2;
+}
+
+function checkinAchievement(rec) {
+  if (rec.streak >= 30) return '🔥 连签 30 天';
+  if (rec.streak >= 7) return '🔥 连签一周';
+  if (rec.total_days >= 30) return '📆 累计签到 30 天';
+  if (rec.total_days >= 7) return '📆 累计签到一周';
+  return '🌱 坚持签到攒积分';
+}
+
+// 重复签到回执缓存（isolate 内存，按 KV 绑定隔离）：当天已签的
+// 人再点签到直接回缓存，不读不写 KV、不重发群。
+const checkinCache = new WeakMap();
+
+async function checkinRecord(env, tgId) {
+  const raw = await safeGet(env, `checkin:${tgId}`);
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch (_) { return null; }
+}
+
+async function checkinStatus(env, tgId, now) {
+  const today = checkinDay(now());
+  const rec = await checkinRecord(env, tgId);
+  const signedToday = rec?.day === today;
+  const streakAlive = rec && (signedToday || rec.day === checkinPrevDay(today));
+  return {
+    day: today,
+    signed_today: signedToday,
+    streak: streakAlive ? (rec.streak ?? 0) : 0,
+    points: rec?.points ?? 0,
+    total_days: rec?.total_days ?? 0,
+    level: checkinLevel(rec?.points ?? 0),
+  };
+}
+
+// 给 /check、claim 成功回执附今日签到状态（壳据此盖签到提示页）。
+async function withCheckin(env, unlock, tgId, now) {
+  try {
+    return { ...unlock, checkin: await checkinStatus(env, tgId, now) };
+  } catch (_) {
+    return unlock; // 签到状态读不到不挡鉴权回执，壳字段缺失不盖页。
+  }
+}
+
+async function checkinBoard(env) {
+  const raw = await safeGet(env, 'checkin:board');
+  if (!raw) return {};
+  try {
+    const board = JSON.parse(raw);
+    return board && typeof board.entries === 'object' && board.entries
+      ? board.entries : {};
+  } catch (_) { return {}; }
+}
+
+function boardSorted(entries) {
+  return Object.entries(entries)
+    .map(([tgId, e]) => ({ tg_id: tgId, ...e }))
+    .sort((a, b) => (b.points ?? 0) - (a.points ?? 0) ||
+      (b.streak ?? 0) - (a.streak ?? 0));
+}
+
+async function checkinBoardView(env, tgId) {
+  const sorted = boardSorted(await checkinBoard(env));
+  const idx = sorted.findIndex((e) => String(e.tg_id) === String(tgId));
+  return {
+    rank: idx >= 0 ? idx + 1 : null,
+    top: sorted.slice(0, 10).map((e, i) => ({
+      rank: i + 1,
+      name: e.name || '群友',
+      points: e.points ?? 0,
+      streak: e.streak ?? 0,
+      level: checkinLevel(e.points ?? 0),
+    })),
+  };
+}
+
+// 榜单只在签到成功时写一次，留前 100 名防单 key 膨胀。
+async function updateCheckinBoard(env, tgId, name, rec) {
+  const entries = await checkinBoard(env);
+  entries[String(tgId)] = {
+    name: name || entries[String(tgId)]?.name || '群友',
+    points: rec.points,
+    streak: rec.streak,
+    day: rec.day,
+  };
+  const sorted = boardSorted(entries).slice(0, 100);
+  const pruned = {};
+  for (const e of sorted) {
+    const { tg_id, ...rest } = e;
+    pruned[tg_id] = rest;
+  }
+  await safePut(env, 'checkin:board', JSON.stringify({ entries: pruned }));
+  const idx = sorted.findIndex((e) => String(e.tg_id) === String(tgId));
+  return idx >= 0 ? idx + 1 : null;
+}
+
+// 签到保活鉴权 ID：已绑定刷最近验证（节流同 /check）；未绑定手里
+// 有未过期注册 ID 的续满 24 小时。已过期/已作废的不复活。
+async function keepaliveOnCheckin(env, tgId, now) {
+  const bound = await boundRecord(env, tgId);
+  if (bound) {
+    const lastSeen = bound.last_seen ?? bound.bound_at ?? 0;
+    if (now() - lastSeen >= LAST_SEEN_WRITE_SECONDS) {
+      await safePut(env, `tg:${tgId}`, JSON.stringify({
+        ...bound, last_seen: now(),
+      }));
+    }
+    return 'bound';
+  }
+  const regId = await safeGet(env, `regof:${tgId}`);
+  if (!regId) return 'none';
+  const raw = await safeGet(env, `reg:${regId}`);
+  if (raw) {
+    try {
+      const rec = JSON.parse(raw);
+      if (rec.tg_id === tgId && rec.exp > now()) {
+        if (rec.exp < now() + 12 * 3600) {
+          await safePut(env, `reg:${regId}`,
+            JSON.stringify({ tg_id: tgId, exp: now() + REG_TTL_SECONDS }),
+            { expirationTtl: REG_KV_TTL_SECONDS });
+          await safePut(env, `regof:${tgId}`, regId,
+            { expirationTtl: REG_KV_TTL_SECONDS });
+          return 'reg_extended';
+        }
+        return 'reg';
+      }
+    } catch (_) {}
+    return 'none'; // 过期/对不上不复活。
+  }
+  // 预设池 ID：assigned 未过期才续，过期作废不复活。
+  const meta = await presetMeta(env);
+  if (meta) {
+    const idx = presetShardOf(regId, Number(meta.shards));
+    const shard = await presetShard(env, idx);
+    const exp = shard?.assigned?.[regId] ?? 0;
+    if (shard && shard.ids[regId] === tgId && exp > now()) {
+      if (exp < now() + 12 * 3600) {
+        shard.assigned[regId] = now() + REG_TTL_SECONDS;
+        await safePut(env, `preset:shard:${idx}`, JSON.stringify(shard));
+        await safePut(env, `regof:${tgId}`, regId,
+          { expirationTtl: REG_KV_TTL_SECONDS });
+        return 'reg_extended';
+      }
+      return 'reg';
+    }
+    return 'none';
+  }
+  const pool = await presetPool(env);
+  const exp = pool?.assigned?.[regId] ?? 0;
+  if (pool && pool.ids[regId] === tgId && exp > now()) {
+    if (exp < now() + 12 * 3600) {
+      pool.assigned[regId] = now() + REG_TTL_SECONDS;
+      await safePut(env, 'preset:pool', JSON.stringify(pool));
+      await safePut(env, `regof:${tgId}`, regId,
+        { expirationTtl: REG_KV_TTL_SECONDS });
+      return 'reg_extended';
+    }
+    return 'reg';
+  }
+  return 'none';
+}
+
+function checkinCardText(user, card) {
+  const esc = (s) => String(s ?? '').replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const name = esc(user.first_name || user.username || '群友');
+  return '📅 鸿蒙视界 · 今日签到\n' +
+    `👤 <a href="tg://user?id=${user.id}">${name}</a>\n` +
+    `🏅 等级：${card.level}（累计 ${card.points} 分）\n` +
+    `🔥 连续签到：${card.streak} 天 · 今日 +${card.gained} 分\n` +
+    `🎖 成就：${card.achievement}\n` +
+    `📆 累计签到：${card.total_days} 天` +
+    (card.rank ? ` · 积分榜第 ${card.rank} 名` : '') + '\n' +
+    '✅ 鉴权 ID 已保活。没签到的点下面打开面板签到，' +
+    '签到后才能进软件界面。';
+}
+
+async function sendCheckinCardToGroup(env, fetchImpl, user, card) {
+  const chatId = await groupChatId(env);
+  if (!chatId) return false;
+  const res = await tgApi(env, 'sendMessage', {
+    chat_id: chatId,
+    parse_mode: 'HTML',
+    text: checkinCardText(user, card),
+    reply_markup: { inline_keyboard: [[
+      { text: '打开面板签到',
+        url: `https://t.me/${botUsernameOf(env)}?start=panel` },
+      { text: '直接签到', callback_data: 'checkin' },
+    ]] },
+  }, fetchImpl);
+  return res?.ok === true;
+}
+
+// 签到主路：面板 /api/checkin 与机器人「直接签到」按钮共用。
+// 返回 {ok, already, ...战绩卡} / {error}。
+async function doCheckin(env, fetchImpl, now, user,
+  { member: prefetched = null } = {}) {
+  const tgId = user.id;
+  const today = checkinDay(now());
+  let perKv = checkinCache.get(env.TG_AUTH);
+  const cached = perKv?.get(String(tgId));
+  if (cached && cached.day === today) return { ...cached, already: true };
+  // 实时查群不走正缓存：退群的人签到不许保活/复活。
+  const member = prefetched ?? await checkMember(env, tgId, fetchImpl);
+  if (!member.ok) return { error: 'lookup_failed' };
+  if (!member.inGroup) return { error: 'not_member' };
+  const prev = await checkinRecord(env, tgId);
+  if (prev?.day === today) {
+    // 已签过（另一 isolate/重启后）：读记录回执，不重写不重发群。
+    const view = await checkinBoardView(env, tgId);
+    const card = {
+      ok: true, already: true, day: today,
+      streak: prev.streak ?? 1, gained: prev.gained ?? 0,
+      points: prev.points ?? 0, total_days: prev.total_days ?? 1,
+      level: checkinLevel(prev.points ?? 0),
+      achievement: checkinAchievement(prev), rank: view.rank,
+      keepalive: 'already',
+    };
+    if (!perKv) { perKv = new Map(); checkinCache.set(env.TG_AUTH, perKv); }
+    perKv.set(String(tgId), card);
+    return card;
+  }
+  const streak = prev?.day === checkinPrevDay(today)
+    ? (prev.streak ?? 0) + 1 : 1;
+  const gained = checkinPointsFor(streak);
+  const name = String(user.first_name || user.username || prev?.name || '')
+    .slice(0, 40);
+  const rec = {
+    day: today,
+    streak,
+    gained,
+    points: (prev?.points ?? 0) + gained,
+    total_days: (prev?.total_days ?? 0) + 1,
+    last_at: now(),
+    name,
+  };
+  // 签到记录写不进去（额度满）明示，不假装签到成功、不发群卡。
+  if (!await safePut(env, `checkin:${tgId}`, JSON.stringify(rec))) {
+    return { error: 'quota_exceeded' };
+  }
+  const keepalive = await keepaliveOnCheckin(env, tgId, now);
+  const rank = await updateCheckinBoard(env, tgId, name, rec);
+  const card = {
+    ok: true, already: false, day: today, streak, gained,
+    points: rec.points, total_days: rec.total_days,
+    level: checkinLevel(rec.points),
+    achievement: checkinAchievement(rec), rank, keepalive,
+  };
+  if (!perKv) { perKv = new Map(); checkinCache.set(env.TG_AUTH, perKv); }
+  perKv.set(String(tgId), card);
+  // 签到完成显示在群里（用户令）；发群失败不回滚签到，
+  // 重复签到不重发防刷屏。
+  card.group_sent = await sendCheckinCardToGroup(env, fetchImpl, user, card)
+    .catch(() => false);
+  return card;
 }
 
 // 发注册 ID：先查鸿蒙群成员，在鸿蒙群内才发（无需关注频道）；每人同时只留一个有效 ID（旧的作废）。
@@ -865,12 +1175,13 @@ function panelKeyboard(env) {
   const rows = [
     [
       { text: '直接注册', callback_data: 'reg' },
-      { text: '查绑定状态', callback_data: 'status' },
+      { text: '📅 签到保活', callback_data: 'checkin' },
     ],
+    [{ text: '查绑定状态', callback_data: 'status' }],
     [{ text: '打开鸿蒙视界面板', web_app: { url: panelUrl } }],
     [{ text: '使用说明', callback_data: 'help' }],
   ];
-  rows[2].push({ text: '进鸿蒙群', url: env.CHANNEL_URL || DEFAULT_GROUP_URL });
+  rows[3].push({ text: '进鸿蒙群', url: env.CHANNEL_URL || DEFAULT_GROUP_URL });
   return { inline_keyboard: rows };
 }
 
@@ -880,6 +1191,7 @@ const HELP_TEXT =
   '2. 点「直接注册」，在鸿蒙群内直接发一串一次性注册 ID（24 小时有效），不在群不发码、先点「进鸿蒙群」；\n' +
   '3. 回软件「TG 鉴权」页把注册 ID 填好点验证；\n' +
   '4. 验证通过正常使用；没验证软件 2 分钟后自动退出。\n' +
+  '5. 每天打开面板点「签到保活」签到：没签到软件会提示去群里签到，签完才能进界面，签到完成战绩卡发群里。\n' +
   '面板里还能看绑定状态、站点大厅和最新版软件下载。';
 
 async function botReply(env, fetchImpl, chatId, text, withPanel = true) {
@@ -976,7 +1288,7 @@ async function directRegReply(env, fetchImpl, now, tgId,
   };
 }
 
-async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
+async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user = null) {
   // 2026-12-13 用户令「不在鸿蒙群里通过搜索联系方式和机器人发注册
   // 一律不回信息」：机器人只回确认在鸿蒙群内的人。群外私聊/搜索
   // 联系/点旧按钮一律静默（不发邀请链接、不提示进群、不回任何
@@ -1011,6 +1323,28 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId) {
         }, fetchImpl);
       }
     }
+    return true;
+  }
+  if (action === 'checkin') {
+    // 群里点「直接签到」/私聊点「签到保活」：签到保活鉴权 ID，
+    // 战绩卡发鸿蒙群显示（doCheckin 内发，重复签到不重发）；
+    // 私聊回执本人，群里不再另发提示防刷屏。
+    const card = await doCheckin(env, fetchImpl, now,
+      user?.id ? user : { id: tgId }, { member });
+    if (card.error) {
+      await botReply(env, fetchImpl, chatId,
+        card.error === 'quota_exceeded'
+          ? '服务器今日额度满了，明早 8 点恢复后再签到（已绑定的不受影响）。'
+          : '暂时查不到鸿蒙群状态，稍后再签到。');
+      return true;
+    }
+    await botReply(env, fetchImpl, chatId,
+      (card.already ? '今天已经签到过了，不用重复签。\n' : '签到成功，战绩卡已发到鸿蒙群。\n') +
+      `🏅 等级：${card.level}（累计 ${card.points} 分）\n` +
+      `🔥 连续签到：${card.streak} 天 · 今日 +${card.gained} 分\n` +
+      `📆 累计签到：${card.total_days} 天` +
+      (card.rank ? ` · 积分榜第 ${card.rank} 名` : '') + '\n' +
+      '✅ 鉴权 ID 已保活，回软件即可进界面。');
     return true;
   }
   if (action === 'reg_cancel') {
@@ -1088,7 +1422,8 @@ export async function handleRequest(request, env, deps = {}) {
   } catch (_) {
     const url = new URL(request.url);
     if (url.pathname === '/bot' || url.pathname === '/bot2') return json({ ok: true });
-    if (url.pathname === '/api/panel' || url.pathname === '/api/reg') {
+    if (url.pathname === '/api/panel' || url.pathname === '/api/reg' ||
+        url.pathname === '/api/checkin') {
       return json({ ok: false, reason: 'quota_exceeded' });
     }
     return json({ in_group: false, reason: 'quota_exceeded' });
@@ -1176,7 +1511,9 @@ async function handleRequestInner(request, env, deps = {}) {
           }
           const wrote = await bindDevice(env, body.device_id, done.tg_id, now, body.device_name);
           if (!wrote) return json({ in_group: false, reason: 'quota_exceeded' });
-          return json(await issueUnlock(env, body.device_id, done.tg_id, now, fetchImpl));
+          return json(await withCheckin(env,
+            await issueUnlock(env, body.device_id, done.tg_id, now, fetchImpl),
+            done.tg_id, now));
         }
         return json({ in_group: false, reason: 'used_reg' });
       }
@@ -1184,8 +1521,9 @@ async function handleRequestInner(request, env, deps = {}) {
       const preset = await claimPreset(
         env, body.device_id, regId, body.device_name, now, fetchImpl);
       if (preset?.ok) {
-        return json(await issueUnlock(
-          env, body.device_id, preset.tgId, now, fetchImpl));
+        return json(await withCheckin(env,
+          await issueUnlock(env, body.device_id, preset.tgId, now, fetchImpl),
+          preset.tgId, now));
       }
       if (preset?.error) {
         return json({ in_group: false, reason: preset.error, tg_id: preset.tg_id });
@@ -1215,7 +1553,9 @@ async function handleRequestInner(request, env, deps = {}) {
     }
     await safeDelete(env, `reg:${regId}`);
     await safeDelete(env, `regof:${rec.tg_id}`);
-    return json(await issueUnlock(env, body.device_id, rec.tg_id, now, fetchImpl));
+    return json(await withCheckin(env,
+      await issueUnlock(env, body.device_id, rec.tg_id, now, fetchImpl),
+      rec.tg_id, now));
   }
 
   if (url.pathname === '/check') {
@@ -1267,10 +1607,13 @@ async function handleRequestInner(request, env, deps = {}) {
         }));
       }
     } catch (_) {}
-    return json(await issueUnlock(env, body.device_id, tg_id, now, fetchImpl));
+    return json(await withCheckin(env,
+      await issueUnlock(env, body.device_id, tg_id, now, fetchImpl),
+      tg_id, now));
   }
 
-  if (url.pathname === '/api/panel' || url.pathname === '/api/reg') {
+  if (url.pathname === '/api/panel' || url.pathname === '/api/reg' ||
+      url.pathname === '/api/checkin') {
     // 双机器人验签：面板从哪个机器人打开就按哪个 token 签，
     // 旧/新 token 逐个试，任一验通即认（伪造全路拒）。
     let user = null;
@@ -1282,6 +1625,14 @@ async function handleRequestInner(request, env, deps = {}) {
     }
     if (!user) {
       return json({ ok: false, error: 'bad_init_data', reason: idReason }, 403);
+    }
+    if (url.pathname === '/api/checkin') {
+      // 面板签到保活：initData 验签（伪造拒）+ 实时查群，
+      // 在群才签；签到完成战绩卡发鸿蒙群（doCheckin 内）。
+      const card = await doCheckin(env, fetchImpl, now, user);
+      if (card.error) return json({ ok: false, reason: card.error });
+      const view = await checkinBoardView(env, user.id);
+      return json({ ok: true, checkin: card, board: view.top });
     }
     if (url.pathname === '/api/reg') {
       // 2026-12-13「一键自动注册」：面板带着本机 device_id 来，直接
@@ -1302,10 +1653,12 @@ async function handleRequestInner(request, env, deps = {}) {
       return json({ ok: true, reg_id: issued.regId,
         expires_in: issued.expiresIn, rebound: issued.rebound });
     }
-    const [member, bound, release] = await Promise.all([
+    const [member, bound, release, checkin, boardView] = await Promise.all([
       checkMember(env, user.id, fetchImpl),
       boundRecord(env, user.id),
       latestRelease(env, fetchImpl, now),
+      checkinStatus(env, user.id, now),
+      checkinBoardView(env, user.id),
     ]);
     // 点开面板自动注册：自动检测在不在鸿蒙群，在群且未绑定自动
     // 分发注册 ID（不用点注册按钮）；不在群不发码提示进群；
@@ -1357,6 +1710,8 @@ async function handleRequestInner(request, env, deps = {}) {
         last_seen: now(),
       } : null),
       auto_reg: autoReg,
+      checkin: { ...checkin, rank: boardView.rank },
+      board: boardView.top,
       sites: siteHall(env),
       release,
     });
@@ -1383,7 +1738,7 @@ async function handleRequestInner(request, env, deps = {}) {
       // 在群回了话再 answer 停转圈。
       const replied = await handleBotAction(benv, fetchImpl, now,
         String(callback.data ?? 'start'),
-        callback.from.id, callback.message.chat.id);
+        callback.from.id, callback.message.chat.id, callback.from);
       if (replied) {
         await tgApi(benv, 'answerCallbackQuery',
           { callback_query_id: callback.id }, fetchImpl);
@@ -1502,22 +1857,24 @@ async function handleRequestInner(request, env, deps = {}) {
       }
       // /start 私聊直接发注册 ID（查鸿蒙群成员），不依赖面板身份；
       // 已绑定显设备+换设备确认，不在群提示进群，额度满明示。
-      await handleBotAction(benv, fetchImpl, now, 'reg', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'reg', tgId, chatId, msg.from);
     } else if (command === '/panel' || text === '面板') {
-      await handleBotAction(benv, fetchImpl, now, 'panel', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'panel', tgId, chatId, msg.from);
     } else if (command === '/mydev' || text.includes('设备')) {
-      await handleBotAction(benv, fetchImpl, now, 'mydev', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'mydev', tgId, chatId, msg.from);
     } else if (command === '/download' || text.includes('下载')) {
-      await handleBotAction(benv, fetchImpl, now, 'download', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'download', tgId, chatId, msg.from);
+    } else if (command === '/checkin' || text.includes('签到')) {
+      await handleBotAction(benv, fetchImpl, now, 'checkin', tgId, chatId, msg.from);
     } else if (command === '/reg' || text.includes('注册')) {
-      await handleBotAction(benv, fetchImpl, now, 'reg', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'reg', tgId, chatId, msg.from);
     } else if (command === '/status' || text.includes('状态')) {
-      await handleBotAction(benv, fetchImpl, now, 'status', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'status', tgId, chatId, msg.from);
     } else if (command === '/help' || text.includes('说明') || text.includes('帮助')) {
-      await handleBotAction(benv, fetchImpl, now, 'help', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'help', tgId, chatId, msg.from);
     } else {
       // 私聊任意消息：查鸿蒙群成员 → 发注册 ID（用户令流程）。
-      await handleBotAction(benv, fetchImpl, now, 'reg', tgId, chatId);
+      await handleBotAction(benv, fetchImpl, now, 'reg', tgId, chatId, msg.from);
     }
     return json({ ok: true });
   }
@@ -1533,7 +1890,8 @@ export default {
 
 // ---------------------------------------------------------------------------
 // Mini App 面板页（鸿蒙视界面板）：我的绑定 / 站点大厅 / 软件下载。
-// 版式参考同类机器人面板，名称内容用咱们自己的；积分签到等无关件不搬。
+// 版式参考同类机器人面板，名称内容用咱们自己的；签到保活卡
+// （等级/连签/签到分/成就/积分榜）照群签到形态自定文案。
 // ---------------------------------------------------------------------------
 
 export const PANEL_HTML = `<!DOCTYPE html>
@@ -1608,6 +1966,20 @@ export const PANEL_HTML = `<!DOCTYPE html>
       <a class="btn ghost" href="https://t.me/+KcwQEM-7SqA0M2Rl"
         onclick="return openTgLink(this.href)">进鸿蒙群</a>
       <div class="muted" id="id-diag" style="margin-top:10px"></div>
+    </div>
+    <div class="card" id="checkin-card">
+      <div class="row"><span>📅 每日签到保活</span><b id="ck-state">读取中…</b></div>
+      <div class="row"><span>🏅 等级</span><b id="ck-level">-</b></div>
+      <div class="row"><span>🔥 连续签到</span><b id="ck-streak">-</b></div>
+      <div class="row"><span>⭐ 签到积分</span><b id="ck-points">-</b></div>
+      <div class="row"><span>📆 累计签到</span><b id="ck-total">-</b></div>
+      <div class="row"><span>🏆 积分榜</span><b id="ck-rank">-</b></div>
+      <button class="btn" id="checkin-btn" onclick="doCheckin()">今日签到</button>
+      <div class="muted" id="ck-hint" style="margin-top:8px">
+        每天签到保活鉴权 ID：没签到软件会提示去鸿蒙群签到，
+        签完才能进界面；签到完成战绩卡发到鸿蒙群显示。
+      </div>
+      <div id="ck-board" style="margin-top:10px"></div>
     </div>
     <div class="card muted">
       绑定说明：1 在鸿蒙群内即可，无需关注频道；2 打开本面板自动检测发注册 ID，
@@ -1835,6 +2207,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
         '查不到群成员状态（网络问题），点「重新领取」重试。';
       document.getElementById('claim-btn').classList.remove('hide');
     }
+    renderCheckin(d.checkin, d.board);
     document.getElementById('api-state').textContent = '正常';
     document.getElementById('site-list').innerHTML = d.sites.map(function (s) {
       return '<div class="site"><b>' + s.name + '</b>' +
@@ -1863,6 +2236,66 @@ export const PANEL_HTML = `<!DOCTYPE html>
     cb.onclick = function () { window.location.reload(); };
     cb.classList.remove('hide');
   });
+  function renderCheckin(ck, board) {
+    if (!ck) return;
+    document.getElementById('ck-state').textContent =
+      ck.signed_today ? '今天已签到 ✅' : '今天还没签到';
+    document.getElementById('ck-level').textContent = ck.level || '-';
+    document.getElementById('ck-streak').textContent =
+      (ck.streak || 0) + ' 天';
+    document.getElementById('ck-points').textContent =
+      (ck.points || 0) + ' 分';
+    document.getElementById('ck-total').textContent =
+      (ck.total_days || 0) + ' 天';
+    document.getElementById('ck-rank').textContent =
+      ck.rank ? '第 ' + ck.rank + ' 名' : '还没上榜';
+    var btn = document.getElementById('checkin-btn');
+    btn.disabled = !!ck.signed_today;
+    btn.textContent = ck.signed_today ? '今天已签到，明天再来' : '今日签到';
+    if (board && board.length) {
+      document.getElementById('ck-board').innerHTML =
+        '<div class="muted">🏆 签到积分榜</div>' + board.map(function (e) {
+          var esc = function (x) { return String(x == null ? '' : x)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;'); };
+          return '<div class="row"><span>' + e.rank + '. ' + esc(e.name) +
+            '</span><b>' + e.points + ' 分 · 连签 ' + e.streak + ' 天</b></div>';
+        }).join('');
+    }
+  }
+  var checkingIn = false;
+  function doCheckin() {
+    if (checkingIn) return;
+    checkingIn = true;
+    var btn = document.getElementById('checkin-btn');
+    btn.disabled = true;
+    btn.textContent = '签到中…请稍等';
+    post('/api/checkin', { initData: initData }).then(function (d) {
+      checkingIn = false;
+      if (d.ok && d.checkin) {
+        var c = d.checkin;
+        renderCheckin({ signed_today: true, streak: c.streak,
+          points: c.points, total_days: c.total_days, level: c.level,
+          rank: c.rank }, d.board);
+        document.getElementById('ck-hint').textContent = c.already
+          ? '今天已经签到过了，不用重复签，回软件即可进界面。'
+          : '签到成功 +' + c.gained + ' 分，战绩卡已发到鸿蒙群，'
+            + '鉴权 ID 已保活，回软件即可进界面。';
+      } else {
+        btn.disabled = false;
+        btn.textContent = '今日签到';
+        document.getElementById('ck-hint').textContent =
+          d.reason === 'not_member' ? '不在鸿蒙群内，进群后再签到。'
+          : d.reason === 'quota_exceeded' ? '服务器今日额度满了，明早 8 点恢复后再签到。'
+          : '签到没成功，稍后再点一次。';
+      }
+    }).catch(function () {
+      checkingIn = false;
+      btn.disabled = false;
+      btn.textContent = '今日签到';
+      document.getElementById('ck-hint').textContent =
+        '连不上鉴权服务器，确认网络后点「今日签到」重试。';
+    });
+  }
   function confirmRebind() {
     var msg = '换设备重新绑定？发新注册 ID 的同时，旧设备绑定作废、旧凭证不能再续期。';
     if (tg && tg.showConfirm) {

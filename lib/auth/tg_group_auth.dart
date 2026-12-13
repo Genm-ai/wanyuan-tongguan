@@ -68,10 +68,60 @@ class TgGroupAuth {
   bool get configured =>
       kTgAuthServerUrl.isNotEmpty && kTgAuthPublicKeyJwk.isNotEmpty;
 
-  /// 内置源是否锁定（休眠/解锁都不锁）。
+  /// 内置源是否锁定（休眠/解锁都不锁）。今日没签到盖签到提示页
+  /// 期间同样锁内置源（签到后才能进软件界面，用户令）。
   bool get builtinLocked =>
       enforced &&
-      (state.value == TgAuthState.unbound || state.value == TgAuthState.locked);
+      (state.value == TgAuthState.unbound ||
+          state.value == TgAuthState.locked ||
+          checkinGate.value);
+
+  /// 今日签到门（2026-12-14 用户令「没有签到提示群里签到才能
+  /// 进软件界面」）：已绑定但今天没签到 → true，main 盖签到
+  /// 提示页（去群签到/打开面板签到），签完轮询 /check 自动
+  /// 放行不用重启不用重输 ID；已签到当天不再提示。
+  /// 取舍（不把人锁死）：服务端明确回 signed_today=false 才盖；
+  /// 字段缺失（旧服务端/CF 兜底旧代码）、连不上、额度满时
+  /// 状态未知不盖——已绑定凭证有效期内不因签到接口故障锁死。
+  /// 一旦明确未签到盖页，断网不撤页（防关网绕签到），页内
+  /// 每 10 秒轮询+回前台复查，签完自动撤。退群照常锁
+  /// （state locked），哈希第四路无 TG 身份不适用签到门。
+  final ValueNotifier<bool> checkinGate = ValueNotifier(false);
+
+  /// 启动时签到状态未知、正在联网确认：确认失败（连不上/额度
+  /// 满）撤盖页放行，确认未签到保持盖页。
+  bool _checkinPending = false;
+
+  static const _kCheckinSignedDay = 'tg_auth_checkin_signed_day_v1';
+
+  /// 北京时间「今天」（与服务端 checkinDay 同口径）。
+  static String checkinToday([DateTime? at]) {
+    final t = (at ?? DateTime.now()).toUtc().add(const Duration(hours: 8));
+    return '${t.year.toString().padLeft(4, '0')}-'
+        '${t.month.toString().padLeft(2, '0')}-'
+        '${t.day.toString().padLeft(2, '0')}';
+  }
+
+  /// 吃服务端回执里的 checkin 今日状态（/check 与 claim 成功
+  /// 回执都带）。字段缺失不动门（旧服务端不锁人）。
+  Future<void> _applyCheckinStatus(Map<String, dynamic> res) async {
+    final ck = res['checkin'];
+    if (ck is! Map) return;
+    final signed = ck['signed_today'];
+    if (signed is! bool) return;
+    _checkinPending = false;
+    final prefs = await SharedPreferences.getInstance();
+    if (signed) {
+      await prefs.setString(_kCheckinSignedDay, checkinToday());
+      checkinGate.value = false;
+    } else if (prefs.getString(_kCheckinSignedDay) == checkinToday()) {
+      // 本机今天已确认签过（服务端数据抖动/换路读不到记录）：
+      // 不重复盖页锁人，明天再按服务端判定。
+      checkinGate.value = false;
+    } else {
+      checkinGate.value = true;
+    }
+  }
 
   String? _tgId;
   String? get tgId => _tgId;
@@ -132,6 +182,8 @@ class TgGroupAuth {
     _onExpire = null;
     _deadline = null;
     remainingSeconds.value = null;
+    checkinGate.value = false;
+    _checkinPending = false;
     state.value = TgAuthState.dormant;
     _tgId = null;
     _sourceKey = null;
@@ -389,6 +441,9 @@ class TgGroupAuth {
       _kHashUnlock,
       jsonEncode({'hash': hash, 'model': model, 'exp': exp}),
     );
+    // 哈希第四路无 TG 身份，签到门不适用。
+    checkinGate.value = false;
+    _checkinPending = false;
     _setState(TgAuthState.unlocked);
     return true;
   }
@@ -486,11 +541,22 @@ class TgGroupAuth {
     final cachedOk = await _loadCachedCredential(prefs);
     if (cachedOk) {
       _setState(TgAuthState.unlocked);
-      // 省额度：20 分钟内刚联网复查过，启动不重复打 /check
-      // （凭证 24h 有效，运行时随机复查 20~50 分钟照常）。
-      final lastCheck = prefs.getInt(_kLastOnlineCheck) ?? 0;
-      final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-      if (nowSec - lastCheck >= 20 * 60) unawaited(checkNow());
+      // 今日签到门：本机没记今天签过 → 先盖签到提示页并强制
+      // 联网确认（不受 20 分钟节流），签过/确认失败撤页，
+      // 明确没签到保持盖页去群里签。已签到当天不再提示。
+      final signedToday =
+          prefs.getString(_kCheckinSignedDay) == checkinToday();
+      if (!signedToday) {
+        checkinGate.value = true;
+        _checkinPending = true;
+        unawaited(checkNow());
+      } else {
+        // 省额度：20 分钟内刚联网复查过，启动不重复打 /check
+        // （凭证 24h 有效，运行时随机复查 20~50 分钟照常）。
+        final lastCheck = prefs.getInt(_kLastOnlineCheck) ?? 0;
+        final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        if (nowSec - lastCheck >= 20 * 60) unawaited(checkNow());
+      }
     } else if (await _hashUnlockValid()) {
       _setState(TgAuthState.unlocked);
       unawaited(checkNow());
@@ -586,6 +652,13 @@ class TgGroupAuth {
         // 没通那路，面板显已绑定时壳不许清凭证重复弹窗（12.118）。
         // 全路都明确未绑定才锁；验证页自动轮询，路通了自认绑定。
         (res['reason'] == 'unbound' && res['_partial'] == true)) {
+      // 签到状态未知时接口故障不锁人：启动盖页确认失败撤页
+      // 放行（凭证有效期内）；已明确未签到盖页的不撤，页内
+      // 轮询等签完自动放行。
+      if (_checkinPending) {
+        _checkinPending = false;
+        checkinGate.value = false;
+      }
       if (state.value == TgAuthState.unlocked && !_credentialStillValid()) {
         _setState(_tgId == null ? TgAuthState.unbound : TgAuthState.locked);
       }
@@ -633,6 +706,7 @@ class TgGroupAuth {
     _nextOnlineRecheck = DateTime.now().add(
       Duration(minutes: 20 + _rnd.nextInt(31)),
     );
+    await _applyCheckinStatus(res);
     _setState(TgAuthState.unlocked);
     return true;
   }
@@ -666,6 +740,9 @@ class TgGroupAuth {
       if (state.value != TgAuthState.unlocked) {
         _setState(TgAuthState.unlocked);
       }
+      // 今日没签到：盖签到提示页期间运行时触发不放行内置源，
+      // 签到页轮询 /check，签完自动撤页恢复。
+      if (checkinGate.value) return false;
       final next = _nextOnlineRecheck;
       if (next == null || DateTime.now().isAfter(next)) {
         _nextOnlineRecheck = DateTime.now().add(
@@ -729,6 +806,8 @@ class TgGroupAuth {
       _hashUnlockHash = null;
     }
     await _clearCachedUnlock();
+    checkinGate.value = false;
+    _checkinPending = false;
     _setState(enforced ? TgAuthState.unbound : TgAuthState.dormant);
   }
 

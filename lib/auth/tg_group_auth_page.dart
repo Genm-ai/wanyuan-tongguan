@@ -223,3 +223,132 @@ class _TgGroupAuthPageState extends State<TgGroupAuthPage> {
     );
   }
 }
+
+/// 今日签到提示页（2026-12-14 用户令「没有签到提示群里签到
+/// 才能进软件界面」）：已绑定但今天没签到时盖住主界面，提示
+/// 去鸿蒙群签到；签到完成回软件自动检测放行——本页每 10 秒
+/// 轮询 /check、回前台立即复查，不用重启不用重输 ID。
+/// 已签到当天不再提示（服务端 signed_today + 本机落盘双认）。
+class TgCheckinGatePage extends StatefulWidget {
+  const TgCheckinGatePage({super.key});
+
+  @override
+  State<TgCheckinGatePage> createState() => _TgCheckinGatePageState();
+}
+
+class _TgCheckinGatePageState extends State<TgCheckinGatePage>
+    with WidgetsBindingObserver {
+  Timer? _timer;
+  bool _checking = false;
+  String? _hint;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _schedule();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 从 Telegram 签完切回软件：立即复查，签过自动撤页进界面。
+    if (state == AppLifecycleState.resumed) _check();
+  }
+
+  void _schedule() {
+    _timer?.cancel();
+    _timer = Timer(const Duration(seconds: 10), () async {
+      await _check();
+      if (mounted && TgGroupAuth.instance.checkinGate.value) _schedule();
+    });
+  }
+
+  Future<void> _check() async {
+    if (_checking) return;
+    _checking = true;
+    try {
+      await TgGroupAuth.instance.checkNow();
+    } finally {
+      _checking = false;
+    }
+    if (!mounted) return;
+    setState(() {
+      _hint = TgGroupAuth.instance.checkinGate.value
+          ? '还没检测到今日签到：打开面板点「今日签到」，签完回来自动进界面（本页每 10 秒自动查一次）。'
+          : '已签到，正在进软件界面…';
+    });
+  }
+
+  Future<void> _openPanel() async {
+    final uri = Uri.parse(
+      'https://t.me/${kTgAuthBotUsername.replaceFirst('@', '')}?start=panel',
+    );
+    var opened = false;
+    try {
+      opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      opened = false;
+    }
+    if (!mounted) return;
+    setState(() {
+      _hint = opened
+          ? '已打开 Telegram：点「打开面板」进面板点「今日签到」，签完切回软件自动进界面。也可以在鸿蒙群里点签到卡的「直接签到」。'
+          : '打不开 Telegram，确认已装 TG 后再点一次。';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('今日签到')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Text(
+            '📅 今天还没签到',
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
+          const SizedBox(height: 12),
+          const Text(
+            '去鸿蒙群签到后才能进软件界面。\n\n'
+            '① 点下面「打开面板签到」，进机器人面板点「今日签到」；\n'
+            '② 也可以在鸿蒙群里点签到卡的「直接签到」；\n'
+            '③ 签到完成战绩卡发到群里，切回软件自动检测放行，'
+            '不用重启、不用重输注册 ID。\n\n'
+            '签到保活鉴权 ID，还能攒积分、连签升级上积分榜；'
+            '已签到当天不再提示。',
+          ),
+          const SizedBox(height: 16),
+          FilledButton(
+            onPressed: _openPanel,
+            child: const Text('打开面板签到'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton(
+            onPressed: () => launchUrl(
+              Uri.parse(kTgGroupInviteUrl),
+              mode: LaunchMode.externalApplication,
+            ),
+            child: const Text('进鸿蒙群签到'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton(
+            onPressed: _checking ? null : _check,
+            child: Text(_checking ? '检测中…' : '我签完了，重新检查'),
+          ),
+          if (_hint != null) ...[
+            const SizedBox(height: 12),
+            Text(_hint!),
+          ],
+        ],
+      ),
+    );
+  }
+}

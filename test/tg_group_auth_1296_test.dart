@@ -393,6 +393,80 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+
+  test('今日签到门：未签到盖页，签完轮询自动放行，已签到不提示', () async {
+    final device = await auth.deviceId();
+    var signed = false;
+    auth.debugPostOverride = (path, body) async => {
+      ...signer.unlockResponse(device),
+      'checkin': {'signed_today': signed, 'streak': signed ? 1 : 0},
+    };
+    await auth.checkNow();
+    expect(auth.state.value, TgAuthState.unlocked);
+    expect(auth.checkinGate.value, isTrue); // 没签到盖提示页。
+    expect(auth.builtinLocked, isTrue);
+    expect(await auth.guardRuntime('play'), isFalse);
+    signed = true; // 去群里签完回来，轮询 check 自动放行。
+    await auth.checkNow();
+    expect(auth.checkinGate.value, isFalse);
+    expect(auth.builtinLocked, isFalse);
+    expect(await auth.guardRuntime('play'), isTrue);
+  });
+
+  test('签到门不锁死：字段缺失/连不上不盖页，本机已签过不重复盖', () async {
+    final device = await auth.deviceId();
+    // 旧服务端回执无 checkin 字段：不盖页。
+    auth.debugPostOverride =
+        (path, body) async => signer.unlockResponse(device);
+    await auth.checkNow();
+    expect(auth.checkinGate.value, isFalse);
+    // 本机今天已确认签过，服务端抖动回未签到也不重复盖。
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+        'tg_auth_checkin_signed_day_v1', TgGroupAuth.checkinToday());
+    auth.debugPostOverride = (path, body) async => {
+      ...signer.unlockResponse(device),
+      'checkin': {'signed_today': false},
+    };
+    await auth.checkNow();
+    expect(auth.checkinGate.value, isFalse);
+  });
+
+  test('签到门启动：凭证有效但今日未签先盖页确认，断网撤页不锁死', () async {
+    final device = await auth.deviceId();
+    SharedPreferences.setMockInitialValues({
+      'tg_auth_device_id_v1': device,
+      'tg_auth_credential_v1': signer.credential(deviceId: device),
+      'tg_auth_source_key_v1': base64Encode(signer.sourceKey),
+      'tg_auth_tg_id_v1': '42',
+    });
+    auth.debugPostOverride = (path, body) async => null; // 断网
+    await auth.ensureStartupState();
+    expect(auth.state.value, TgAuthState.unlocked);
+    // 确认失败撤盖页：凭证有效期内不因签到接口故障锁死。
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(auth.checkinGate.value, isFalse);
+  });
+
+  testWidgets('签到提示页：提示去群签到，轮询签完自动撤页', (tester) async {
+    final device = await auth.deviceId();
+    var signed = false;
+    auth.debugPostOverride = (path, body) async => {
+      ...signer.unlockResponse(device),
+      'checkin': {'signed_today': signed},
+    };
+    auth.state.value = TgAuthState.unlocked;
+    auth.checkinGate.value = true;
+    await tester.pumpWidget(const MaterialApp(home: TgCheckinGatePage()));
+    expect(find.text('📅 今天还没签到'), findsOneWidget);
+    expect(find.text('打开面板签到'), findsOneWidget);
+    signed = true;
+    await tester.pump(const Duration(seconds: 11));
+    await tester.pump();
+    expect(auth.checkinGate.value, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   test('内置源加密包 AES-GCM 往返，错钥解不开', () {
     final rnd = Random(1);
     final key = Uint8List.fromList(List.generate(32, (_) => rnd.nextInt(256)));
