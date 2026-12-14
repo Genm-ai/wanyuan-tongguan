@@ -2025,22 +2025,34 @@ async function feedbackReply(env, fetchImpl, now, user, chatId, payload) {
   return true;
 }
 
-function panelKeyboard(env) {
-  const panelUrl = panelUrlOf(env);
-  const rows = [
-    [
-      { text: '直接注册', callback_data: 'reg' },
-      { text: '📅 签到保活', callback_data: 'checkin' },
+/// 私聊底部按键键盘（2026-12-14 用户令「2个机器人都要这种按键
+/// 签到 注册」）：/bot 与 /bot2 共用代码同路，私聊回复带 reply
+/// keyboard 常驻底部，点按键把按键文字当消息发回来，下方
+/// KEYBOARD_ACTIONS 精确分流走对应命令同路。「🏠 打开面板」是
+/// web_app 按键，点开直接进面板带身份，不发消息。群里不发
+/// reply keyboard（会给全群换键盘），群菜单仍走内联按钮。
+const KEYBOARD_ACTIONS = {
+  '📅 每日签到': 'checkin',
+  '📝 注册': 'reg',
+  '🐞 反馈问题': 'feedback',
+  '📦 软件下载': 'download',
+  '🏠 打开面板': 'panel',
+  '📊 鉴权状态': 'status',
+  '📖 使用说明': 'help',
+};
+
+function replyKeyboard(env) {
+  return {
+    keyboard: [
+      [{ text: '📅 每日签到' }, { text: '📝 注册' }],
+      [{ text: '🐞 反馈问题' }, { text: '📦 软件下载' }],
+      [{ text: '🏠 打开面板', web_app: { url: panelUrlOf(env) } },
+        { text: '📊 鉴权状态' }],
+      [{ text: '📖 使用说明' }],
     ],
-    [
-      { text: '查绑定状态', callback_data: 'status' },
-      { text: '🐞 反馈问题', callback_data: 'feedback' },
-    ],
-    [{ text: '打开鸿蒙视界面板', web_app: { url: panelUrl } }],
-    [{ text: '使用说明', callback_data: 'help' }],
-  ];
-  rows[3].push({ text: '进鸿蒙群', url: env.CHANNEL_URL || DEFAULT_GROUP_URL });
-  return { inline_keyboard: rows };
+    resize_keyboard: true,
+    is_persistent: true,
+  };
 }
 
 /// 群里菜单键盘：web_app 按钮 Telegram 只让私聊发，群里「打开
@@ -2073,16 +2085,20 @@ const MENU_TEXT =
 const HELP_TEXT =
   '使用说明：\n' +
   '1. 在鸿蒙群内即可，无需关注频道；\n' +
-  '2. 点「直接注册」，在鸿蒙群内直接发一串一次性注册 ID（24 小时有效），不在群不发码、先点「进鸿蒙群」；\n' +
+  '2. 点底部「📝 注册」（群里点「直接注册」），在鸿蒙群内直接发一串一次性注册 ID（24 小时有效），不在群不发码；\n' +
   '3. 回软件「TG 鉴权」页把注册 ID 填好点验证；\n' +
   '4. 验证通过正常使用；没验证软件 2 分钟后自动退出。\n' +
   '5. 每天打开面板点「签到保活」签到：没签到软件会提示去群里签到，签完才能进界面，签到完成战绩卡发群里。\n' +
   '6. 有问题发 /feedback 加文字说明（可发截图、写版本号），收进 bug 清单排队改善；面板个人中心也能反馈。\n' +
   '面板里还能看绑定状态、站点大厅和最新版软件下载。';
 
+/// 私聊回复统一带底部按键键盘（一条消息只能带一种 reply_markup，
+/// 按键覆盖签到/注册/反馈/下载/面板/状态/说明，私聊不再挂内联
+/// 按钮；换设备二次确认等专属内联按钮不走这里）。withPanel=false
+/// 的反馈提示不带键盘，免得点按键被当反馈内容（分流处另有拦截）。
 async function botReply(env, fetchImpl, chatId, text, withPanel = true) {
   const payload = { chat_id: chatId, text };
-  if (withPanel) payload.reply_markup = panelKeyboard(env);
+  if (withPanel) payload.reply_markup = replyKeyboard(env);
   return tgApi(env, 'sendMessage', payload, fetchImpl);
 }
 
@@ -2270,7 +2286,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
     const boundRaw = await safeGet(env, `tg:${tgId}`);
     if (!boundRaw) {
       await botReply(env, fetchImpl, chatId,
-        '我的设备：还没绑定。点「直接注册」拿到注册 ID，回软件填好验证即绑定本机。');
+        '我的设备：还没绑定。点底部「📝 注册」拿到注册 ID，回软件填好验证即绑定本机。');
     } else {
       const rec = JSON.parse(boundRaw);
       const tail = String(rec.device_id ?? '').slice(-6);
@@ -2302,19 +2318,20 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
   }
   if (action === 'panel') {
     await botReply(env, fetchImpl, chatId,
-      '点下面「打开鸿蒙视界面板」进面板：订阅中心 / 站点大厅 / 软件下载 / 个人中心。');
+      '点底部「🏠 打开面板」进面板：订阅中心 / 站点大厅 / 软件下载 / 个人中心。');
     return true;
   }
   if (action === 'channel') {
     await botReply(env, fetchImpl, chatId,
-      '鸿蒙群鉴权：在鸿蒙群内即可，无需关注频道；不在群点「进鸿蒙群」，再回来点「直接注册」。');
+      '鸿蒙群鉴权：在鸿蒙群内即可，无需关注频道；点底部「📝 注册」领取注册 ID。');
     return true;
   }
   // /start 与面板入口：欢迎语 + 按钮面板。
   await botReply(env, fetchImpl, chatId,
     '欢迎使用鸿蒙视界鉴权机器人（鸿蒙群鉴权）。\n' +
-    '点「直接注册」：在鸿蒙群内直接发注册 ID，回软件填好验证即可；不在群先点「进鸿蒙群」；' +
-    '点「打开鸿蒙视界面板」看绑定状态、站点大厅和最新版下载。');
+    '点底部「📝 注册」：在鸿蒙群内直接发注册 ID，回软件填好验证即可；' +
+    '点底部「🏠 打开面板」看绑定状态、站点大厅和最新版下载，' +
+    '「📅 每日签到」每天签到保活。');
   return true;
 }
 
@@ -2906,6 +2923,15 @@ async function handleRequestInner(request, env, deps = {}) {
           text: (await feedbackListText(benv, n)).slice(0, 4000),
         }, fetchImpl);
       }
+      return json({ ok: true });
+    }
+    // 底部按键：点按键发回按键文字，精确命中走对应命令同路。
+    // 必须排在反馈/pending 之前：反馈 pending 期间点「📅 每日
+    // 签到」等按键是操作不是反馈内容，不许被当反馈收走。
+    // 群外不回由 handleBotAction 查在群兜底，按键同样静默。
+    if (KEYBOARD_ACTIONS[text]) {
+      await handleBotAction(benv, fetchImpl, now, KEYBOARD_ACTIONS[text],
+        tgId, chatId, msg.from);
       return json({ ok: true });
     }
     if (command === '/feedback' || command === '/bug' ||

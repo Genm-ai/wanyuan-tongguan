@@ -126,7 +126,7 @@ test('注册 ID 全链：私聊要 ID→软件 claim 绑定→凭证验签带 ke
   assert.equal(res.status, 200);
   const replyText = sent.at(-1).payload.text;
   const regId = replyText.match(/注册 ID：([A-Z2-9]{10})/)[1];
-  assert.ok(sent.at(-1).payload.reply_markup.inline_keyboard);
+  assert.ok(sent.at(-1).payload.reply_markup.keyboard);
 
   // 填错 ID 不绑。
   const bad = await (await handleRequest(
@@ -201,15 +201,16 @@ test('不在群：不发注册 ID，claim 不消费 ID；退群 check 不发密�
   assert.equal(unbound.reason, 'unbound');
 });
 
-test('按钮面板：/start 私聊直接发注册 ID+按钮，callback 查状态/说明', async () => {
+test('底部按键：/start 私聊直接发注册 ID+按键键盘，callback 查状态/说明', async () => {
   const { env } = await makeEnv();
   const sent = [];
   const deps = { fetch: makeFetch({ sent }), now: () => 1_700_000_000 };
   await handleRequest(hook({
     message: { text: '/start', from: { id: 42 }, chat: { id: 42, type: 'private' } },
   }), env, deps);
-  const kb = sent.at(-1).payload.reply_markup.inline_keyboard.flat();
-  assert.ok(kb.some((b) => b.callback_data === 'reg'));
+  const kb = sent.at(-1).payload.reply_markup.keyboard.flat();
+  assert.ok(kb.some((b) => b.text === '📝 注册'));
+  assert.ok(kb.some((b) => b.text === '📅 每日签到'));
   assert.ok(kb.some((b) => b.web_app?.url.endsWith('/panel')));
   // 备选路：/start 不依赖面板身份，在群直接发注册 ID。
   assert.match(sent.at(-1).payload.text, /注册 ID：[A-Z2-9]{10}/);
@@ -378,7 +379,7 @@ test('命令菜单：/mydev /status /download /panel /help', async () => {
   assert.match(dl.text, /example\.com\/app\.apk/);
   assert.match(dl.text, /SHA-256：abc123/);
   const panel = await cmd('/panel');
-  assert.ok(panel.reply_markup.inline_keyboard.flat()
+  assert.ok(panel.reply_markup.keyboard.flat()
     .some((b) => b.web_app?.url.endsWith('/panel')));
   assert.match((await cmd('/help')).text, /使用说明/);
 });
@@ -1590,4 +1591,73 @@ test('反馈只读口：管理员 initData/令牌头可读，非管理员/伪造
   const badToken = await handleRequest(req('/api/feedback-list', {},
     { 'x-feedback-admin-token': 'wrong' }), env, deps);
   assert.equal(badToken.status, 403);
+});
+
+test('双机器人底部按键：签到/注册等按键同路，pending 不吞按键，群外不回', async () => {
+  const now = () => 1_700_000_000;
+  const { env } = await makeEnv();
+  const sent = [];
+  const deps = { fetch: makeFetch({ sent }), now };
+  const priv = (text, id = 42) => hook({
+    message: { text, from: { id, first_name: '小明' },
+      chat: { id, type: 'private' } },
+  });
+  const lastText = () => sent.filter((s) => s.url.endsWith('/sendMessage'))
+    .at(-1).payload.text;
+
+  // /menu 私聊带底部按键键盘：签到/注册/反馈/下载/面板/状态/说明。
+  await handleRequest(priv('/menu'), env, deps);
+  const markup = sent.at(-1).payload.reply_markup;
+  assert.equal(markup.resize_keyboard, true);
+  assert.equal(markup.is_persistent, true);
+  const keys = markup.keyboard.flat();
+  for (const t of ['📅 每日签到', '📝 注册', '🐞 反馈问题',
+    '📦 软件下载', '🏠 打开面板', '📊 鉴权状态', '📖 使用说明']) {
+    assert.ok(keys.some((b) => b.text === t), `缺按键 ${t}`);
+  }
+  assert.ok(keys.some((b) => b.text === '🏠 打开面板' &&
+    b.web_app?.url.endsWith('/panel')), '打开面板是 web_app 按键');
+
+  // 点按键文字走对应命令同路。
+  await handleRequest(priv('📅 每日签到'), env, deps);
+  assert.match(lastText(), /签到成功/);
+  await handleRequest(priv('📝 注册'), env, deps);
+  assert.match(lastText(), /注册 ID：[A-Z2-9]{10}/);
+  await handleRequest(priv('📦 软件下载'), env, deps);
+  assert.match(lastText(), /软件下载/);
+  await handleRequest(priv('📊 鉴权状态'), env, deps);
+  assert.match(lastText(), /鸿蒙群状态：在鸿蒙群内/);
+  await handleRequest(priv('🏠 打开面板'), env, deps);
+  assert.match(lastText(), /打开面板/);
+
+  // 反馈 pending 期间点按键是操作，不被当反馈内容收走。
+  await handleRequest(priv('🐞 反馈问题'), env, deps);
+  assert.match(lastText(), /把问题发给我/);
+  await handleRequest(priv('📅 每日签到'), env, deps);
+  assert.match(lastText(), /今天已经签到过了/);
+  assert.equal(await env.TG_AUTH.get('feedback:log'), null);
+
+  // 段德 /bot2 同路：/start 回复带同一套按键、走新机器人。
+  env.BOT_TOKEN_2 = '999:new-bot-token';
+  env.BOT_USERNAME_2 = 'wodepachon_bot';
+  env.WEBHOOK_SECRET_2 = 'hook-secret-2';
+  const before = sent.length;
+  await handleRequest(req('/bot2', {
+    message: { text: '/start', from: { id: 7 },
+      chat: { id: 7, type: 'private' } },
+  }, { 'x-telegram-bot-api-secret-token': 'hook-secret-2' }), env, deps);
+  const bot2Sent = sent.slice(before);
+  assert.ok(bot2Sent.length > 0 &&
+    bot2Sent.every((s) => s.url.includes('bot999:new-bot-token/')));
+  assert.ok(bot2Sent.at(-1).payload.reply_markup.keyboard.flat()
+    .some((b) => b.text === '📅 每日签到'));
+
+  // 群外点按键一律不回（群外不回口径不变）。
+  const { env: envOut } = await makeEnv();
+  const sentOut = [];
+  const depsOut = { fetch: makeFetch({ memberStatus: 'left', sent: sentOut }), now };
+  for (const t of ['📅 每日签到', '📝 注册', '🐞 反馈问题', '/menu']) {
+    await handleRequest(priv(t), envOut, depsOut);
+  }
+  assert.equal(sentOut.filter((s) => s.url.endsWith('/sendMessage')).length, 0);
 });
