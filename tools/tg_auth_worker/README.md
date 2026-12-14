@@ -41,7 +41,7 @@ curl "https://api.telegram.org/bot<TOKEN>/setMyCommands" \
     {"command":"mydev","description":"我的设备"},
     {"command":"status","description":"鉴权状态"},
     {"command":"download","description":"软件下载"},
-    {"command":"help","description":"使用帮助"}]}'
+    {"command":"feedback","description":"反馈问题·收bug"},{"command":"help","description":"使用帮助"}]}'
 
 # 2. 菜单按钮打开 Mini App 面板 setChatMenuButton
 curl "https://api.telegram.org/bot<TOKEN>/setChatMenuButton" \

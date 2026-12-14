@@ -1219,3 +1219,90 @@ test('发新版群通知：新 tag 发一次防重复，文案明示老版本装
   assert.equal(chk.latest.tag, 'v2026.12.96');
   assert.equal(notices().length, 1);
 });
+
+test('段德收反馈：私聊/群里/面板收存+回执+管理员清单+限流+群外不收', async () => {
+  const { env } = await makeEnv();
+  const now = 1_700_000_000;
+  const sent = [];
+  const deps = { fetch: makeFetch({ sent }), now: () => now };
+  const priv = { id: 42, type: 'private' };
+  const group = { id: -1004456248152, type: 'supergroup' };
+  const user = { id: 42, first_name: '小明', username: 'xiaoming' };
+  // 私聊 /feedback 带版本：收存+回执+私发管理员。
+  await handleRequest(hook({ message: {
+    text: '/feedback 直播页黄按钮字体看不见，12.121', from: user, chat: priv,
+  } }), env, deps);
+  assert.ok(sent.some((m) => /反馈收到了/.test(m.payload.text)));
+  assert.ok(sent.some((m) => String(m.payload.chat_id) === '8670231448' &&
+    /新反馈/.test(m.payload.text) && /12\.121/.test(m.payload.text)));
+  let log = JSON.parse(env.TG_AUTH.map.get('feedback:log')).items;
+  assert.equal(log.length, 1);
+  assert.equal(log[0].version, '12.121');
+  assert.equal(log[0].source, 'bot');
+  // 空 /feedback → 提示 + pending，下一条截图按反馈收。
+  await handleRequest(hook({ message: {
+    text: '/feedback', from: user, chat: priv,
+  } }), env, deps);
+  assert.ok(sent.some((m) => /把问题发给我/.test(m.payload.text)));
+  await handleRequest(hook({ message: {
+    caption: '面板页签点不动', photo: [{ file_id: 'small' }, { file_id: 'big' }],
+    from: user, chat: priv,
+  } }), env, deps);
+  log = JSON.parse(env.TG_AUTH.map.get('feedback:log')).items;
+  assert.equal(log.length, 2);
+  assert.equal(log[1].photo_file_id, 'big');
+  // 群里反馈关键词收存回执。
+  await handleRequest(hook({ message: {
+    text: '反馈：签到后软件还提示没签到', from: user, chat: group,
+  } }), env, deps);
+  log = JSON.parse(env.TG_AUTH.map.get('feedback:log')).items;
+  assert.equal(log.length, 3);
+  assert.equal(log[2].source, 'group');
+  // 面板个人中心反馈。
+  const initData = await makeInitData('test-bot-token', user, now);
+  const fb = await (await handleRequest(req('/api/feedback',
+    { initData, text: '一键安装按钮太大', version: '12.122' }), env, deps)).json();
+  assert.equal(fb.ok, true);
+  log = JSON.parse(env.TG_AUTH.map.get('feedback:log')).items;
+  assert.equal(log.length, 4);
+  assert.equal(log[3].source, 'panel');
+  // 每天限 5 条：第 5 条收、第 6 条限流不落。
+  await handleRequest(hook({ message: {
+    text: '/feedback 第五条', from: user, chat: priv,
+  } }), env, deps);
+  await handleRequest(hook({ message: {
+    text: '/feedback 第六条', from: user, chat: priv,
+  } }), env, deps);
+  log = JSON.parse(env.TG_AUTH.map.get('feedback:log')).items;
+  assert.equal(log.length, 5);
+  assert.ok(sent.some((m) => /已达 5 条上限/.test(m.payload.text)));
+  // 管理员 /bugs 拉清单；非管理员不给。
+  const before = sent.length;
+  await handleRequest(hook({ message: {
+    text: '/bugs', from: user, chat: priv,
+  } }), env, deps);
+  assert.equal(sent.length, before);
+  await handleRequest(hook({ message: {
+    text: '/bugs 10', from: { id: 8670231448 },
+    chat: { id: 8670231448, type: 'private' },
+  } }), env, deps);
+  const list = sent.at(-1).payload.text;
+  assert.match(list, /反馈清单（共 5 条/);
+  assert.match(list, /@xiaoming \(TG 42\)/);
+  assert.match(list, /截图 file_id: big/);
+  // 群外成员反馈不收不回。
+  const out = [];
+  const depsOut = { fetch: makeFetch({ memberStatus: 'left', sent: out }),
+    now: () => now };
+  await handleRequest(hook({ message: {
+    text: '/feedback 群外的问题', from: { id: 99 },
+    chat: { id: 99, type: 'private' },
+  } }), env, depsOut);
+  assert.equal(out.filter((m) => /反馈收到了/.test(m.payload.text || '')).length, 0);
+  log = JSON.parse(env.TG_AUTH.map.get('feedback:log')).items;
+  assert.equal(log.length, 5);
+  // 面板个人中心有反馈入口。
+  const html = await (await handleRequest(get('/panel'), env, deps)).text();
+  assert.match(html, /反馈问题/);
+  assert.match(html, /doFeedback/);
+});

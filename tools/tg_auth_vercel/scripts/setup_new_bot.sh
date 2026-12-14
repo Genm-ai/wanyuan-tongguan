@@ -26,7 +26,7 @@ curl -fsS "$API/setChatMenuButton" -H 'content-type: application/json' \
   -d "{\"menu_button\":{\"type\":\"web_app\",\"text\":\"万源同观面板\",\"web_app\":{\"url\":\"$PANEL_URL\"}}}"
 echo
 curl -fsS "$API/setMyCommands" -H 'content-type: application/json' \
-  -d '{"commands":[{"command":"start","description":"直接注册"},{"command":"panel","description":"打开面板"},{"command":"mydev","description":"我的设备"},{"command":"status","description":"鉴权状态"},{"command":"download","description":"软件下载"},{"command":"help","description":"使用帮助"}]}'
+  -d '{"commands":[{"command":"start","description":"直接注册"},{"command":"panel","description":"打开面板"},{"command":"mydev","description":"我的设备"},{"command":"status","description":"鉴权状态"},{"command":"download","description":"软件下载"},{"command":"feedback","description":"反馈问题·收bug"},{"command":"help","description":"使用帮助"}]}'
 echo
 echo "完成。还差一步人工：把新机器人拉进鸿蒙群并设管理员"
 echo "（退群立即失效靠它收 chat_member；查群有旧机器人互备）。"

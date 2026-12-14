@@ -26,6 +26,7 @@
 //   POST /api/panel  {initData}          → 面板数据（initData HMAC 验签）
 //   POST /api/reg    {initData}          → 面板内要注册 ID
 //   POST /api/checkin {initData}         → 面板签到保活（连签/积分/等级/榜）
+//   POST /api/feedback {initData,text,version?} → 面板个人中心反馈
 //   GET  /api/ping                       → 线路测速探针
 // 旧 /bind/start 发码 + /bind/poll 轮询已下线（壳侧同步改注册 ID）。
 //
@@ -51,6 +52,12 @@
 //                    面板访问计数（2026-12-14 面板改版）：每人每天
 //                    只记一次、一次一写，重复打开零写不烧额度。
 //   notified:release → {tag, at}  新版群通知已发标记（防重复发同一版）
+//   feedback:log   → {items:[{id,tg_id,name,username,text,photo_file_id,
+//                    version,device,source,at}]}  用户反馈/bug 收集
+//                    （2026-12-14 用户令段德收反馈）：只留最近 200 条，
+//                    管理员 /bugs 拉清单派工改善；每人每天限 5 条防刷。
+//   feedback:pending:<tg_id> → {exp}  点了反馈按钮/发了空 /feedback 后
+//                    10 分钟内下一条私聊文字/截图按反馈收。
 
 const REG_TTL_SECONDS = 24 * 3600; // 未绑定 ID 有效期 24 小时（2026-12-13 用户令），过期作废；一号只领一个，换 ID 旧报废
 // KV 多留 1 小时：过期码能明示 expired、已用码能幂等回放/明示 used，
@@ -99,7 +106,7 @@ function botUsernameOf(env) {
 function scopedBotEnv(env, isSecond) {
   if (isSecond) {
     return { ...env, BOT_TOKEN: env.BOT_TOKEN_2,
-      BOT_USERNAME: env.BOT_USERNAME_2 || env.BOT_USERNAME,
+      BOT_USERNAME: env.BOT_USERNAME_2 || 'wodepachon_bot',
       BOT_TOKEN_ALT: env.BOT_TOKEN };
   }
   return { ...env, BOT_TOKEN_ALT: env.BOT_TOKEN_2 };
@@ -1341,6 +1348,125 @@ function siteHall(env) {
 // 机器人按钮面板
 // ---------------------------------------------------------------------------
 
+
+// ---------------------------------------------------------------------------
+// 反馈/bug 收集（2026-12-14 用户令「让段德接收反馈问题 给你 你收集
+// bug 来改善」）：共用代码，/bot 与 /bot2（段德，接线即生效）同路；
+// 群外不回口径不变，只认鸿蒙群成员。反馈落 feedback:log（最近 200
+// 条），管理员（用户本人）/bugs 拉可读清单，主代理照清单派工改善；
+// 每条新反馈同时私发管理员一份（管理员没跟该机器人私聊过则发不到，
+// 清单仍在存储里不丢）。
+// ---------------------------------------------------------------------------
+
+const FEEDBACK_ADMIN_ID = '8670231448';
+const FEEDBACK_DAILY_LIMIT = 5;
+const FEEDBACK_LOG_CAP = 200;
+const FEEDBACK_PENDING_SECONDS = 10 * 60;
+
+function feedbackVersionOf(text, given) {
+  const g = String(given ?? '').trim().slice(0, 32);
+  if (g) return g;
+  const m = String(text ?? '').match(/(?:v?20\d{2}\.)?12\.\d{2,3}/);
+  return m ? m[0] : '';
+}
+
+async function feedbackLog(env) {
+  const raw = await safeGet(env, 'feedback:log');
+  try {
+    const items = raw ? JSON.parse(raw).items : [];
+    return Array.isArray(items) ? items : [];
+  } catch (_) { return []; }
+}
+
+/// 收一条反馈：查在群（群外静默不收）+ 每人每天限 5 条防刷。
+/// 返回 {ok} / {error:'not_member'|'lookup_failed'|'rate_limited'|'empty'|'quota_exceeded'}
+async function submitFeedback(env, fetchImpl, now, user,
+  { text = '', photoFileId = '', version = '', source = 'bot' } = {}) {
+  const clean = String(text ?? '').trim().slice(0, 2000);
+  if (!clean && !photoFileId) return { error: 'empty' };
+  const member = await checkMember(env, user.id, fetchImpl,
+    { cachePositive: true });
+  if (!member.ok) return { error: 'lookup_failed' };
+  if (!member.inGroup) return { error: 'not_member' };
+  const day = checkinDay(now());
+  const rateKey = `feedback:rate:${user.id}:${day}`;
+  const used = Number(await safeGet(env, rateKey)) || 0;
+  if (used >= FEEDBACK_DAILY_LIMIT) return { error: 'rate_limited' };
+  const bound = await boundRecord(env, user.id);
+  const item = {
+    id: `${now()}-${user.id}`,
+    tg_id: String(user.id),
+    name: [user.first_name, user.last_name].filter(Boolean).join(' ')
+      .slice(0, 64),
+    username: String(user.username ?? '').slice(0, 64),
+    text: clean,
+    photo_file_id: photoFileId || '',
+    version: feedbackVersionOf(clean, version),
+    device: bound?.device_name || '',
+    source,
+    at: now(),
+  };
+  const items = await feedbackLog(env);
+  items.push(item);
+  const kept = items.slice(-FEEDBACK_LOG_CAP);
+  if (!await safePut(env, 'feedback:log', JSON.stringify({ items: kept }))) {
+    return { error: 'quota_exceeded' };
+  }
+  await safePut(env, rateKey, String(used + 1),
+    { expirationTtl: 2 * 24 * 3600 });
+  // 私发管理员一份（收集出口）：发不到不影响已落存储。
+  if (String(user.id) !== FEEDBACK_ADMIN_ID) {
+    try {
+      await tgApi(env, 'sendMessage', {
+        chat_id: FEEDBACK_ADMIN_ID,
+        text: '🐞 新反馈\n' + feedbackLine(item),
+      }, fetchImpl);
+    } catch (_) {}
+  }
+  return { ok: true, item, left: FEEDBACK_DAILY_LIMIT - used - 1 };
+}
+
+/// 清单一行（管理员 /bugs 与私发通知同格式，主代理照此派工）。
+function feedbackLine(item) {
+  const when = new Date((item.at ?? 0) * 1000).toISOString()
+    .slice(0, 16).replace('T', ' ');
+  const who = item.username ? `@${item.username}` : (item.name || '-');
+  const bits = [`[${when} UTC] ${who} (TG ${item.tg_id})`];
+  if (item.version) bits.push(`版本 ${item.version}`);
+  if (item.device) bits.push(`设备 ${item.device}`);
+  bits.push(`来源 ${item.source || 'bot'}`);
+  let line = bits.join(' · ') + '\n' + (item.text || '（只有截图）');
+  if (item.photo_file_id) line += `\n截图 file_id: ${item.photo_file_id}`;
+  return line;
+}
+
+async function feedbackListText(env, limit = 20) {
+  const items = await feedbackLog(env);
+  if (!items.length) return '反馈清单：暂无反馈。';
+  const shown = items.slice(-Math.max(1, Math.min(limit, 50))).reverse();
+  return `反馈清单（共 ${items.length} 条，显示最近 ${shown.length} 条）：\n\n` +
+    shown.map((it, i) => `${i + 1}. ${feedbackLine(it)}`).join('\n\n');
+}
+
+const FEEDBACK_PROMPT =
+  '把问题发给我就行：文字说明 + 截图都可以，写上软件版本号更好定位' +
+  '（如 12.122）。\n例如：/feedback 直播页黄按钮字体看不见，12.121\n' +
+  '也可以直接发下一条消息（10 分钟内），我按反馈收。每天最多 5 条。';
+
+async function feedbackReply(env, fetchImpl, now, user, chatId, payload) {
+  const r = await submitFeedback(env, fetchImpl, now, user, payload);
+  if (r.error === 'not_member' || r.error === 'lookup_failed') return false;
+  const text = r.ok
+    ? `✅ 反馈收到了，谢谢！已记入 bug 清单排队改善（今天还能再发 ${r.left} 条）。`
+    : r.error === 'rate_limited'
+      ? `今天反馈已达 ${FEEDBACK_DAILY_LIMIT} 条上限，明天再发，谢谢。`
+      : r.error === 'quota_exceeded'
+        ? '服务器今日额度满了，明早 8 点恢复后再发反馈。'
+        : FEEDBACK_PROMPT;
+  await tgApi(env, 'sendMessage', { chat_id: chatId, text }, fetchImpl);
+  return true;
+}
+
 function panelKeyboard(env) {
   const panelUrl = panelUrlOf(env);
   const rows = [
@@ -1348,7 +1474,10 @@ function panelKeyboard(env) {
       { text: '直接注册', callback_data: 'reg' },
       { text: '📅 签到保活', callback_data: 'checkin' },
     ],
-    [{ text: '查绑定状态', callback_data: 'status' }],
+    [
+      { text: '查绑定状态', callback_data: 'status' },
+      { text: '🐞 反馈问题', callback_data: 'feedback' },
+    ],
     [{ text: '打开万源同观面板', web_app: { url: panelUrl } }],
     [{ text: '使用说明', callback_data: 'help' }],
   ];
@@ -1368,7 +1497,10 @@ function groupKeyboard(env) {
       { text: '📅 签到保活', callback_data: 'checkin' },
       { text: '软件下载', callback_data: 'download' },
     ],
-    [{ text: '使用说明', callback_data: 'help' }],
+    [
+      { text: '🐞 反馈问题', callback_data: 'feedback' },
+      { text: '使用说明', callback_data: 'help' },
+    ],
   ] };
 }
 
@@ -1377,7 +1509,8 @@ const MENU_TEXT =
   '点「打开面板」自动注册/签到/下载最新版；' +
   '点「直接注册」注册 ID 私发本人；每天签到保活鉴权 ID，' +
   '没签到软件提示去群里签到。\n' +
-  '老版本鉴权进不去的装最新版，面板自动注册。';
+  '老版本鉴权进不去的装最新版，面板自动注册。\n' +
+  '有问题发 /feedback 加说明（可带截图），@wodepachon_bot 收进 bug 清单改善。';
 
 const HELP_TEXT =
   '使用说明：\n' +
@@ -1386,6 +1519,7 @@ const HELP_TEXT =
   '3. 回软件「TG 鉴权」页把注册 ID 填好点验证；\n' +
   '4. 验证通过正常使用；没验证软件 2 分钟后自动退出。\n' +
   '5. 每天打开面板点「签到保活」签到：没签到软件会提示去群里签到，签完才能进界面，签到完成战绩卡发群里。\n' +
+  '6. 有问题发 /feedback 加文字说明（可发截图、写版本号），收进 bug 清单排队改善；面板个人中心也能反馈。\n' +
   '面板里还能看绑定状态、站点大厅和最新版软件下载。';
 
 async function botReply(env, fetchImpl, chatId, text, withPanel = true) {
@@ -1541,6 +1675,21 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
       '✅ 鉴权 ID 已保活，回软件即可进界面。');
     return true;
   }
+  if (action === 'feedback') {
+    // 点反馈按钮：记 pending，下一条私聊文字/截图按反馈收；
+    // 群里点则私发提示（反馈内容不发群里）。
+    await safePut(env, `feedback:pending:${tgId}`,
+      JSON.stringify({ exp: now() + FEEDBACK_PENDING_SECONDS }),
+      { expirationTtl: FEEDBACK_PENDING_SECONDS });
+    await botReply(env, fetchImpl, chatId, FEEDBACK_PROMPT, false);
+    if (fromGroup) {
+      await tgApi(env, 'sendMessage', {
+        chat_id: originChat,
+        text: '反馈入口已私发给你，打开与机器人的私聊发问题（文字+截图都行）。',
+      }, fetchImpl);
+    }
+    return true;
+  }
   if (action === 'reg_cancel') {
     await botReply(env, fetchImpl, chatId, '好，保持现在的绑定不变。');
     return true;
@@ -1622,7 +1771,7 @@ export async function handleRequest(request, env, deps = {}) {
     const url = new URL(request.url);
     if (url.pathname === '/bot' || url.pathname === '/bot2') return json({ ok: true });
     if (url.pathname === '/api/panel' || url.pathname === '/api/reg' ||
-        url.pathname === '/api/checkin') {
+        url.pathname === '/api/checkin' || url.pathname === '/api/feedback') {
       return json({ ok: false, reason: 'quota_exceeded' });
     }
     return json({ in_group: false, reason: 'quota_exceeded' });
@@ -1819,7 +1968,7 @@ async function handleRequestInner(request, env, deps = {}) {
   }
 
   if (url.pathname === '/api/panel' || url.pathname === '/api/reg' ||
-      url.pathname === '/api/checkin') {
+      url.pathname === '/api/checkin' || url.pathname === '/api/feedback') {
     // 双机器人验签：面板从哪个机器人打开就按哪个 token 签，
     // 旧/新 token 逐个试，任一验通即认（伪造全路拒）。
     let user = null;
@@ -1839,6 +1988,14 @@ async function handleRequestInner(request, env, deps = {}) {
       if (card.error) return json({ ok: false, reason: card.error });
       const view = await checkinBoardView(env, user.id);
       return json({ ok: true, checkin: card, board: view.top });
+    }
+    if (url.pathname === '/api/feedback') {
+      // 面板个人中心反馈：initData 验签 + 查在群 + 每天限 5 条。
+      const r = await submitFeedback(env, fetchImpl, now, user, {
+        text: body.text, version: body.version, source: 'panel',
+      });
+      if (r.error) return json({ ok: false, reason: r.error });
+      return json({ ok: true, left: r.left });
     }
     if (url.pathname === '/api/reg') {
       // 2026-12-13「一键自动注册」：面板带着本机 device_id 来，直接
@@ -2068,6 +2225,30 @@ async function handleRequestInner(request, env, deps = {}) {
       } else if (command === '/download') {
         await handleBotAction(benv, fetchImpl, now, 'download',
           tgId, chatId, msg.from);
+      } else if (command === '/feedback' || command === '/bug' ||
+          text.startsWith('反馈')) {
+        // 群里反馈：/feedback 说明（可回复截图消息带 caption）；
+        // 只回执收到，内容进清单不回显刷屏；空内容私发提示。
+        const fbText = (text.replace(/^\/(feedback|bug)(@\w+)?\s*/i, '')
+          .replace(/^反馈[:：\s]*/, '') || msg.caption || '').trim();
+        const photo = Array.isArray(msg.photo) && msg.photo.length
+          ? msg.photo[msg.photo.length - 1].file_id : '';
+        if (!fbText && !photo) {
+          await handleBotAction(benv, fetchImpl, now, 'feedback',
+            tgId, chatId, msg.from);
+        } else {
+          await feedbackReply(benv, fetchImpl, now, msg.from, chatId,
+            { text: fbText, photoFileId: photo, source: 'group' });
+        }
+      } else if (command === '/bugs') {
+        // 管理员拉反馈清单（只认用户本人，别人发不回清单）。
+        if (String(tgId) === FEEDBACK_ADMIN_ID) {
+          const n = Number(text.split(/\s+/)[1]) || 20;
+          await tgApi(benv, 'sendMessage', {
+            chat_id: tgId,
+            text: (await feedbackListText(benv, n)).slice(0, 4000),
+          }, fetchImpl);
+        }
       } else if (command === '/help') {
         await tgApi(benv, 'sendMessage', {
           chat_id: chatId,
@@ -2080,6 +2261,47 @@ async function handleRequestInner(request, env, deps = {}) {
     // 命令菜单（setMyCommands 清单见 README）：
     // /start 主菜单·要注册ID /panel 打开面板 /mydev 我的设备
     // /status 鉴权状态 /download 软件下载 /help 使用帮助
+    // /feedback 反馈问题（@wodepachon_bot 收 bug）/bugs 管理员拉反馈清单
+    const photoFileId = Array.isArray(msg.photo) && msg.photo.length
+      ? msg.photo[msg.photo.length - 1].file_id : '';
+    const caption = typeof msg.caption === 'string' ? msg.caption.trim() : '';
+    if (command === '/bugs') {
+      if (String(tgId) === FEEDBACK_ADMIN_ID) {
+        const n = Number(text.split(/\s+/)[1]) || 20;
+        await tgApi(benv, 'sendMessage', {
+          chat_id: chatId,
+          text: (await feedbackListText(benv, n)).slice(0, 4000),
+        }, fetchImpl);
+      }
+      return json({ ok: true });
+    }
+    if (command === '/feedback' || command === '/bug' ||
+        text.startsWith('反馈') || caption.startsWith('反馈')) {
+      const fbText = (text.replace(/^\/(feedback|bug)(@\w+)?\s*/i, '')
+        .replace(/^反馈[:：\s]*/, '') || caption.replace(/^反馈[:：\s]*/, ''))
+        .trim();
+      if (!fbText && !photoFileId) {
+        await handleBotAction(benv, fetchImpl, now, 'feedback',
+          tgId, chatId, msg.from);
+      } else {
+        await feedbackReply(benv, fetchImpl, now, msg.from, chatId,
+          { text: fbText, photoFileId, source: 'bot' });
+      }
+      return json({ ok: true });
+    }
+    // pending 反馈：点了反馈按钮后 10 分钟内下一条私聊（文字/截图）
+    // 按反馈收，不走注册发码；命令消息不吞（上面已分流）。
+    if (!command.startsWith('/')) {
+      const pendRaw = await safeGet(benv, `feedback:pending:${tgId}`);
+      let pend = null;
+      try { pend = pendRaw ? JSON.parse(pendRaw) : null; } catch (_) {}
+      if (pend && pend.exp >= now() && (text || photoFileId)) {
+        await safeDelete(benv, `feedback:pending:${tgId}`);
+        await feedbackReply(benv, fetchImpl, now, msg.from, chatId,
+          { text: text || caption, photoFileId, source: 'bot' });
+        return json({ ok: true });
+      }
+    }
     if (command === '/start') {
       // 软件「一键自动注册」用 https://t.me/bot?startapp=dev_<id> 打开，
       // 这里拿到 payload 就直接给一个带 device 的面板按钮：点一下面板
@@ -2349,6 +2571,19 @@ export const PANEL_HTML = `<!DOCTYPE html>
         签完才能进界面；签到完成战绩卡发到鸿蒙群显示。
       </div>
       <div id="ck-board" style="margin-top:10px"></div>
+    </div>
+    <div class="card" id="feedback-card">
+      <div class="row"><span>🐞 反馈问题</span><b id="fb-state">@wodepachon_bot 收 bug</b></div>
+      <div class="muted" style="margin:6px 0">
+        软件有问题写在这里（带版本号更好定位），或私聊机器人发
+        /feedback 加截图。反馈进 bug 清单排队改善，每天最多 5 条。
+      </div>
+      <textarea id="fb-text" rows="3" maxlength="2000"
+        placeholder="例如：直播页黄按钮字体看不见，12.122"
+        style="width:100%;box-sizing:border-box;border-radius:10px;padding:10px;border:1px solid #ddd;font:inherit"></textarea>
+      <input id="fb-version" maxlength="32" placeholder="软件版本号（选填，如 12.122）"
+        style="width:100%;box-sizing:border-box;border-radius:10px;padding:10px;border:1px solid #ddd;font:inherit;margin-top:8px">
+      <button class="btn" id="feedback-btn" onclick="doFeedback()">提交反馈</button>
     </div>
   </section>
 </main>
@@ -2708,6 +2943,28 @@ export const PANEL_HTML = `<!DOCTYPE html>
     }
   }
   var checkingIn = false;
+  function doFeedback() {
+    var ta = document.getElementById('fb-text');
+    var ver = document.getElementById('fb-version');
+    var st = document.getElementById('fb-state');
+    var text = ta ? ta.value.trim() : '';
+    if (!text) { if (st) st.textContent = '先写问题说明'; return; }
+    if (st) st.textContent = '提交中…';
+    post('/api/feedback', { initData: initData, text: text,
+      version: ver ? ver.value.trim() : '' }).then(function (d) {
+        if (d && d.ok) {
+          if (st) st.textContent = '已收到，谢谢（今天还能发 ' + d.left + ' 条）';
+          if (ta) ta.value = '';
+        } else if (st) {
+          st.textContent = d && d.reason === 'rate_limited'
+            ? '今天已达 5 条上限，明天再发'
+            : d && d.reason === 'not_member' ? '先在鸿蒙群内才能反馈'
+            : '提交失败，稍后再试或私聊机器人 /feedback';
+        }
+      }).catch(function () {
+        if (st) st.textContent = '提交失败，稍后再试或私聊机器人 /feedback';
+      });
+  }
   function doCheckin() {
     if (checkingIn) return;
     checkingIn = true;
