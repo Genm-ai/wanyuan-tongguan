@@ -362,6 +362,28 @@ void main() {
     expect(play, 'https://example.test/v1.m3u8');
   });
 
+  test('苹果 CMS 取流：直链尾部逗号与逗号备线剥掉（花果实测 master.m3u8,）', () async {
+    final client = MaccmsContentClient(
+      'huaguo',
+      'https://example.test',
+      MockClient((request) async {
+        expect(request.headers['user-agent'], contains('Chrome/131'));
+        return http.Response(
+          '<script>var player_aaaa={"url":"https://cdn.example.test/master.m3u8,","encrypt":"0"}</script>',
+          200,
+        );
+      }),
+    );
+    final source = await client.playSource(
+      const DramaSiteEpisode(
+        videoId: 'https://example.test/play/1.html',
+        title: '第1集',
+        seriesId: '123',
+      ),
+    );
+    expect(source.url, 'https://cdn.example.test/master.m3u8');
+  });
+
   test('牛果列表与详情解析：解密后 JSON 的卡片与分集链接', () {
     final items = NiuguoContentClient.parseCatalog({
       'data': [

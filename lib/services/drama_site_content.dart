@@ -2946,6 +2946,15 @@ class MaccmsContentClient implements DramaSiteContentClient {
       webFetch ?? defaultWebFetch;
   bool get _useWebFetch => siteId == 'wuguo' && _effectiveWebFetch != null;
 
+  // 苹果 CMS 站多有 openresty/WAF 按 UA 拦空 UA（发果/网果实测 403），
+  // 四站请求统一带浏览器 UA。
+  Map<String, String> get _headers => {
+    'Referer': '$baseUrl/',
+    'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+        '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  };
+
   final http.Client _client;
 
   static const _cardClasses = [
@@ -3434,7 +3443,7 @@ class MaccmsContentClient implements DramaSiteContentClient {
     }
     final response = await _client.get(
       Uri.parse(url),
-      headers: {'Referer': '$baseUrl/'},
+      headers: _headers,
     );
     if (response.statusCode != 200) {
       throw StateError('目录 HTTP ${response.statusCode}');
@@ -3460,7 +3469,7 @@ class MaccmsContentClient implements DramaSiteContentClient {
         try {
           response = await _client.get(
             Uri.parse(url),
-            headers: {'Referer': '$baseUrl/'},
+            headers: _headers,
           );
         } catch (e) {
           // 单个候选地址网络中断（如连接被服务端掐断）不能断掉整个详情查找，
@@ -3504,7 +3513,7 @@ class MaccmsContentClient implements DramaSiteContentClient {
     } else {
       final response = await _client.get(
         Uri.parse(episode.videoId),
-        headers: {'Referer': '$baseUrl/'},
+        headers: _headers,
       );
       if (response.statusCode != 200) {
         throw StateError('播放页 HTTP ${response.statusCode}');
@@ -3512,14 +3521,22 @@ class MaccmsContentClient implements DramaSiteContentClient {
       body = response.body;
     }
     var url = parsePlayerUrl(body);
-    if (url.contains('#')) {
-      for (final part in url.split('#')) {
-        if (part.trim().toLowerCase().startsWith('http')) {
-          url = part.trim();
-          break;
+    // 苹果 CMS 播放地址常带多线路分隔：# 分隔线路、逗号分隔备线，
+    // 花果实测直链尾部带逗号（master.m3u8,），不剥掉播放器直接 404。
+    for (final sep in ['#', ',http']) {
+      if (url.contains(sep)) {
+        for (final part in url.split(sep)) {
+          final candidate = sep == ',http' && !part.startsWith('http')
+              ? 'http$part'
+              : part.trim();
+          if (candidate.toLowerCase().startsWith('http')) {
+            url = candidate;
+            break;
+          }
         }
       }
     }
+    url = url.replaceAll(RegExp(r'[,;]+$'), '');
     if (url.isEmpty || !url.toLowerCase().startsWith('http')) {
       throw StateError('播放页未找到播放地址');
     }
@@ -3550,7 +3567,7 @@ class MaccmsContentClient implements DramaSiteContentClient {
     }
     final response = await _client.get(
       Uri.parse(url),
-      headers: {'Referer': '$baseUrl/'},
+      headers: _headers,
     );
     if (response.statusCode != 200) {
       throw StateError('搜索 HTTP ${response.statusCode}');
