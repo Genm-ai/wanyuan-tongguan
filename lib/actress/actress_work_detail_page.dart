@@ -954,6 +954,29 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   }
 
   Future<ActressPlayTarget?> _resolveLocalByCode() async {
+    // 国产/黄色仓库作品 vod_id 是 hsck_<数字> 这类库内 id，
+    // 不是番号：先拿它当 vodId 直查详情取库内播放链接，
+    // 查到直接播，不绕搜索、更不去在线站补链（2026-12-14
+    // 用户令：本地数据库有播放链接为什么还要从 AV01 补）。
+    // 番号归一会把 hsck_1000 改成 HSCK-1000，库内 vod_id
+    // 原形是 hsck_1000：两种形态都直查一遍。
+    for (final candidate in <String>{
+      _code,
+      _code.toLowerCase(),
+      _code.toLowerCase().replaceAll('-', '_'),
+    }) {
+      if (!candidate.contains('_')) continue;
+      final direct = await widget.fallback
+          .handle({'op': 'detail', 'vodId': candidate})
+          .timeout(const Duration(seconds: 20));
+      if (direct['ok'] == true && direct['item'] is Map) {
+        final item = Map<String, dynamic>.from(direct['item'] as Map);
+        for (final row in (item['playUrls'] as List? ?? const [])) {
+          final url = row.toString();
+          if (isDirectPlayUrl(url)) return ActressPlayTarget(url);
+        }
+      }
+    }
     final search = await widget.fallback
         .handle({'op': 'search', 'q': _code, 'page': 1})
         .timeout(const Duration(seconds: 20));

@@ -250,6 +250,23 @@ void main() {
         playLineVisible(routeId: 'dart-av01', loggedInProviders: const {}),
         isTrue,
       );
+      // 国产原创多只有磁力线：磁力不是网盘线，未登录网盘
+      // 也不能把磁力线吃掉；带具体网盘名的仍按网盘判。
+      expect(
+        playLineVisible(
+          routeId: 'magnet-000000f6',
+          loggedInProviders: const {},
+        ),
+        isTrue,
+      );
+      expect(
+        classifyPlayRouteOrigin(routeId: 'magnet-000000f6'),
+        PlayRouteOrigin.online,
+      );
+      expect(
+        playLineVisible(routeId: 'pan115-magnet', loggedInProviders: const {}),
+        isFalse,
+      );
     });
   });
 

@@ -183,7 +183,10 @@ PlayRouteOrigin classifyPlayRouteOrigin({
         return true;
       }
     }
-    return value.contains('pan115') || value.contains('magnet');
+    // 磁力本身不是网盘线路（国产原创多只有磁力线，误判网盘
+    // 后认不出哪家会被「未登录不显示」吃掉整条线）；只有带
+    // 具体网盘名的（pan115-magnet 等）才算网盘。
+    return value.contains('pan115');
   }
 
   bool localHit(String value) =>

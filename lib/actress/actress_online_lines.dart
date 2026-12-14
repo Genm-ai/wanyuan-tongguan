@@ -21,7 +21,6 @@ const kActressLineDisplayOrder = <String>[
   'avdb',
   'javmenu',
   'memojav',
-  'av01',
   'jable',
   'chaoliu',
   'av123',

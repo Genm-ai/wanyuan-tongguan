@@ -1270,6 +1270,20 @@ test('段德收反馈：私聊/群里/面板收存+回执+管理员清单+限流
   log = JSON.parse(env.TG_AUTH.map.get('feedback:log')).items;
   assert.equal(log.length, 4);
   assert.equal(log[3].source, 'panel');
+  // 同人同内容短时重复提交（面板连点/重试）：只收一条、
+  // 管理员只私发一次、不占每日条数（实报同一条私发 3 遍）。
+  const adminBefore = sent.filter((m) =>
+    String(m.payload.chat_id) === '8670231448').length;
+  for (let i = 0; i < 2; i++) {
+    const dup = await (await handleRequest(req('/api/feedback',
+      { initData, text: '一键安装按钮太大', version: '12.122' }),
+      env, deps)).json();
+    assert.equal(dup.ok, true);
+  }
+  log = JSON.parse(env.TG_AUTH.map.get('feedback:log')).items;
+  assert.equal(log.length, 4);
+  assert.equal(sent.filter((m) =>
+    String(m.payload.chat_id) === '8670231448').length, adminBefore);
   // 每天限 5 条：第 5 条收、第 6 条限流不落。
   await handleRequest(hook({ message: {
     text: '/feedback 第五条', from: user, chat: priv,

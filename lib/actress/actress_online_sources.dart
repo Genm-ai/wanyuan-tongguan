@@ -586,13 +586,14 @@ const kActressOnlineSources = <ActressOnlineSource>[
 ];
 
 /// 线路/竞速全集（2026-11-26 六源扩线）：可浏览两源 +
-/// AV01 + Jable（新写 Dart）；另外四个 py 复用源
+/// Jable（新写 Dart）；另外四个 py 复用源
 /// （AVDB/JavMenu/MemoJav/MissAV）不在这张表里，走
 /// actress_py_lines.dart 的 py 链线路表。
 const kActressLineSources = <ActressOnlineSource>[
   Av123ActressSource(),
   PhActressSource(),
-  Av01ActressSource(),
+  // AV01 有人机校验盾，2026-12-14 用户令移除补链线路：
+  // 不再从 AV01 补播放线路，本地库链接直接播。
   JableActressSource(),
   // 凡人独有源 18AV（与 MJV 同系统）保留并入线路全集
   // （整搬对账 #9）；MJV 走 py 线路，不在此表。

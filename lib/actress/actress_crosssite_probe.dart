@@ -238,7 +238,6 @@ const crossSitePrioritySiteIds = <String>[
   'avdb',
   'memojav',
   'chaoliu',
-  'jar:zakatv:zakav01',
   'jar:missav30:ZakaMissav',
   'jar:missav30:ZakaMissavOff',
   'jar:zakatv:ZakaMirror',
@@ -257,12 +256,7 @@ const javdbOnlineProviders = <CrossSiteProvider>[
     siteIds: ['javmenu'],
     lazy: false,
   ),
-  CrossSiteProvider(
-    id: 'av01',
-    name: 'AV01',
-    siteIds: ['jar:zakatv:zakav01'],
-    lazy: false,
-  ),
+  // AV01 有盾，2026-12-14 用户令移除补链，不再探。
   CrossSiteProvider(
     id: 'memojav',
     name: 'MemoJav',

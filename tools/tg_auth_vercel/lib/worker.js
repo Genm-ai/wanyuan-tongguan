@@ -1902,6 +1902,10 @@ const FEEDBACK_ADMIN_ID = '8670231448';
 const FEEDBACK_DAILY_LIMIT = 5;
 const FEEDBACK_LOG_CAP = 200;
 const FEEDBACK_PENDING_SECONDS = 10 * 60;
+// 同人同内容短时重复提交（面板连点/重试）只收一条：10 分钟内
+// 同 tg_id + 同文本 + 同截图视为重复，不重复落账、不重复私发
+// 管理员、不占每日条数（2026-12-14 实报同一条私发 3 遍）。
+const FEEDBACK_DEDUP_SECONDS = 10 * 60;
 
 function feedbackVersionOf(text, given) {
   const g = String(given ?? '').trim().slice(0, 32);
@@ -1931,6 +1935,20 @@ async function submitFeedback(env, fetchImpl, now, user,
   const day = checkinDay(now());
   const rateKey = `feedback:rate:${user.id}:${day}`;
   const used = Number(await safeGet(env, rateKey)) || 0;
+  // 去重先于限流判定：重复提交回执照常（ok+duplicate），不占
+  // 条数、不再私发管理员。内容归一（空白折叠）后比对。
+  const norm = clean.replace(/\s+/g, ' ');
+  const existing = await feedbackLog(env);
+  const dup = existing.some((it) =>
+    String(it.tg_id) === String(user.id) &&
+    String(it.text ?? '').replace(/\s+/g, ' ') === norm &&
+    String(it.photo_file_id ?? '') === String(photoFileId || '') &&
+    now() - (it.at ?? 0) >= 0 &&
+    now() - (it.at ?? 0) <= FEEDBACK_DEDUP_SECONDS);
+  if (dup) {
+    return { ok: true, duplicate: true,
+      left: Math.max(0, FEEDBACK_DAILY_LIMIT - used) };
+  }
   if (used >= FEEDBACK_DAILY_LIMIT) return { error: 'rate_limited' };
   const bound = await boundRecord(env, user.id);
   const item = {
@@ -1946,7 +1964,7 @@ async function submitFeedback(env, fetchImpl, now, user,
     source,
     at: now(),
   };
-  const items = await feedbackLog(env);
+  const items = existing;
   items.push(item);
   const kept = items.slice(-FEEDBACK_LOG_CAP);
   if (!await safePut(env, 'feedback:log', JSON.stringify({ items: kept }))) {

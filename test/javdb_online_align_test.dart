@@ -168,12 +168,11 @@ CrossSiteProvider _providerById(String id) =>
     javdbOnlineProviders.firstWhere((p) => p.id == id);
 
 void main() {
-  test('①六家在线源 siteId 直写 seed_、序不变（AVDB 第一）', () {
+  test('①五家在线源 siteId 直写 seed_、序不变（AVDB 第一，AV01 有盾已移除补链）', () {
     final providers = javdbEffectiveProviders();
     expect(providers.map((p) => p.id).toList(), [
       'avdb',
       'javmenu',
-      'av01',
       'memojav',
       'missav',
       'jable',
@@ -182,7 +181,6 @@ void main() {
     expect(rows.map((r) => r.siteId).toList(), [
       'seed_avdb',
       'seed_javmenu',
-      'jar:zakatv:zakav01',
       'seed_memojav',
       'seed_missav',
       'jar:zakatv:ZakaJable',
@@ -193,7 +191,7 @@ void main() {
     expect(javdbSeedSiteIds['missav'], 'seed_missav');
   });
 
-  test('②本地行合并：六家在前、同站去重（含与六家同站）、无站号保留', () {
+  test('②本地行合并：五家在前、同站去重（含与六家同站）、无站号保留', () {
     final rows = javdbMergedOnlineRows(javdbEffectiveProviders(), [
       _localPlan('seed_local_a', '甲站'),
       _localPlan('seed_avdb', '撞AVDB'),
@@ -207,11 +205,11 @@ void main() {
       ),
       _localPlan('seed_local_a', '甲站二'),
     ]);
-    expect(rows.length, 8);
+    expect(rows.length, 7);
     expect(rows.first.provider.name, 'AVDB');
-    expect(rows[6].provider.name, '甲站');
-    expect(rows[7].provider.name, '无站号');
-    expect(rows[7].siteId, isNull);
+    expect(rows[5].provider.name, '甲站');
+    expect(rows[6].provider.name, '无站号');
+    expect(rows[6].siteId, isNull);
     expect(rows.where((r) => r.provider.name == '撞AVDB'), isEmpty);
     expect(rows.where((r) => r.provider.name == '甲站二'), isEmpty);
   });
