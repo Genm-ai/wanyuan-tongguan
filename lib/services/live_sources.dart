@@ -715,18 +715,28 @@ class LiveSources {
     /// 消失）。文件缺失/为空即清内存态重抽。
     bool force = false,
   }) async {
+    // 覆盖装存量（2026-12-14 群友「安装最新版也没有直播，
+    // 覆盖安装的新版」）：在飞的那程可能是覆盖前/装插件前
+    // 起的旧程，force 调用不许搭它的便车就返回——等它跑完
+    // 再按本程口径复验一遍，旧程结果不算数。
+    for (var round = 0; round < 4; round++) {
+      final flight = _ensureBuiltinFlight;
+      if (flight != null) {
+        await flight;
+        if (!force && assetBuiltinComplete) return;
+        continue;
+      }
+      break;
+    }
     if (assetBuiltinComplete) {
       if (!force) return;
       var intact = true;
       for (final src in assetBuiltin) {
         if (src.protocol != LiveProtocol.list) continue;
-        try {
-          final file = File(src.endpoint);
-          if (!await file.exists() || await file.length() == 0) {
-            intact = false;
-            break;
-          }
-        } catch (_) {
+        // 只验存在+非空不够：覆盖装/进程被杀留下的残缺
+        // m3u（只有头、没有频道地址）非空却 0 频道，源在
+        // 表里、频道恒空，用户看到的就是「没有直播」。
+        if (!await _m3uFileHasChannel(src.endpoint)) {
           intact = false;
           break;
         }
@@ -742,11 +752,54 @@ class LiveSources {
       return;
     }
     _lastBuiltinAttemptAt = DateTime.now();
-    return _ensureBuiltinFlight ??= _ensureBuiltinLoadedInner(
-      assetTextLoader: assetTextLoader,
-      assetBytesLoader: assetBytesLoader,
-      supportDirProvider: supportDirProvider,
-    ).whenComplete(() => _ensureBuiltinFlight = null);
+    // 全空失败（资产读不到/支持目录一时不可用/落盘撞车）
+    // 此前吞错返回、页面只剩原生两源且无人重试，用户停在
+    // 直播页就一直没直播。本程内连试至多 3 次；残缺（已
+    // 有部分源）不连试，仍走节流/force 复验口径。
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final flight = _ensureBuiltinFlight ??= _ensureBuiltinLoadedInner(
+        assetTextLoader: assetTextLoader,
+        assetBytesLoader: assetBytesLoader,
+        supportDirProvider: supportDirProvider,
+      ).whenComplete(() => _ensureBuiltinFlight = null);
+      await flight;
+      if (assetBuiltinComplete || assetBuiltin.isNotEmpty) return;
+    }
+  }
+
+  /// 落盘 m3u 是否真有频道地址：读文件头一段找 http(s)://。
+  /// 空文件/只有 #EXTM3U 头的残缺文件判损坏，触发重抽。
+  static Future<bool> _m3uFileHasChannel(String path) async {
+    try {
+      final file = File(path);
+      if (!await file.exists() || await file.length() == 0) return false;
+      final head = await file
+          .openRead(0, 65536)
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .join();
+      return head.contains('http://') || head.contains('https://');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 随包名单指纹：清单戳与当前名单对不上（旧版清单/名单
+  /// 已换）时不走快路，覆盖装后首进直播页重抽一次当前
+  /// 随包内容，不拿旧戳残留当内置源。
+  static String _rosterFingerprint(String rosterText) {
+    var hash = 0x811c9dc5;
+    for (final unit in rosterText.codeUnits) {
+      hash = ((hash ^ unit) * 0x01000193) & 0xffffffff;
+    }
+    return hash.toRadixString(16);
+  }
+
+  /// 原子落盘：先写临时文件再改名，进程被杀/覆盖装中断
+  /// 不留写了一半的 m3u/清单残缺文件。
+  static Future<void> _writeFileAtomic(File file, String content) async {
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsString(content, flush: true);
+    await tmp.rename(file.path);
   }
 
   static Future<void> _ensureBuiltinLoadedInner({
@@ -778,27 +831,39 @@ class LiveSources {
         try {
           final cached = jsonDecode(await manifestFile.readAsString());
           final list = cached is Map ? cached['sources'] : null;
-          if (list is List && list.length == liveRows.length) {
+          // 清单戳严格对账（覆盖装残留面）：指纹须与当前
+          // 随包名单一致（无指纹的旧版清单一律重抽一次）、
+          // 条目须与名单逐条同 id 同 kind（只对条数时旧 id/
+          // 重复 id 也能蒙混，缺的源跨重启继续缺席）、m3u
+          // 文件须真有频道地址。名字/成人标记以当前名单
+          // 为准，不用清单里的旧值。
+          if (cached is Map &&
+              cached['roster'] == _rosterFingerprint(rosterText) &&
+              list is List &&
+              list.length == liveRows.length) {
             final restored = <LiveSource>[];
             var ok = true;
-            for (final e in list) {
-              if (e is! Map) {
+            for (var i = 0; i < list.length; i++) {
+              final e = list[i];
+              final row = liveRows[i];
+              if (e is! Map ||
+                  '${e['id'] ?? ''}' != '${row['siteId'] ?? row['id'] ?? ''}' ||
+                  '${e['kind'] ?? ''}' != '${row['kind'] ?? ''}') {
                 ok = false;
                 break;
               }
-              final src = _liveSourceFromManifest(
-                Map<String, dynamic>.from(e),
-                dir.path,
-              );
+              final entry = Map<String, dynamic>.from(e)
+                ..['name'] = '${row['name'] ?? row['siteId'] ?? ''}'
+                ..['adult'] = row['adult'] == true;
+              final src = _liveSourceFromManifest(entry, dir.path);
               if (src == null) {
                 ok = false;
                 break;
               }
               if (src.protocol == LiveProtocol.list &&
-                  (!await File(src.endpoint).exists() ||
-                      await File(src.endpoint).length() == 0)) {
-                // 空文件（落盘中途被杀/导入撞写）不算抽好，
-                // 穿落慢路重抽，不拿空清单当内置源。
+                  !await _m3uFileHasChannel(src.endpoint)) {
+                // 空/残缺文件（落盘中途被杀/导入撞写）不算
+                // 抽好，穿落慢路重抽，不拿空清单当内置源。
                 ok = false;
                 break;
               }
@@ -840,9 +905,12 @@ class LiveSources {
           });
         } else {
           final code = parsed.code;
-          if (code == null || code.isEmpty) continue;
+          if (code == null ||
+              (!code.contains('http://') && !code.contains('https://'))) {
+            continue;
+          }
           final file = File('${dir.path}/$id.m3u');
-          await file.writeAsString(code, flush: true);
+          await _writeFileAtomic(file, code);
           sources.add(
             LiveSource(
               id: id,
@@ -868,9 +936,13 @@ class LiveSources {
       // 会让缺的源跨重启继续缺席。残缺结果先上屏可用，
       // 下次 ensure（节流后）重试补齐。
       if (sources.length >= liveRows.length) {
-        await manifestFile.writeAsString(
-          jsonEncode({'sources': manifest}),
-          flush: true,
+        await _writeFileAtomic(
+          manifestFile,
+          jsonEncode({
+            'version': 2,
+            'roster': _rosterFingerprint(rosterText),
+            'sources': manifest,
+          }),
         );
       }
       assetBuiltin = sources;
@@ -891,7 +963,9 @@ class LiveSources {
       return ext is String ? _liveSourceFromExt(id, name, adult, ext) : null;
     }
     final file = '${e['file'] ?? ''}';
-    if (id.isEmpty || file.isEmpty) return null;
+    // 文件名只认抽取时写下的 $id.m3u：旧清单里混进的绝对
+    // 路径/上级目录一律不认，穿落慢路重抽到当前目录。
+    if (id.isEmpty || file != '$id.m3u') return null;
     return LiveSource(
       id: id,
       name: name,

@@ -535,16 +535,25 @@ class PluginMarketStore {
   /// 装完任何插件（合集/单站/直播包/idj/enc）都强制复验
   /// 随包内置直播 28 源：装插件不许把内置源弄没（2026-12-14
   /// 用户报装完插件直播源消失，此前只有合集路验齐）。
+  /// 市场变更后验齐随包内置直播 28 源（装/卸/链接导入
+  /// 统一收口）：装站点插件是直播源消失主症（2026-12-14
+  /// 用户再报「安装完站点插件直播源又没有了」）——合集装
+  /// 载会把 sqlSources 清空重组、单站登记会触发站表对账，
+  /// 任一程把直播表冲空后都必须当场把随包内置验回来，
+  /// 不等用户进直播页才发现。装失败也验：半程副作用
+  /// （库已写入/站表已清）同样能冲掉直播表。
+  Future<void> _verifyLiveBuiltinAfterMarketChange() async {
+    try {
+      await LiveSources.ensureBuiltinLoaded(force: true);
+    } catch (_) {}
+  }
+
   Future<MarketInstallOutcome> install(
     MarketPluginEntry entry, {
     MarketProgress? onProgress,
   }) async {
     final outcome = await _installInner(entry, onProgress: onProgress);
-    if (outcome.ok) {
-      try {
-        await LiveSources.ensureBuiltinLoaded(force: true);
-      } catch (_) {}
-    }
+    await _verifyLiveBuiltinAfterMarketChange();
     return outcome;
   }
 
@@ -764,7 +773,7 @@ class PluginMarketStore {
       Future<void> loadNewLibrary() async {
         await library.ensureBundledSiteLibraryLoaded();
         await library.ensureBundledSiteLibraryLoaded();
-        await LiveSources.ensureBuiltinLoaded();
+        await LiveSources.ensureBuiltinLoaded(force: true);
       }
 
       await loadNewLibrary().timeout(
@@ -1043,6 +1052,14 @@ class PluginMarketStore {
   /// - http(s) 链接先当插件源（订阅列表）加；不是源再按远程插件包下载安装
   /// - 其它文本按 `.idjplugin` 包直接装
   Future<MarketInstallOutcome> installFromText(String raw) async {
+    // 链接/文本导入此前绕过装后复验（idj 站点插件同属
+    // 装站点插件主症面），与 install 同收口。
+    final outcome = await _installFromTextInner(raw);
+    await _verifyLiveBuiltinAfterMarketChange();
+    return outcome;
+  }
+
+  Future<MarketInstallOutcome> _installFromTextInner(String raw) async {
     final text = raw.trim();
     if (text.isEmpty) {
       return const MarketInstallOutcome(ok: false, message: '内容为空');
@@ -1094,7 +1111,16 @@ class PluginMarketStore {
   }
 
   /// 卸载：把装进来的站点从站点表里摘掉（站点按插件前缀登记）。
+  /// 卸合集/直播包同样可能冲直播表，卸后同收口验齐内置。
   Future<MarketInstallOutcome> uninstall(MarketPluginEntry entry) async {
+    final outcome = await _uninstallInner(entry);
+    await _verifyLiveBuiltinAfterMarketChange();
+    return outcome;
+  }
+
+  Future<MarketInstallOutcome> _uninstallInner(
+    MarketPluginEntry entry,
+  ) async {
     if (entry.fxpKind == 'module') {
       await ActressModuleGate.setInstalled(false);
     }

@@ -76,20 +76,21 @@ List<String> visibleBottomNavIds(BottomNavState state) => <String>[
 
 /// 底栏实际可见序列（2026-12-13 覆盖装反馈定根）：18 开
 /// 时演员库必显——覆盖装残留的隐藏集不许把演员库吞掉；
-/// 18 关时演员库入口隐藏。
+/// 18 关时演员库入口隐藏。直播同理常驻必显（2026-12-14
+/// 群友覆盖装最新版「没有直播」）：存量隐藏集里有 live
+/// 时入口整颗消失，看起来就是新版没直播，隐藏集不许吞
+/// 直播入口（顺序仍按用户排的 order）。
 List<String> bottomNavVisibleIdsFor(
   BottomNavState state, {
   required bool adultEnabled,
 }) {
-  if (!adultEnabled) {
-    return [
-      for (final id in visibleBottomNavIds(state))
-        if (id != 'actress') id,
-    ];
-  }
   return [
     for (final id in state.order)
-      if (id == 'actress' || !state.hidden.contains(id)) id,
+      if (id == 'live' ||
+          (id == 'actress'
+              ? adultEnabled
+              : !state.hidden.contains(id)))
+        id,
   ];
 }
 

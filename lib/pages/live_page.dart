@@ -211,11 +211,14 @@ class _LivePageState extends State<LivePage> {
     // 直播源内置常驻：先抽随包 26 源（不依赖站点库/市场安装），
     // 抽完若当前只是原生兜底源（哔哩哔哩）切到内置默认源。
     unawaited(() async {
-      await LiveSources.ensureBuiltinLoaded();
+      // 进页强制复验（覆盖装首进）：普通 ensure 会被启动
+      // 那程的 30 秒节流/残缺结果钉住，用户停在直播页
+      // 就一直没源。force 绕节流并验落盘频道内容。
+      await LiveSources.ensureBuiltinLoaded(force: true);
       if (!mounted) return;
       if (_source.id == 'bilibili' &&
           LiveSources.defaultSource.id != 'bilibili') {
-        unawaited(_loadSource(LiveSources.defaultSource));
+        unawaited(_loadSource(LiveSources.defaultSource, autoFallback: true));
       } else if (_channels.isEmpty) {
         // 当前源可能是导入合集前站点库组装的同 id 源，导入
         // 后其代码文件/端点已被插件库覆盖或清掉，频道恒空
@@ -226,13 +229,13 @@ class _LivePageState extends State<LivePage> {
         if (builtinSameId != null &&
             !identical(builtinSameId, _source) &&
             LiveSources.assetBuiltin.any((s) => s.id == _source.id)) {
-          unawaited(_loadSource(builtinSameId));
+          unawaited(_loadSource(builtinSameId, autoFallback: true));
         } else if (!_loading) {
-          unawaited(_loadSource(_source));
+          unawaited(_loadSource(_source, autoFallback: true));
         }
       }
     }());
-    unawaited(_loadSource(_source));
+    unawaited(_loadSource(_source, autoFallback: true));
     LiveSubscriptionStore.instance.load().then((subs) {
       if (!mounted) return;
       setState(() => _subscriptions = subs);
@@ -282,14 +285,16 @@ class _LivePageState extends State<LivePage> {
     await LiveSources.ensureBuiltinLoaded(force: true);
     if (!mounted || _loading) return;
     if (_channels.isNotEmpty && _error == null) return;
+    final fallback = _source.id == LiveSources.defaultSource.id ||
+        _source.id == 'bilibili';
     final sameId = LiveSources.byId(_source.id);
     if (sameId != null && !identical(sameId, _source)) {
-      unawaited(_loadSource(sameId));
+      unawaited(_loadSource(sameId, autoFallback: fallback));
     } else if (_source.id == 'bilibili' &&
         LiveSources.defaultSource.id != 'bilibili') {
-      unawaited(_loadSource(LiveSources.defaultSource));
+      unawaited(_loadSource(LiveSources.defaultSource, autoFallback: true));
     } else if (_channels.isEmpty) {
-      unawaited(_loadSource(_source));
+      unawaited(_loadSource(_source, autoFallback: fallback));
     }
   }
 
@@ -523,7 +528,32 @@ class _LivePageState extends State<LivePage> {
     }
   }
 
-  Future<void> _loadSource(LiveSource source) async {
+  /// 默认源加载失败/0 频道时回落到随包本地清单源：
+  /// 默认源是远程平台源（秀果），其接口对个别用户不通时
+  /// 直播页整页空/报错，看起来就是「没有直播」，而本地
+  /// m3u 内置源频道现成。只对进页默认链启用（用户自己
+  /// 选的源失败照常报错、不擅自换源），回落只试一次。
+  bool _fallbackTried = false;
+
+  bool _maybeFallbackToLocalBuiltin(LiveSource failed) {
+    if (_fallbackTried || !mounted) return false;
+    for (final candidate in LiveSources.assetBuiltin) {
+      if (candidate.id == failed.id ||
+          candidate.protocol != LiveProtocol.list ||
+          !candidate.endpoint.startsWith('/')) {
+        continue;
+      }
+      _fallbackTried = true;
+      unawaited(_loadSource(candidate));
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> _loadSource(
+    LiveSource source, {
+    bool autoFallback = false,
+  }) async {
     _syncEpgForSource(source);
     final generation = ++_loadGeneration;
     _teardownPlayer();
@@ -574,12 +604,21 @@ class _LivePageState extends State<LivePage> {
           _loading = false;
         });
         _applyPage();
-        if (channels.isNotEmpty) unawaited(_loadInline(0));
+        if (channels.isNotEmpty) {
+          unawaited(_loadInline(0));
+        } else if (autoFallback) {
+          _maybeFallbackToLocalBuiltin(source);
+        }
         return;
       }
       await _loadPlatforms(generation: generation);
+      if (!mounted || generation != _loadGeneration) return;
+      if (autoFallback && _channels.isEmpty && !_loading) {
+        _maybeFallbackToLocalBuiltin(source);
+      }
     } catch (error) {
       if (!mounted || generation != _loadGeneration) return;
+      if (autoFallback && _maybeFallbackToLocalBuiltin(source)) return;
       setState(() {
         _loading = false;
         _error = liveCleanError(error);
@@ -887,7 +926,7 @@ class _LivePageState extends State<LivePage> {
     final sub = _subscriptionFor(entry.id);
     if (sub == null) return false;
     if (_source.id == entry.id) {
-      unawaited(_loadSource(LiveSources.defaultSource));
+      unawaited(_loadSource(LiveSources.defaultSource, autoFallback: true));
     }
     await LiveSubscriptionStore.instance.remove(sub.id);
     return true;

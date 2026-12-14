@@ -109,18 +109,23 @@ class LiveSubscription {
   };
 
   factory LiveSubscription.fromJson(Map<String, dynamic> json) {
+    // 覆盖装存量类型容错：旧版/异写留下的数字可能是
+    // double/String，硬 cast 会让整表读盘抛错、订阅全灭。
+    String text(Object? value) => value == null ? '' : '$value';
+    int count(Object? value) =>
+        value is num ? value.toInt() : int.tryParse('$value') ?? 0;
     return LiveSubscription(
-      id: json['id'] as String? ?? '',
-      name: json['name'] as String? ?? '',
-      kind: json['kind'] as String? ?? kindFile,
-      url: json['url'] as String? ?? '',
-      content: json['content'] as String? ?? '',
-      epg: json['epg'] as String? ?? '',
-      channelCount: json['channelCount'] as int? ?? 0,
-      groupCount: json['groupCount'] as int? ?? 0,
-      updatedAtMs: json['updatedAtMs'] as int? ?? 0,
+      id: text(json['id']),
+      name: text(json['name']),
+      kind: json['kind'] is String ? json['kind'] as String : kindFile,
+      url: text(json['url']),
+      content: text(json['content']),
+      epg: text(json['epg']),
+      channelCount: count(json['channelCount']),
+      groupCount: count(json['groupCount']),
+      updatedAtMs: count(json['updatedAtMs']),
       adult: json['adult'] == true,
-      ua: json['ua'] as String? ?? '',
+      ua: text(json['ua']),
       legacyChannels: [
         for (final row in json['channels'] as List? ?? const [])
           if (row is Map) LiveChannel.fromJson(Map<String, dynamic>.from(row)),
@@ -273,24 +278,43 @@ class LiveSubscriptionStore extends ChangeNotifier {
   }
 
   Future<List<LiveSubscription>> _loadInner() async {
-    _loaded = true;
     try {
       final preferences = await SharedPreferences.getInstance();
-      final raw = preferences.getString(_key);
-      if (raw != null && raw.isNotEmpty) {
+      // 覆盖装存量形态容错：同键可能是 String（现行）、
+      // StringList（旧版逐条存）或单条 Map，getString 硬
+      // 读异型会抛错把整表吞掉。逐形态解，坏条目只丢
+      // 自己、不连累整表。
+      final raw = preferences.get(_key);
+      final entries = <Object?>[];
+      if (raw is String && raw.isNotEmpty) {
         final decoded = jsonDecode(raw);
-        if (decoded is List) {
-          _items = [
-            for (final entry in decoded)
-              if (entry is Map)
-                LiveSubscription.fromJson(Map<String, dynamic>.from(entry)),
-          ].where((sub) => sub.id.isNotEmpty).toList();
+        if (decoded is List) entries.addAll(decoded);
+        if (decoded is Map) entries.add(decoded);
+      } else if (raw is List) {
+        for (final item in raw) {
+          if (item is String && item.isNotEmpty) {
+            try {
+              entries.add(jsonDecode(item));
+            } catch (_) {}
+          } else {
+            entries.add(item);
+          }
         }
       }
+      final seen = <String>{};
+      _items = [
+        for (final entry in entries)
+          if (entry is Map)
+            LiveSubscription.fromJson(Map<String, dynamic>.from(entry)),
+      ].where((sub) => sub.id.isNotEmpty && seen.add(sub.id)).toList();
       if (_items.isEmpty) await _migrateLegacy(preferences);
+      _loaded = true;
     } catch (_) {
-      // 读盘失败不掀页面：当作没有订阅，导入功能照常可用。
+      // 读盘失败不掀页面：本程当作没有订阅，但不钉死
+      // 已加载——下次进直播页/装包再读一遍自愈，不许
+      // 一次读盘失败让导入源整会话消失。
       _items = const [];
+      _loaded = false;
     }
     notifyListeners();
     return items;
