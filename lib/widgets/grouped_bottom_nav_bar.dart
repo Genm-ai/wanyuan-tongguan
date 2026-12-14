@@ -12,7 +12,9 @@ import 'editable_bottom_nav_bar.dart';
 /// 进阅读显 小说/漫画/听书（书架随组尾）；组内点页签切页
 /// 底栏保持组内形态，点首槽返回按钮回主底栏（页面不动）。
 /// 页内返回选择页签面板选了组内页签，底栏同样跟随进组；
-/// 选首页/我的回主底栏。中间短剧是全屏视频流直达，停主底栏。
+/// 选首页/我的回主底栏。中间圆钮是全屏视频流直达，停主底栏；
+/// 组内第一个「短剧」进短剧区列表，不是全屏流（用户
+/// 2026-12-14 18:23 定版：全屏流只走中间圆钮）。
 /// 导航栏显示位置不变（用户补令）：恒在底部同一槽位同高度，
 /// 只是栏内页签内容跟着变。
 /// 正式版不用此栏，零变化。
@@ -24,6 +26,7 @@ class GroupedBottomNavBar extends StatefulWidget {
     required this.unselectedColor,
     required this.indicatorColor,
     required this.onSelect,
+    this.onSelectDrama,
   });
 
   final String selectedId;
@@ -31,6 +34,10 @@ class GroupedBottomNavBar extends StatefulWidget {
   final Color unselectedColor;
   final Color indicatorColor;
   final ValueChanged<String> onSelect;
+
+  /// 短剧双入口：true=中间圆钮全屏流，false=组内短剧区列表。
+  /// 缺省退回普通 onSelect('drama')。
+  final ValueChanged<bool>? onSelectDrama;
 
   @override
   State<GroupedBottomNavBar> createState() => _GroupedBottomNavBarState();
@@ -64,12 +71,29 @@ class _GroupedBottomNavBarState extends State<GroupedBottomNavBar> {
     _groupId = bottomNavGroupFor(widget.selectedId)?.id;
   }
 
+  void _selectDramaEntry(bool fullscreenFeed) {
+    final handler = widget.onSelectDrama;
+    if (handler != null) {
+      handler(fullscreenFeed);
+    } else {
+      widget.onSelect('drama');
+    }
+  }
+
   void _enterGroup(BottomNavGroup group) {
     setState(() => _groupId = group.id);
-    // 已在组内页签就停在当前页，只换底栏；不在组内进组首个页签。
     if (!group.contains(widget.selectedId)) {
-      widget.onSelect(group.tabIds.first);
+      // 进组落首个页签；多媒体首个是短剧区列表，不是全屏流。
+      if (group.tabIds.first == 'drama') {
+        _selectDramaEntry(false);
+      } else {
+        widget.onSelect(group.tabIds.first);
+      }
+    } else if (group.id == 'media' && widget.selectedId == 'drama') {
+      // 正停在全屏流时点多媒体：第一个是短剧区，切回列表。
+      _selectDramaEntry(false);
     }
+    // 已在组内其他页签就停在当前页，只换底栏。
   }
 
   void _backToMain() => setState(() => _groupId = null);
@@ -82,7 +106,7 @@ class _GroupedBottomNavBarState extends State<GroupedBottomNavBar> {
   void _selectCenterDrama() {
     setState(() => _groupId = null);
     if (widget.selectedId != 'drama') _suppressFollow = true;
-    widget.onSelect('drama');
+    _selectDramaEntry(true);
   }
 
   @override
@@ -129,7 +153,9 @@ class _GroupedBottomNavBarState extends State<GroupedBottomNavBar> {
     final color = selected ? widget.selectedColor : widget.unselectedColor;
     return InkWell(
       key: Key('grouped_nav_$id'),
-      onTap: () => inGroup ? widget.onSelect(id) : _selectMain(id),
+      onTap: () => inGroup
+          ? (id == 'drama' ? _selectDramaEntry(false) : widget.onSelect(id))
+          : _selectMain(id),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [

@@ -3,6 +3,7 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/bottom_nav_prefs.dart';
 import 'package:fqapp/widgets/grouped_bottom_nav_bar.dart';
+import 'package:fqapp/pages/drama_page.dart';
 import 'package:fqapp/widgets/drama_big_play_button.dart';
 
 void main() {
@@ -22,9 +23,13 @@ void main() {
   });
 
   /// 模拟壳层：选中页签由外部持有，底栏回调切页。
-  Widget host({String initial = 'home', void Function(String)? onPicked}) {
+  Widget host({
+    String initial = 'home',
+    void Function(String)? onPicked,
+    void Function(bool)? onDrama,
+  }) {
     return MaterialApp(
-      home: _Host(initial: initial, onPicked: onPicked),
+      home: _Host(initial: initial, onPicked: onPicked, onDrama: onDrama),
     );
   }
 
@@ -131,6 +136,41 @@ void main() {
     expect(find.text('返回'), findsNothing);
   });
 
+  test('短剧双入口落点：全屏流落推荐，短剧区落看剧列表', () {
+    expect(
+      dramaChannels[dramaEntryChannelIndex(
+        dramaChannels,
+        fullscreenFeed: true,
+      )]
+          .label,
+      '推荐',
+    );
+    expect(
+      dramaChannels[dramaEntryChannelIndex(
+        dramaChannels,
+        fullscreenFeed: false,
+      )]
+          .label,
+      '看剧',
+    );
+  });
+
+  testWidgets('进多媒体第一个短剧是列表入口，中间圆钮才是全屏流', (tester) async {
+    final entries = <bool>[];
+    await tester.pumpWidget(host(onDrama: entries.add));
+    await tester.tap(find.byKey(const Key('grouped_nav_group_media')));
+    await tester.pumpAndSettle();
+    expect(entries, [false]);
+    await tester.tap(find.byKey(const Key('grouped_nav_drama')));
+    await tester.pumpAndSettle();
+    expect(entries, [false, false]);
+    await tester.tap(find.byKey(const Key('grouped_nav_return')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('grouped_nav_drama_center')));
+    await tester.pumpAndSettle();
+    expect(entries, [false, false, true]);
+  });
+
   testWidgets('中间短剧大播放按钮：88dp，暂停显三角播放显双杠，点按回调', (tester) async {
     var taps = 0;
     await tester.pumpWidget(
@@ -162,10 +202,11 @@ void main() {
 }
 
 class _Host extends StatefulWidget {
-  const _Host({super.key, required this.initial, this.onPicked});
+  const _Host({super.key, required this.initial, this.onPicked, this.onDrama});
 
   final String initial;
   final void Function(String)? onPicked;
+  final void Function(bool)? onDrama;
 
   @override
   State<_Host> createState() => _HostState();
@@ -188,6 +229,12 @@ class _HostState extends State<_Host> {
           widget.onPicked?.call(id);
           select(id);
         },
+        onSelectDrama: widget.onDrama == null
+            ? null
+            : (fullscreenFeed) {
+                widget.onDrama!.call(fullscreenFeed);
+                select('drama');
+              },
       ),
     );
   }

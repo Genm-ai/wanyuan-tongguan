@@ -37,7 +37,6 @@ import '../services/swipe_guide_store.dart';
 import '../services/user_facing_error.dart';
 import '../services/media_history_store.dart';
 import '../widgets/drama_pull_refresh_hint.dart';
-import '../widgets/tab_picker_return_bar.dart';
 import '../widgets/drama_big_play_button.dart';
 import '../services/app_variant.dart';
 import '../widgets/cover_preview.dart';
@@ -187,6 +186,50 @@ final dramaChannels = <DramaChannel>[
 /// 保持深色玻璃；浅色页则回到主题画布，否则浅色外观下页面是奶白、
 /// dock 还是一条黑的。
 final ValueNotifier<bool> dramaLightPageNotifier = ValueNotifier<bool>(false);
+
+/// 实验版短剧双入口（用户 2026-12-14 18:23 定版）：进多媒体组内
+/// 第一个「短剧」进短剧区列表（看剧频道），全屏流（推荐频道）
+/// 只走底栏中间圆钮。两入口同落 DramaPage，靠本请求切频道；
+/// 带序号，重复点同一入口也照样切回对应频道。正式版不发请求。
+class DramaEntryRequest {
+  const DramaEntryRequest({required this.seq, required this.fullscreenFeed});
+  final int seq;
+  final bool fullscreenFeed;
+}
+
+final ValueNotifier<DramaEntryRequest?> dramaEntryRequestNotifier =
+    ValueNotifier<DramaEntryRequest?>(null);
+int _dramaEntrySeq = 0;
+int _dramaEntryAppliedSeq = 0;
+
+void requestDramaEntry({required bool fullscreenFeed}) {
+  dramaEntryRequestNotifier.value = DramaEntryRequest(
+    seq: ++_dramaEntrySeq,
+    fullscreenFeed: fullscreenFeed,
+  );
+}
+
+/// 入口落点频道：全屏流取内联播放的推荐频道，短剧区取看剧
+/// 列表频道（找不到看剧退第一个非内联频道，再找不到留 0）。
+@visibleForTesting
+int dramaEntryChannelIndex(
+  List<DramaChannel> channels, {
+  required bool fullscreenFeed,
+}) {
+  if (channels.isEmpty) return 0;
+  if (fullscreenFeed) {
+    final i = channels.indexWhere((c) => c.playsInline);
+    return i < 0 ? 0 : i;
+  }
+  var i = channels.indexWhere(
+    (c) =>
+        c.serverType == kChannelVideoEpisode ||
+        c.serverType == kChannelVideo,
+  );
+  if (i < 0) i = channels.indexWhere((c) => !c.playsInline);
+  return i < 0 ? 0 : i;
+}
+
 
 /// 服务端 `tab_type` -> 本地频道（F08：频道表由服务端下发）。
 ///
@@ -383,8 +426,6 @@ class DramaPage extends ConsumerStatefulWidget {
     this.adultDramaLoader,
     this.bottomInset,
     this.active = true,
-    this.tabPickerIds = const [],
-    this.onPickTab,
   });
 
   /// Test seams. The official feed plays the on-screen card inline and still
@@ -436,11 +477,6 @@ class DramaPage extends ConsumerStatefulWidget {
   /// 只能靠这个由假变真的那一刻触发——见 [_DramaPageState._shuffleOnEnter]。
   /// 孤立使用（测试、桌面单独挂载）时缺省为 true，永远算可见。
   final bool active;
-
-  /// 返回选择页签（实验版）：可选页签序列 + 选中回调，齐备时
-  /// 页内左上悬浮返回入口。正式版恒空。
-  final List<String> tabPickerIds;
-  final ValueChanged<String>? onPickTab;
 
   @override
   ConsumerState<DramaPage> createState() => _DramaPageState();
@@ -656,6 +692,17 @@ class _DramaPageState extends ConsumerState<DramaPage>
     _channels = adultGatedChannels(_channels, _adultPoolHasSites());
     // 频道必须在首帧前定下来：顶栏高亮、dock 肤色和首屏加载都读 `_current`。
     _channel = _restoredChannelIndex();
+    // 实验版双入口：页还没建时发的请求（懒加载栈）首帧前先落频道，
+    // 组内短剧落看剧列表、中间圆钮落推荐全屏流。
+    final pendingEntry = dramaEntryRequestNotifier.value;
+    if (pendingEntry != null && pendingEntry.seq > _dramaEntryAppliedSeq) {
+      _dramaEntryAppliedSeq = pendingEntry.seq;
+      _channel = dramaEntryChannelIndex(
+        _channels,
+        fullscreenFeed: pendingEntry.fullscreenFeed,
+      );
+    }
+    dramaEntryRequestNotifier.addListener(_onDramaEntryRequest);
     // 重进页面时先把壳层的 dock 肤色对齐到当前频道（默认是推荐，黑）。
     // 放到帧后：initState 发生在壳层 build 期间，直接改 notifier 会触发
     // 壳层的 setState-in-build。
@@ -751,6 +798,7 @@ class _DramaPageState extends ConsumerState<DramaPage>
       DesktopPlatform.fullscreen.removeListener(_desktopFullscreenChanged);
     }
     WidgetsBinding.instance.removeObserver(this);
+    dramaEntryRequestNotifier.removeListener(_onDramaEntryRequest);
     _inline.activeVid.removeListener(_onFeedVidChanged);
     _inline.seeked.removeListener(_onFeedSeeked);
     _inline.playing.removeListener(_syncScreenAwake);
@@ -1132,6 +1180,20 @@ class _DramaPageState extends ConsumerState<DramaPage>
   void _noteCurrentVid(MediaItem item) {
     if (_isAdultMixItem(item)) return;
     ref.read(dramaProvider.notifier).noteCurrentVid(item.id);
+  }
+
+  /// 实验版双入口请求到达：切到对应频道（已在该频道不动）。
+  void _onDramaEntryRequest() {
+    final request = dramaEntryRequestNotifier.value;
+    if (request == null || request.seq <= _dramaEntryAppliedSeq) return;
+    _dramaEntryAppliedSeq = request.seq;
+    if (!mounted) return;
+    _selectChannel(
+      dramaEntryChannelIndex(
+        _channels,
+        fullscreenFeed: request.fullscreenFeed,
+      ),
+    );
   }
 
   void _selectChannel(int index) {
@@ -1824,22 +1886,6 @@ class _DramaPageState extends ConsumerState<DramaPage>
                     color: Colors.white,
                   ),
                 ),
-                // 返回选择页签（实验版）：顶栏下方左上悬浮药丸，
-                // 点开页签选择面板，不被锁在短剧区出不来。
-                if (widget.onPickTab != null)
-                  Positioned(
-                    top:
-                        MediaQuery.paddingOf(context).top +
-                        _topChromeHeight +
-                        12,
-                    left: 12,
-                    child: TabPickerReturnBar(
-                      currentId: 'drama',
-                      tabIds: widget.tabPickerIds,
-                      onSelect: widget.onPickTab!,
-                      compact: true,
-                    ),
-                  ),
                 // 浅色页的顶栏背板：官方上滑时卡片从一条奶白渐变后面穿过，
                 // 搜索框/频道条不会和海报叠在一起（黑页保持透明压在视频上）。
                 // 最近频道进编辑后与官方一致：顶栏整个隐藏（`af()` gone）。

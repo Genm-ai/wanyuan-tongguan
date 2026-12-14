@@ -1010,7 +1010,13 @@ class _RootShellState extends State<RootShell>
     // 选中即切底栏页签；可选序列与底栏可见序列同口径。
     // 分组底栏后可选序列 = 两组子页签全集 + 首页/我的。
     final tabPickerIds = kHmysTest ? kHmysTabPickerIds : const <String>[];
-    void pickTab(String picked) => _selectTab(_pageTabIds.indexOf(picked));
+    void pickTab(String picked) {
+      // 选择页签里的短剧是短剧区列表，全屏流只走中间圆钮。
+      if (kHmysTest && picked == 'drama') {
+        requestDramaEntry(fullscreenFeed: false);
+      }
+      _selectTab(_pageTabIds.indexOf(picked));
+    }
     final zoneLabel = kHmysTest ? kHmysZoneTabLabels[id] : null;
     if (zoneLabel != null) {
       return HomePage(
@@ -1024,11 +1030,9 @@ class _RootShellState extends State<RootShell>
     }
     return switch (id) {
       'home' => HomePage(scrollController: _homeScroll),
-      'drama' => DramaPage(
-        active: _pageTabIds[_index] == 'drama',
-        tabPickerIds: tabPickerIds,
-        onPickTab: kHmysTest ? pickTab : null,
-      ),
+      // 短剧页左上悬浮「返回选择页签」药丸已删（用户 2026-12-14
+      // 18:24 令），返回走底栏首槽返回按钮。
+      'drama' => DramaPage(active: _pageTabIds[_index] == 'drama'),
       'actress' => _actressLibraryTab(),
       'live' => const LivePage(),
       // 空书架上的「去书城找书」切回首页 tab；收藏空态的「找短剧」
@@ -1287,6 +1291,10 @@ class _RootShellState extends State<RootShell>
                       alpha: glassDark ? navTokens.navIndicatorAlpha : 0.12,
                     ),
               onSelect: (id) => _selectTab(_pageTabIds.indexOf(id)),
+              onSelectDrama: (fullscreenFeed) {
+                requestDramaEntry(fullscreenFeed: fullscreenFeed);
+                _selectTab(_pageTabIds.indexOf('drama'));
+              },
             )
           : EditableBottomNavBar(
             showLabels: true,
