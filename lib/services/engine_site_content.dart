@@ -510,6 +510,11 @@ class JsSiteContentClient extends DramaSiteContentClient
 
   bool _inited = false;
 
+  /// Node 风格 JS 源（require/module.exports/Buffer/process）拼
+  /// Node 兼容垫片再跑；普通源原样，垫片不进普通源免得改全局。
+  String get _plainScript =>
+      isNodeStyleScript(script) ? '$nodeCompatPrelude\n$script' : script;
+
   /// 路由型接口按 TVBox 协议先打一次 `/init`（不少包在里面做鉴权/预热），
   /// 失败不算致命——直接往下走，真取不到数再报。
   Future<void> _ensureInit() async {
@@ -547,7 +552,7 @@ class JsSiteContentClient extends DramaSiteContentClient
       await _ensureInit();
       return parseTvboxCategories(await _route('/home', const {}));
     }
-    final home = await JsBridge.run(script: script, operation: 'home');
+    final home = await JsBridge.run(script: _plainScript, operation: 'home');
     return parseTvboxCategories(home);
   }
 
@@ -571,7 +576,7 @@ class JsSiteContentClient extends DramaSiteContentClient
       );
     }
     final json = await JsBridge.run(
-      script: script,
+      script: _plainScript,
       operation: 'category',
       tid: categoryId == 'all' ? '' : categoryId,
       page: page,
@@ -632,7 +637,7 @@ class JsSiteContentClient extends DramaSiteContentClient
       }
     }
     final json = await JsBridge.run(
-      script: script,
+      script: _plainScript,
       operation: 'detail',
       vodId: seriesId,
     );
@@ -652,7 +657,7 @@ class JsSiteContentClient extends DramaSiteContentClient
       );
     }
     final json = await JsBridge.run(
-      script: script,
+      script: _plainScript,
       operation: 'search',
       query: query,
       page: 1,
@@ -694,7 +699,7 @@ class JsSiteContentClient extends DramaSiteContentClient
       );
     }
     final json = await JsBridge.run(
-      script: script,
+      script: _plainScript,
       operation: 'player',
       flag: parts[0],
       playId: playId,
@@ -710,7 +715,7 @@ class JsSiteContentClient extends DramaSiteContentClient
     Map<String, dynamic> json;
     try {
       json = await JsBridge.run(
-        script: script,
+        script: _plainScript,
         operation: 'proxy',
         params: uri.queryParameters,
       );

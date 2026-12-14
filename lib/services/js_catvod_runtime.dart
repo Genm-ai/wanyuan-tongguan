@@ -5106,6 +5106,18 @@ const String _pickSitesJs = r"""
   }
 """;
 
+/// Node 兼容层全量垫片（Buffer/process/module/exports/require 核心
+/// 模块子集），供普通 JS 片源入口复用：Node 风格源（require/
+/// module.exports）拼在用户脚本之前即可在 QuickJS 桥里跑，不必
+/// 真 Node 运行时（体积数十 MB 且与现有 QuickJS 重复）。
+const String nodeCompatPrelude = '$_prelude\n$_nodeShims';
+
+/// 脚本是否 Node 风格（用了 require/module.exports/Buffer/process）。
+bool isNodeStyleScript(String script) =>
+    RegExp(
+      r'\brequire\s*\(|\bmodule\s*\.\s*exports\b|\bexports\s*\.|\bBuffer\s*\.|\bprocess\s*\.',
+    ).hasMatch(script);
+
 /// 建 CatVod 路由调用的驱动脚本。
 ///
 /// [siteKey] 为接口里的 `meta.key`（一个文件打多个站时用来挑）；

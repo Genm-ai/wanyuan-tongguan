@@ -69,6 +69,16 @@ $script
       var holder = globalThis[i === 0 ? 'rule' : 'spider'];
       if (holder && typeof holder[name] === 'function') return holder[name];
     }
+    // Node 风格源：module.exports = { homeContent, ... } 或
+    // exports.homeContent = ...，函数挂在导出对象上不在 globalThis。
+    try {
+      var exp = (typeof module !== 'undefined' && module && module.exports) ||
+        (typeof exports !== 'undefined' ? exports : null);
+      if (exp && typeof exp[name] === 'function') return exp[name];
+      if (exp && exp.default && typeof exp.default[name] === 'function') {
+        return exp.default[name];
+      }
+    } catch (e) {}
     if (typeof Spider === 'function') {
       try {
         var inst = new Spider();
