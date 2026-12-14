@@ -779,6 +779,9 @@ class MpAutoOfflineService {
             final queue = await PanScrapeAutoBootstrap.start();
             queue.requestRescrape();
           } catch (_) {}
+          // 磁力离线成功即入库成功发群通知（2026-12-14
+          // 20:29 用户令，与刮削路同收集器同番号合并去重，
+          // 随后刮削补齐年份/标签/时长/大小不重复发）。
           await PanScrapeTgNotify.instance.offer(PanScrapeNotifyItem(
             itemKey: 'mp:${task.id}',
             title: task.title, code: task.code,
@@ -786,6 +789,7 @@ class MpAutoOfflineService {
             cover: task.cover,
             panName: panNotifyPanName(
                 task.provider.isEmpty ? 'pan115' : task.provider),
+            subtitles: panNotifySubtitles(task.title),
           ));
           if (task.cloudId.isNotEmpty) {
             await TgGroupAuth.instance.mpTaskReport(

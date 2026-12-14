@@ -1744,7 +1744,7 @@ test('双机器人底部按键：签到/注册等按键同路，pending 不吞�
   assert.equal(sentOut.filter((s) => s.url.endsWith('/sendMessage')).length, 0);
 });
 
-test('刮削入库群通知：验凭证发群，批量汇总，伪造/未绑定不发', async () => {
+test('刮削入库群通知：验凭证发群，每部一条入库卡，伪造/未绑定不发', async () => {
   const { env, publicKey } = await makeEnv();
   const pubJwk = await crypto.subtle.exportKey('jwk', publicKey);
   env.CREDENTIAL_PUBLIC_KEYS_JWK = JSON.stringify([
@@ -1760,35 +1760,52 @@ test('刮削入库群通知：验凭证发群，批量汇总，伪造/未绑定�
   assert.equal(claim.in_group, true);
   sent.length = 0;
 
-  // 单部带封面 → sendPhoto 发鸿蒙群。
+  // 单部带封面 → sendPhoto 入库卡发鸿蒙群，字段齐全。
   const one = await (await handleRequest(req('/api/scrape-notify', {
     device_id: device, credential: claim.credential,
-    items: [{ title: '测试片', code: 'ABC-123', actresses: ['女优甲'],
-      cover: 'https://example.com/c.jpg', pan: '115网盘' }],
+    items: [{ title: 'ABC-123 测试片', code: 'ABC-123',
+      actresses: ['女优甲'], cover: 'https://example.com/c.jpg',
+      pan: '115网盘', year: 2024, tags: ['巨乳', '单体作品'],
+      durationMinutes: 275, sizes: [11530000000, 4160000000],
+      subtitles: ['中字'] }],
   }), env, deps)).json();
   assert.equal(one.ok, true);
   const photo = sent.find((s) => s.url.endsWith('/sendPhoto'));
   assert.ok(photo);
   assert.equal(String(photo.payload.chat_id), '-1004456248152');
-  assert.match(photo.payload.caption, /ABC-123/);
-  assert.match(photo.payload.caption, /女优甲/);
-  assert.match(photo.payload.caption, /115网盘/);
+  assert.match(photo.payload.caption, /🎬 新入库/);
+  assert.match(photo.payload.caption, /番号：ABC-123/);
+  assert.match(photo.payload.caption, /标题：测试片/);
+  assert.match(photo.payload.caption, /年份：2024/);
+  assert.match(photo.payload.caption, /标签：#巨乳 #单体作品/);
+  assert.match(photo.payload.caption, /演员：#女优甲/);
+  assert.match(photo.payload.caption, /时长：4 小时 35 分/);
+  assert.match(photo.payload.caption, /字幕：中字/);
+  assert.match(photo.payload.caption, /资源：已入库 2 个版本（11\.53 GB \/ 4\.16 GB）/);
+  assert.match(photo.payload.caption, /来源：115网盘/);
 
-  // 批量 → 一条汇总清单。
+  // 批量每部一条；同番号多版本并一条、大小并列；
+  // 字段取不到整行隐藏不编造。
   sent.length = 0;
   const many = await (await handleRequest(req('/api/scrape-notify', {
     device_id: device, credential: claim.credential,
     items: [
-      { title: '片一', code: 'AAA-001', pan: '115网盘' },
-      { title: '片二<b>', code: 'BBB-002', actresses: ['女优乙'], pan: 'PikPak网盘' },
+      { title: '片一', code: 'AAA-001', pan: '115网盘',
+        sizes: [2000000000] },
+      { title: '片一', code: 'AAA-001', pan: '115网盘',
+        sizes: [1000000000], subtitles: ['中字'] },
+      { title: '片二<b>', code: 'BBB-002', actresses: ['女优乙'],
+        pan: 'PikPak网盘' },
     ],
   }), env, deps)).json();
   assert.equal(many.ok, true);
   assert.equal(many.count, 2);
   const msgs = sent.filter((s) => s.url.endsWith('/sendMessage'));
-  assert.equal(msgs.length, 1);
-  assert.match(msgs[0].payload.text, /新入库 2 部/);
-  assert.match(msgs[0].payload.text, /片二&lt;b&gt;/);
+  assert.equal(msgs.length, 2);
+  assert.match(msgs[0].payload.text, /已入库 2 个版本（2\.00 GB \/ 1\.00 GB）/);
+  assert.match(msgs[0].payload.text, /字幕：中字/);
+  assert.doesNotMatch(msgs[0].payload.text, /年份：|标签：|时长：/);
+  assert.match(msgs[1].payload.text, /片二&lt;b&gt;/);
 
   // 伪造凭证不发。
   sent.length = 0;

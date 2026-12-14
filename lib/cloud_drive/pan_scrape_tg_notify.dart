@@ -5,8 +5,13 @@
 /// 口径：
 /// - 只报真新入库：队列刮成且非缓存命中才喂进来；同一
 ///   条目（itemKey）报过落盘记账，重刮/重开不重复报；
-/// - 批量合并防刷屏：攒批窗口内新入库攒成一条汇总发
-///   群（单部带封面图、多部清单汇总，服务端组装）；
+/// - 每部一条带封面（2026-12-14 20:28 用户令照入库卡
+///   格式：番号/标题/年份/标签/演员/时长/字幕/资源版本
+///   大小，字段取不到隐藏不编造）；攒批窗口只做同作合并
+///   与防刷屏，服务端逐部发；
+/// - 刮削成功与磁力离线成功两路都报（20:29 用户令），
+///   同一番号两路/多版本在窗口内合并成一条（字段取全、
+///   版本大小并列），已报账本按条目与番号双记不重复；
 /// - 设置开关默认开可关（PanScrapeSettings.tgNotifyGroup，
 ///   喂入时由队列按当前设置判）；未绑定 TG 身份服务端
 ///   验凭证不过不发，壳侧无凭证直接不发；
@@ -21,7 +26,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../auth/tg_group_auth.dart';
 
-/// 一条待报入库作品。
+/// 一条待报入库作品。字段取不到留空/0，服务端隐藏该行。
 class PanScrapeNotifyItem {
   const PanScrapeNotifyItem({
     required this.itemKey,
@@ -30,6 +35,11 @@ class PanScrapeNotifyItem {
     this.actresses = const [],
     this.cover = '',
     this.panName = '',
+    this.year = 0,
+    this.tags = const [],
+    this.durationMinutes = 0,
+    this.versionSizes = const [],
+    this.subtitles = const [],
   });
 
   final String itemKey;
@@ -38,6 +48,50 @@ class PanScrapeNotifyItem {
   final List<String> actresses;
   final String cover;
   final String panName;
+  final int year;
+  final List<String> tags;
+  final int durationMinutes;
+
+  /// 各版本文件大小（字节），多版本并列；未知为空。
+  final List<int> versionSizes;
+
+  /// 字幕标注（如「中字」），只认文件名/标题真标注。
+  final List<String> subtitles;
+
+  /// 同作合并键：有番号按番号（刮削/离线两路、多版本同作
+  /// 合并），无番号按条目键。
+  String get dedupeKey {
+    final c = code.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
+    return c.isEmpty ? itemKey : 'code:$c';
+  }
+
+  /// 同作合并：字段取全（非空优先、名单并集、版本大小并列
+  /// 去重），条目键保留先到者（账本另记番号键防两路重复）。
+  PanScrapeNotifyItem mergedWith(PanScrapeNotifyItem other) {
+    List<String> union(List<String> a, List<String> b) =>
+        {...a, ...b}.where((e) => e.trim().isNotEmpty).toList();
+    String pick(String a, String b) => a.trim().isNotEmpty ? a : b;
+    return PanScrapeNotifyItem(
+      itemKey: itemKey,
+      title: pick(other.title, title).length >= title.length
+          ? pick(other.title, title)
+          : title,
+      code: pick(code, other.code),
+      actresses: union(actresses, other.actresses),
+      cover: pick(cover, other.cover),
+      panName: pick(panName, other.panName),
+      year: year != 0 ? year : other.year,
+      tags: union(tags, other.tags),
+      durationMinutes: durationMinutes != 0
+          ? durationMinutes
+          : other.durationMinutes,
+      versionSizes: {
+        ...versionSizes,
+        ...other.versionSizes,
+      }.where((e) => e > 0).toList(),
+      subtitles: union(subtitles, other.subtitles),
+    );
+  }
 
   Map<String, dynamic> toJson() => {
     'title': title,
@@ -45,7 +99,30 @@ class PanScrapeNotifyItem {
     if (actresses.isNotEmpty) 'actresses': actresses,
     if (cover.isNotEmpty) 'cover': cover,
     if (panName.isNotEmpty) 'pan': panName,
+    if (year > 0) 'year': year,
+    if (tags.isNotEmpty) 'tags': tags,
+    if (durationMinutes > 0) 'durationMinutes': durationMinutes,
+    if (versionSizes.isNotEmpty) 'sizes': versionSizes,
+    if (subtitles.isNotEmpty) 'subtitles': subtitles,
   };
+}
+
+/// 从文件名/标题认字幕标注（只认真标注，不猜）：中字类、
+/// 英字、日字。认不到回空，通知隐藏字幕行。
+List<String> panNotifySubtitles(String name) {
+  final out = <String>[];
+  if (RegExp(r'中文字幕|中英字幕|内嵌字幕|外挂字幕|简繁|双语|中字').hasMatch(name)) {
+    out.add('中字');
+  }
+  if (RegExp(r'英文字幕|英字').hasMatch(name)) out.add('英字');
+  if (RegExp(r'日文字幕|日字').hasMatch(name)) out.add('日字');
+  return out;
+}
+
+/// 发行日取年份（取不到 0 隐藏）。
+int panNotifyYear(String releaseDate) {
+  final m = RegExp(r'(19|20)\d{2}').firstMatch(releaseDate);
+  return m == null ? 0 : int.parse(m.group(0)!);
 }
 
 /// 发送口（测试注入点）：回 true＝服务端已发群。
@@ -119,9 +196,13 @@ class PanScrapeTgNotify {
   Future<void> offer(PanScrapeNotifyItem item) async {
     if (item.title.trim().isEmpty && item.code.trim().isEmpty) return;
     final notified = await _loadNotified();
-    if (notified.contains(item.itemKey)) return;
-    if (_pending.containsKey(item.itemKey)) return;
-    _pending[item.itemKey] = item;
+    if (notified.contains(item.itemKey) || notified.contains(item.dedupeKey)) {
+      return;
+    }
+    final existing = _pending[item.dedupeKey];
+    _pending[item.dedupeKey] = existing == null
+        ? item
+        : existing.mergedWith(item);
     if (_pending.length >= maxBatch) {
       await flush();
       return;
@@ -137,13 +218,13 @@ class PanScrapeTgNotify {
     _flushing = true;
     final batch = _pending.values.take(maxBatch).toList();
     for (final item in batch) {
-      _pending.remove(item.itemKey);
+      _pending.remove(item.dedupeKey);
     }
     try {
       final ok = await _sender(batch);
       if (ok) {
         final notified = await _loadNotified();
-        notified.addAll(batch.map((e) => e.itemKey));
+        notified.addAll(batch.expand((e) => [e.itemKey, e.dedupeKey]));
         await _saveNotified();
       }
     } catch (_) {

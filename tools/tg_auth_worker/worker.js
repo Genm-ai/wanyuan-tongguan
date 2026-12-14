@@ -2386,8 +2386,11 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
 // tg 机器人通知入库」「发群里」）：壳带绑定凭证上报新入库
 // 作品，服务端验凭证签名（双公钥，与壳内嵌同源，公钥
 // 公开不怕泄）+ 绑定对账 + 查在群，三关全过才由机器人
-// 发鸿蒙群。伪造凭证/未绑定/退群一律不发。批量一条汇总
-// 防刷屏：单部带封面图、多部清单；每人每天限发批数。
+// 发鸿蒙群。伪造凭证/未绑定/退群一律不发。每部一条带封面
+// 入库卡（2026-12-14 20:28 用户令：番号/标题/年份/标签#/
+// 演员#/时长/字幕/资源版本大小，取不到隐藏不编造；20:29
+// 刮削成功与磁力离线成功两路都报，壳侧同番号已合并，服务
+// 端再按番号并版本兜底）；每人每天限发条数防刷屏。
 const CREDENTIAL_PUBLIC_KEYS = [
   { kty: 'EC', crv: 'P-256',
     x: '9fM-vePdGIqX-JrG-_sN3CE8q6_wnyZOi4VJ176aF58',
@@ -2396,7 +2399,7 @@ const CREDENTIAL_PUBLIC_KEYS = [
     x: 'wtk-gK4fGSAxLnilRllOZw4uVZpmZMroY51zYHr-8QI',
     y: 've1Tr8jNVkWCE06yfCYPkvegU27oqORHf5EKWkcrSUc' },
 ];
-const SCRAPE_NOTIFY_DAILY_CAP = 30;
+const SCRAPE_NOTIFY_DAILY_CAP = 100;
 
 function b64urlDecode(text) {
   const b64 = text.replace(/-/g, '+').replace(/_/g, '/') +
@@ -2442,23 +2445,86 @@ const scrapeEsc = (v) => String(v ?? '').replace(/&/g, '&amp;')
 
 function cleanScrapeItems(raw) {
   if (!Array.isArray(raw)) return [];
-  const items = [];
+  const strList = (v, cap, len) => (Array.isArray(v) ? v : [])
+    .map((a) => String(a).trim().slice(0, len)).filter(Boolean).slice(0, cap);
+  const byKey = new Map();
   for (const e of raw.slice(0, 20)) {
     if (!e || typeof e !== 'object') continue;
-    const title = String(e.title ?? '').trim().slice(0, 120);
+    const title = String(e.title ?? '').trim().slice(0, 160);
     const code = String(e.code ?? '').trim().slice(0, 40);
     if (!title && !code) continue;
     const cover = String(e.cover ?? '').trim();
-    items.push({
+    const year = Number(e.year) | 0;
+    const duration = Number(e.durationMinutes) | 0;
+    const sizes = [...(Array.isArray(e.sizes) ? e.sizes : []),
+      ...(Number(e.sizeBytes) > 0 ? [e.sizeBytes] : [])]
+      .map(Number).filter((n) => n > 0 && n < 1e13).slice(0, 20);
+    const item = {
       title: title || code,
       code,
-      actresses: (Array.isArray(e.actresses) ? e.actresses : [])
-        .map((a) => String(a).trim().slice(0, 30)).filter(Boolean).slice(0, 6),
+      actresses: strList(e.actresses, 6, 30),
       cover: /^https:\/\//.test(cover) && cover.length <= 600 ? cover : '',
       pan: String(e.pan ?? '').trim().slice(0, 20),
-    });
+      year: year >= 1900 && year <= 2100 ? year : 0,
+      tags: strList(e.tags, 8, 24),
+      durationMinutes: duration > 0 && duration < 100000 ? duration : 0,
+      sizes,
+      subtitles: strList(e.subtitles, 4, 12),
+    };
+    // 同番号多版本/两路同作并成一条：名单并集、大小并列。
+    const key = code.toUpperCase().replace(/[^A-Z0-9]/g, '') || title;
+    const prev = byKey.get(key);
+    if (!prev) { byKey.set(key, item); continue; }
+    const union = (a, b) => [...new Set([...a, ...b])];
+    prev.actresses = union(prev.actresses, item.actresses).slice(0, 6);
+    prev.tags = union(prev.tags, item.tags).slice(0, 8);
+    prev.subtitles = union(prev.subtitles, item.subtitles).slice(0, 4);
+    prev.sizes = [...new Set([...prev.sizes, ...item.sizes])].slice(0, 20);
+    if (!prev.cover) prev.cover = item.cover;
+    if (!prev.year) prev.year = item.year;
+    if (!prev.durationMinutes) prev.durationMinutes = item.durationMinutes;
+    if (item.title.length > prev.title.length) prev.title = item.title;
   }
-  return items;
+  return [...byKey.values()];
+}
+
+// 入库卡文案（自己的口径）：字段取不到整行隐藏，绝不编造。
+function scrapeNotifyCaption(it, who) {
+  const tag = (v) => '#' + scrapeEsc(
+    String(v).replace(/^[#\s]+/, '').replace(/\s+/g, ''));
+  const fmtSize = (n) => n >= 1e9
+    ? `${(n / 1e9).toFixed(2)} GB`
+    : `${Math.max(1, Math.round(n / 1e6))} MB`;
+  let title = it.title;
+  if (it.code && title.toUpperCase().startsWith(it.code.toUpperCase())) {
+    title = title.slice(it.code.length).replace(/^[\s\-_:：]+/, '') || title;
+  }
+  const lines = ['🎬 新入库'];
+  if (it.code) lines.push(`番号：${scrapeEsc(it.code)}`);
+  lines.push(`标题：${scrapeEsc(title.slice(0, 120))}`);
+  if (it.year) lines.push(`年份：${it.year}`);
+  if (it.tags.length) lines.push(`标签：${it.tags.map(tag).join(' ')}`);
+  if (it.actresses.length) {
+    lines.push(`演员：${it.actresses.map(tag).join(' ')}`);
+  }
+  if (it.durationMinutes) {
+    const h = Math.floor(it.durationMinutes / 60);
+    const m = it.durationMinutes % 60;
+    lines.push(`时长：${h ? `${h} 小时 ` : ''}${m} 分`);
+  }
+  if (it.subtitles.length) {
+    lines.push(`字幕：${scrapeEsc(it.subtitles.join(' / '))}`);
+  }
+  if (it.sizes.length) {
+    const shown = it.sizes.slice(0, 5).map(fmtSize).join(' / ');
+    const more = it.sizes.length > 5
+      ? ` / … 还有 ${it.sizes.length - 5} 个视频` : '';
+    lines.push(`资源：已入库 ${it.sizes.length} 个版本（${shown}${more}）`);
+  }
+  if (it.pan) lines.push(`来源：${scrapeEsc(it.pan)}`);
+  lines.push(`入库人：${who}`);
+  // 封面图注上限 1024，先保番号/标题在内整体截断。
+  return lines.join('\n').slice(0, 1000);
 }
 
 
@@ -2928,46 +2994,38 @@ async function scrapeNotify(env, fetchImpl, now, body) {
     return { ok: false, reason: 'rate_limited' };
   }
   const who = `<a href="tg://user?id=${tgId}">群友</a>`;
-  const line = (it) => {
-    const parts = [`<b>${scrapeEsc(it.title)}</b>`];
-    if (it.code && it.code !== it.title) parts.push(scrapeEsc(it.code));
-    if (it.actresses.length) parts.push(scrapeEsc(it.actresses.join(' / ')));
-    if (it.pan) parts.push(scrapeEsc(it.pan));
-    return parts.join(' · ');
-  };
   const buttons = {
     inline_keyboard: [[
       { text: '🏠 打开面板', url: `https://t.me/${botUsernameOf(env)}` },
     ]],
   };
-  let sent = null;
-  if (items.length === 1 && items[0].cover) {
-    sent = await tgApi(env, 'sendPhoto', {
-      chat_id: chatId,
-      photo: items[0].cover,
-      caption: `📥 网盘刮削新入库\n${line(items[0])}\n入库人：${who}`,
-      parse_mode: 'HTML',
-      reply_markup: buttons,
-    }, fetchImpl).catch(() => null);
-    // 封面拉不到退回纯文字，不丢通知。
-    if (!sent?.ok) sent = null;
+  // 每部一条带封面；封面拉不到退回纯文字，不丢通知。
+  // 日限按条计，超限部分不发（防刷屏），已发数回壳记账。
+  const room = Math.max(0, SCRAPE_NOTIFY_DAILY_CAP - rate.count);
+  let sentCount = 0;
+  for (const it of items.slice(0, room)) {
+    const caption = scrapeNotifyCaption(it, who);
+    let sent = null;
+    if (it.cover) {
+      sent = await tgApi(env, 'sendPhoto', {
+        chat_id: chatId, photo: it.cover, caption,
+        parse_mode: 'HTML', reply_markup: buttons,
+      }, fetchImpl).catch(() => null);
+      if (!sent?.ok) sent = null;
+    }
+    if (!sent) {
+      sent = await tgApi(env, 'sendMessage', {
+        chat_id: chatId, text: caption,
+        parse_mode: 'HTML', reply_markup: buttons,
+      }, fetchImpl).catch(() => null);
+    }
+    if (sent?.ok) sentCount += 1;
   }
-  if (!sent) {
-    const head = items.length === 1
-      ? '📥 网盘刮削新入库'
-      : `📥 网盘刮削新入库 ${items.length} 部`;
-    sent = await tgApi(env, 'sendMessage', {
-      chat_id: chatId,
-      text: `${head}\n${items.map((it) => `• ${line(it)}`).join('\n')}` +
-        `\n入库人：${who}`,
-      parse_mode: 'HTML',
-      reply_markup: buttons,
-    }, fetchImpl).catch(() => null);
-  }
+  const sent = sentCount > 0 ? { ok: true } : null;
   if (!sent?.ok) return { ok: false, reason: 'send_failed' };
-  rate.count += 1;
+  rate.count += sentCount;
   await safePut(env, rateKey, JSON.stringify(rate));
-  return { ok: true, count: items.length };
+  return { ok: true, count: sentCount };
 }
 
 export async function handleRequest(request, env, deps = {}) {

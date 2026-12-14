@@ -1837,16 +1837,16 @@ class PanScrapeAutoQueue {
   /// 规划判「已在目标夹」的不入队。文件夹只刮名补封面、
   /// 永不整理；非视频文件不整理。
   void _afterScrapeSuccess(PanAutoJob job, PanScrapeOutcome outcome) {
-    if (job.isFolder) return;
-    if (!_loggedIn.contains(job.providerId)) return;
     final meta = outcome.meta!;
-    unawaited(
-      _service.cache.markLocation(job.itemKey, job.folderId, job.folderPath),
-    );
-    // 新入库群通知（2026-12-14 用户令「发群里」）：只报真
-    // 新刮成（缓存命中不报），开关关不报；收集器攒批合并
-    // 防刷屏、已报记账去重，未绑定服务端不发。
-    if (!outcome.fromCache && _service.settings.tgNotifyGroup) {
+    // 新入库群通知（2026-12-14 用户令「发群里」；20:29
+    // 「刮削好的和磁力离线成功的都是入库成功」两路都报）：
+    // 文件夹刮成也报，只报真新刮成（缓存命中不报），开关
+    // 关不报；收集器同番号合并（文件夹/文件/离线两路不重
+    // 复）、已报记账去重，未绑定服务端不发。入库卡字段
+    // 全带：年份/标签/时长/版本大小/字幕标注，取不到隐藏。
+    if (!outcome.fromCache &&
+        _loggedIn.contains(job.providerId) &&
+        _service.settings.tgNotifyGroup) {
       unawaited(
         PanScrapeTgNotify.instance.offer(
           PanScrapeNotifyItem(
@@ -1858,10 +1858,22 @@ class PanScrapeAutoQueue {
             actresses: meta.actresses,
             cover: meta.cover.isNotEmpty ? meta.cover : meta.poster,
             panName: panNotifyPanName(job.providerId),
+            year: panNotifyYear(meta.releaseDate),
+            tags: meta.tags,
+            durationMinutes: meta.durationMinutes > 0
+                ? meta.durationMinutes
+                : ((job.durationSeconds ?? 0) / 60).round(),
+            versionSizes: job.sizeBytes > 0 ? [job.sizeBytes] : const [],
+            subtitles: panNotifySubtitles('${job.folderName} ${job.name}'),
           ),
         ),
       );
     }
+    if (job.isFolder) return;
+    if (!_loggedIn.contains(job.providerId)) return;
+    unawaited(
+      _service.cache.markLocation(job.itemKey, job.folderId, job.folderPath),
+    );
     if (!_organizeEnabled || _organizeMover == null) return;
     if (kindFromExtension(job.name) != CloudFileKind.video) return;
     final code = meta.code.isNotEmpty
