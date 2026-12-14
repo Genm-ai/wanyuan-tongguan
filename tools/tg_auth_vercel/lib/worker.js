@@ -33,6 +33,11 @@
 //        （管理员 initData，或 x-feedback-admin-token=FEEDBACK_ADMIN_TOKEN）
 //   POST /api/task     {initData,action,...}   → 今日任务/补签/关注/主题
 //   POST /api/quiz     {initData,answers}      → 每日答题（3 题）
+//   POST /api/mp       {initData,action,...}   → 云端自动化观影
+//        （MoviePilot 改 CF 版，2026-12-14 用户令「你改啊」
+//        「改成能在 cf 上部署运行」）：搜索聚合/订阅追更/磁力任务
+//   POST /api/mp-tasks {device_id,credential,action,...} → 壳拉
+//        待离线任务/回报状态（下载落用户已登录网盘离线）
 //   GET  /api/ping                       → 线路测速探针
 // 旧 /bind/start 发码 + /bind/poll 轮询已下线（壳侧同步改注册 ID）。
 //
@@ -65,6 +70,8 @@
 //   feedback:pending:<tg_id> → {exp}  点了反馈按钮/发了空 /feedback 后
 //                    10 分钟内下一条私聊文字/截图按反馈收。
 //   scrape_notify:<tg_id> → {day, count} 入库群通知日限流账
+//   mp:<tg_id>     → {subs:[],tasks:[]} 云端自动化观影订阅/任务
+//   mp:index       → [tg_id] 有订阅的用户索引（CF cron 追更用）
 //   checkin:pending_delete → [{chat_id, message_id, delete_at, bot}]
 //                    签到战绩卡待删队列（2026-12-14 用户令「签到
 //                    信息发群里停留60秒自动消失」）：发卡即落队列，
@@ -2454,6 +2461,290 @@ function cleanScrapeItems(raw) {
   return items;
 }
 
+
+// ---------------------------------------------------------------------------
+// 云端自动化观影（MoviePilot 改 CF 版，2026-12-14 用户令）。
+// 诚实边界：CF Worker 跑不了 Docker/qBittorrent/本地文件刮削，
+// 原版 MP 的本地下载、转移、做种、辅种、Emby 入库在云端没有
+// 对应物，不假装。云端能真做的：资源搜索聚合（env 配置的搜索源
+// 服务端抓取解析磁力）、订阅追更（CF cron 定时查新资源建任务）、
+// 磁力/ED2K/迅雷任务队列（壳拉走落用户已登录的 115/PikPak 离线，
+// 凭证只在用户手机里、服务器不存网盘账号）、入库状态回报、
+// TG 通知；刮削走咱们软件网盘刮削+群通知（已通）。
+// 免填服务器：面板打开即用，身份走 initData 验签+查鸿蒙群。
+// ---------------------------------------------------------------------------
+const MP_MAX_SUBS = 50;
+const MP_MAX_TASKS = 100;
+const MP_PANS = ['auto', '115', 'pikpak'];
+
+function mpCleanTitle(v) {
+  return String(v ?? '').trim().replace(/\s+/g, ' ').slice(0, 160);
+}
+function mpCleanLink(v) {
+  const u = String(v ?? '').trim().slice(0, 2000);
+  if (/^magnet:\?xt=urn:btih:[A-Za-z0-9]{32,64}/i.test(u)) return u;
+  if (/^ed2k:\/\/\|file\|/i.test(u)) return u;
+  if (/^thunder:\/\//i.test(u)) return u;
+  if (/^https?:\/\/\S+$/i.test(u)) return u;
+  return '';
+}
+function mpLinkKey(u) {
+  const m = String(u).match(/btih:([A-Za-z0-9]{32,64})/i);
+  if (m) return 'bt:' + m[1].toLowerCase();
+  return 'u:' + String(u).toLowerCase().slice(0, 300);
+}
+function mpMagnetName(u) {
+  const m = String(u).match(/[?&]dn=([^&]+)/);
+  if (!m) return '';
+  try { return mpCleanTitle(decodeURIComponent(m[1].replace(/\+/g, ' '))); }
+  catch (_) { return ''; }
+}
+async function mpLoad(env, tgId) {
+  try {
+    const raw = await safeGet(env, `mp:${tgId}`);
+    if (raw) {
+      const d = JSON.parse(raw);
+      return { subs: Array.isArray(d.subs) ? d.subs : [],
+        tasks: Array.isArray(d.tasks) ? d.tasks : [] };
+    }
+  } catch (_) {}
+  return { subs: [], tasks: [] };
+}
+async function mpSave(env, tgId, data) {
+  data.subs = data.subs.slice(0, MP_MAX_SUBS);
+  data.tasks = data.tasks.slice(0, MP_MAX_TASKS);
+  const ok = await safePut(env, `mp:${tgId}`, JSON.stringify(data));
+  if (ok && data.subs.length) {
+    try {
+      const raw = await safeGet(env, 'mp:index');
+      const idx = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(idx) && !idx.includes(String(tgId))) {
+        idx.push(String(tgId));
+        await safePut(env, 'mp:index', JSON.stringify(idx.slice(-500)));
+      }
+    } catch (_) {}
+  }
+  return ok;
+}
+function mpView(data) {
+  return { subs: data.subs, tasks: data.tasks,
+    note: '云端版：搜索/订阅/任务在服务器，下载落你已登录的网盘离线，刮削在软件里自动入库通知群里' };
+}
+// 搜索源：env MP_SEARCH_SOURCES = JSON [{name,url}]，url 里 {q}
+// 换关键词，服务端抓页面/JSON 解析磁力链聚合。没配源不编结果，
+// 明示未配源，订阅与贴磁力建任务照常用。
+function mpSearchSources(env) {
+  try {
+    const arr = JSON.parse(env.MP_SEARCH_SOURCES || '[]');
+    if (!Array.isArray(arr)) return [];
+    return arr.filter((e) => e && e.url && String(e.url).includes('{q}'))
+      .slice(0, 5)
+      .map((e) => ({ name: String(e.name || '搜索源').slice(0, 30),
+        url: String(e.url).slice(0, 500) }));
+  } catch (_) { return []; }
+}
+async function mpSearch(env, fetchImpl, keyword) {
+  const kw = mpCleanTitle(keyword);
+  const sources = mpSearchSources(env);
+  const results = [];
+  const seen = new Set();
+  for (const src of sources) {
+    try {
+      const res = await fetchImpl(
+        src.url.replace('{q}', encodeURIComponent(kw)),
+        { headers: { 'user-agent': 'Mozilla/5.0 HongmengVision' } });
+      const text = (await res.text()).slice(0, 600000);
+      const links = text.match(/magnet:\?xt=urn:btih:[A-Za-z0-9]{32,64}[^"'<>\s\\]*/gi) || [];
+      for (const rawLink of links.slice(0, 60)) {
+        const link = mpCleanLink(rawLink.replace(/&amp;/g, '&'));
+        if (!link) continue;
+        const key = mpLinkKey(link);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        results.push({ title: mpMagnetName(link) || kw, link,
+          source: src.name });
+        if (results.length >= 30) break;
+      }
+    } catch (_) {}
+    if (results.length >= 30) break;
+  }
+  return { keyword: kw, sources: sources.map((e) => e.name), results };
+}
+function mpAddTask(data, now, { title, link, pan, from }) {
+  const key = mpLinkKey(link);
+  const dup = data.tasks.find((t) => mpLinkKey(t.link) === key &&
+    t.status !== 'failed');
+  if (dup) return { task: dup, dup: true };
+  const task = {
+    id: 't' + now() + Math.floor(Math.random() * 1e6),
+    title: mpCleanTitle(title) || mpMagnetName(link) || '未命名资源',
+    link, pan: MP_PANS.includes(pan) ? pan : 'auto',
+    status: 'pending', from: from || 'panel',
+    created_at: now(), updated_at: now(), note: '',
+  };
+  data.tasks.unshift(task);
+  return { task, dup: false };
+}
+async function mpCheckSub(env, fetchImpl, now, tgId, data, sub) {
+  const found = await mpSearch(env, fetchImpl, sub.keyword);
+  let added = 0;
+  for (const r of found.results) {
+    const key = mpLinkKey(r.link);
+    if (sub.seen.includes(key)) continue;
+    sub.seen.push(key);
+    const { dup } = mpAddTask(data, now,
+      { title: r.title, link: r.link, pan: sub.pan, from: 'subscribe' });
+    if (!dup) added += 1;
+  }
+  sub.seen = sub.seen.slice(-200);
+  sub.last_check = now();
+  sub.last_found = found.results.length;
+  if (added > 0) {
+    await tgApi(env, 'sendMessage', {
+      chat_id: tgId,
+      text: `🎬 自动化观影：订阅「${sub.keyword}」找到 ${added} 个新资源，` +
+        '已建离线任务，打开软件自动落网盘离线，刮削入库会通知到群里。',
+    }, fetchImpl).catch(() => null);
+  }
+  return added;
+}
+async function mpAction(env, fetchImpl, now, user, body) {
+  const tgId = user.id;
+  const data = await mpLoad(env, tgId);
+  const action = String(body.action || 'state');
+  if (action === 'state') {
+    return { ok: true, ...mpView(data),
+      sources: mpSearchSources(env).map((e) => e.name) };
+  }
+  if (action === 'search') {
+    const kw = mpCleanTitle(body.keyword);
+    if (!kw) return { ok: false, reason: 'empty_keyword' };
+    const r = await mpSearch(env, fetchImpl, kw);
+    return { ok: true, ...r,
+      hint: r.sources.length ? '' :
+        '云端还没配搜索源，不编结果：可先订阅这个词，或贴磁力直接建离线任务' };
+  }
+  if (action === 'subscribe') {
+    const kw = mpCleanTitle(body.keyword);
+    if (!kw) return { ok: false, reason: 'empty_keyword' };
+    if (data.subs.some((e) => e.keyword.toLowerCase() === kw.toLowerCase())) {
+      return { ok: true, dup: true, ...mpView(data) };
+    }
+    if (data.subs.length >= MP_MAX_SUBS) {
+      return { ok: false, reason: 'too_many_subs' };
+    }
+    const sub = { id: 's' + now() + Math.floor(Math.random() * 1e6),
+      keyword: kw, pan: MP_PANS.includes(body.pan) ? body.pan : 'auto',
+      seen: [], created_at: now(), last_check: 0, last_found: 0 };
+    data.subs.unshift(sub);
+    const added = await mpCheckSub(env, fetchImpl, now, tgId, data, sub);
+    if (!await mpSave(env, tgId, data)) {
+      return { ok: false, reason: 'quota_exceeded' };
+    }
+    return { ok: true, added, ...mpView(data) };
+  }
+  if (action === 'unsubscribe') {
+    data.subs = data.subs.filter((e) => e.id !== body.id);
+    await mpSave(env, tgId, data);
+    return { ok: true, ...mpView(data) };
+  }
+  if (action === 'check') {
+    let added = 0;
+    for (const sub of data.subs.slice(0, 10)) {
+      added += await mpCheckSub(env, fetchImpl, now, tgId, data, sub);
+    }
+    await mpSave(env, tgId, data);
+    return { ok: true, added, ...mpView(data) };
+  }
+  if (action === 'add_task') {
+    const link = mpCleanLink(body.link);
+    if (!link) return { ok: false, reason: 'bad_link' };
+    const { task, dup } = mpAddTask(data, now,
+      { title: body.title, link, pan: body.pan, from: 'panel' });
+    if (!await mpSave(env, tgId, data)) {
+      return { ok: false, reason: 'quota_exceeded' };
+    }
+    if (!dup) {
+      await tgApi(env, 'sendMessage', {
+        chat_id: tgId,
+        text: `🎬 自动化观影：已建离线任务「${task.title}」，` +
+          '打开软件自动落网盘离线。',
+      }, fetchImpl).catch(() => null);
+    }
+    return { ok: true, dup, task, ...mpView(data) };
+  }
+  if (action === 'delete_task') {
+    data.tasks = data.tasks.filter((e) => e.id !== body.id);
+    await mpSave(env, tgId, data);
+    return { ok: true, ...mpView(data) };
+  }
+  if (action === 'retry_task') {
+    const t = data.tasks.find((e) => e.id === body.id);
+    if (t) { t.status = 'pending'; t.note = ''; t.updated_at = now(); }
+    await mpSave(env, tgId, data);
+    return { ok: true, ...mpView(data) };
+  }
+  return { ok: false, reason: 'bad_action' };
+}
+// 壳侧：带绑定凭证拉待离线任务、回报状态。网盘凭证只在手机里，
+// 服务器只发任务收状态；done/failed 私发本人通知。
+async function mpTasksForShell(env, fetchImpl, now, body) {
+  if (!validDeviceId(body.device_id)) {
+    return { ok: false, reason: 'bad_credential' };
+  }
+  const payload = await verifyCredential(
+    env, body.credential, body.device_id, now);
+  if (!payload) return { ok: false, reason: 'bad_credential' };
+  const tgId = payload.tg_id;
+  const bound = await boundRecord(env, tgId);
+  if (!bound || bound.device_id !== body.device_id) {
+    return { ok: false, reason: 'unbound' };
+  }
+  const data = await mpLoad(env, tgId);
+  if (body.action === 'report') {
+    const t = data.tasks.find((e) => e.id === body.id);
+    if (!t) return { ok: false, reason: 'not_found' };
+    const st = ['submitted', 'done', 'failed'].includes(body.status)
+      ? body.status : '';
+    if (!st) return { ok: false, reason: 'bad_status' };
+    t.status = st;
+    t.note = String(body.note ?? '').slice(0, 200);
+    t.updated_at = now();
+    await mpSave(env, tgId, data);
+    if (st === 'done' || st === 'failed') {
+      await tgApi(env, 'sendMessage', {
+        chat_id: tgId,
+        text: st === 'done'
+          ? `✅ 自动化观影入库：「${t.title}」已落网盘，刮削后在软件里看。`
+          : `⚠ 自动化观影失败：「${t.title}」${t.note || '离线没成功'}，面板里可重试。`,
+      }, fetchImpl).catch(() => null);
+    }
+    return { ok: true, task: t };
+  }
+  return { ok: true,
+    tasks: data.tasks.filter((e) => e.status === 'pending') };
+}
+// CF cron 追更：wrangler [triggers] 定时触发，逐个有订阅的用户
+// 查新资源建任务+TG 通知。没配搜索源直接空跑不烧额度。
+export async function mpCron(env, fetchImpl = fetch,
+    now = () => Math.floor(Date.now() / 1000)) {
+  if (!mpSearchSources(env).length) return { checked: 0, added: 0 };
+  let idx = [];
+  try { idx = JSON.parse(await safeGet(env, 'mp:index') || '[]'); }
+  catch (_) {}
+  if (!Array.isArray(idx)) return { checked: 0, added: 0 };
+  let added = 0;
+  for (const tgId of idx.slice(0, 20)) {
+    const data = await mpLoad(env, tgId);
+    if (!data.subs.length) continue;
+    for (const sub of data.subs.slice(0, 10)) {
+      added += await mpCheckSub(env, fetchImpl, now, tgId, data, sub);
+    }
+    await mpSave(env, tgId, data);
+  }
+  return { checked: Math.min(idx.length, 20), added };
+}
+
 async function scrapeNotify(env, fetchImpl, now, body) {
   if (!validDeviceId(body.device_id)) {
     return { ok: false, reason: 'bad_credential' };
@@ -2625,6 +2916,9 @@ async function handleRequestInner(request, env, deps = {}) {
   if (url.pathname === '/api/scrape-notify') {
     return json(await scrapeNotify(env, fetchImpl, now, body));
   }
+  if (url.pathname === '/api/mp-tasks') {
+    return json(await mpTasksForShell(env, fetchImpl, now, body));
+  }
 
   if (url.pathname === '/bind/claim') {
     if (!validDeviceId(body.device_id)) return json({ error: 'device_id' }, 400);
@@ -2757,7 +3051,8 @@ async function handleRequestInner(request, env, deps = {}) {
   if (url.pathname === '/api/panel' || url.pathname === '/api/reg' ||
       url.pathname === '/api/checkin' || url.pathname === '/api/feedback' ||
       url.pathname === '/api/feedback-list' ||
-      url.pathname === '/api/task' || url.pathname === '/api/quiz') {
+      url.pathname === '/api/task' || url.pathname === '/api/quiz' ||
+      url.pathname === '/api/mp') {
     // 双机器人验签：面板从哪个机器人打开就按哪个 token 签，
     // 旧/新 token 逐个试，任一验通即认（伪造全路拒）。
     let user = null;
@@ -2792,6 +3087,14 @@ async function handleRequestInner(request, env, deps = {}) {
       });
       if (r.error) return json({ ok: false, reason: r.error });
       return json({ ok: true, left: r.left });
+    }
+    if (url.pathname === '/api/mp') {
+      // 云端自动化观影：initData 验签 + 查在鸿蒙群，免填服务器。
+      const member = await checkMember(env, user.id, fetchImpl,
+        { cachePositive: true });
+      if (!member.ok) return json({ ok: false, reason: 'lookup_failed' });
+      if (!member.inGroup) return json({ ok: false, reason: 'not_member' });
+      return json(await mpAction(env, fetchImpl, now, user, body));
     }
     if (url.pathname === '/api/task' || url.pathname === '/api/quiz') {
       const r = await panelAction(env, fetchImpl, now, user,
@@ -3257,6 +3560,12 @@ export default {
       waitUntil: ctx?.waitUntil ? ctx.waitUntil.bind(ctx) : null,
     });
   },
+  // CF cron：云端自动化观影订阅追更（wrangler [triggers]）。
+  scheduled(event, env, ctx) {
+    const run = mpCron(env).catch(() => null);
+    if (ctx?.waitUntil) ctx.waitUntil(run);
+    return run;
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -3490,9 +3799,9 @@ export const PANEL_HTML = `<!DOCTYPE html>
     background:linear-gradient(90deg,var(--accent-soft),var(--card),var(--accent-soft));
     box-shadow:0 8px 28px rgba(160,60,90,.25); }
   nav.tabs button { flex:1; padding:9px 0 7px; border:0; border-radius:999px;
-    background:transparent; color:var(--text); font-size:13px; line-height:1.35;
+    background:transparent; color:var(--text); font-size:12px; line-height:1.35;
     cursor:pointer; }
-  nav.tabs button .ic { display:block; font-size:21px; }
+  nav.tabs button .ic { display:block; font-size:19px; }
   nav.tabs button.on { background:var(--card); font-weight:800;
     color:var(--accent); box-shadow:0 3px 14px var(--line); }
 </style>
@@ -3617,6 +3926,40 @@ export const PANEL_HTML = `<!DOCTYPE html>
       </div>
     </div>
     <div class="card" id="site-list"><div class="muted">读取中…</div></div>
+  </section>
+  <section id="page-mp" class="hide">
+    <div class="card">
+      <div class="card-title">🎬 自动化观影</div>
+      <div class="muted">云端版：搜索、订阅、任务都在服务器，免填地址。下载落你已登录的网盘离线，刮削在软件里自动入库并通知到群里。</div>
+      <div class="search" style="margin-top:10px">
+        <span>🔍</span>
+        <input id="mp-q" placeholder="搜片名或番号…">
+      </div>
+      <div class="two-btns" style="margin-top:10px">
+        <button class="btn" onclick="mpSearch()">搜索资源</button>
+        <button class="btn soft" onclick="mpSubscribe()">订阅追更</button>
+      </div>
+      <div class="muted" id="mp-state" style="margin-top:8px">读取中…</div>
+      <div id="mp-results"></div>
+    </div>
+    <div class="card">
+      <div class="card-title">🧲 贴磁力建离线任务</div>
+      <textarea id="mp-link" rows="2" placeholder="粘贴磁力 / ED2K / 迅雷链接"></textarea>
+      <select id="mp-pan" class="text-in" style="margin-top:9px">
+        <option value="auto">自动选已登录网盘</option>
+        <option value="115">115 网盘离线</option>
+        <option value="pikpak">PikPak 离线</option>
+      </select>
+      <button class="btn" onclick="mpAddTask()">建任务，打开软件自动离线</button>
+    </div>
+    <div class="card">
+      <div class="card-title">📌 我的订阅<span class="right"><button class="btn small" onclick="mpCheck()">立即查新</button></span></div>
+      <div id="mp-subs"><div class="muted">读取中…</div></div>
+    </div>
+    <div class="card">
+      <div class="card-title">📥 离线任务</div>
+      <div id="mp-tasks"><div class="muted">读取中…</div></div>
+    </div>
   </section>
   <section id="page-dl" class="hide">
     <div class="card">
@@ -3804,6 +4147,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
 <nav class="tabs">
   <button id="tab-bind" class="on" onclick="show('bind')"><span class="ic">📺</span>订阅中心</button>
   <button id="tab-sites" onclick="show('sites')"><span class="ic">🏛</span>站点大厅</button>
+  <button id="tab-mp" onclick="show('mp')"><span class="ic">🎬</span>自动化观影</button>
   <button id="tab-dl" onclick="show('dl')"><span class="ic">📦</span>软件下载</button>
   <button id="tab-me" onclick="show('me')"><span class="ic">👤</span>个人中心</button>
 </nav>
@@ -3812,13 +4156,14 @@ export const PANEL_HTML = `<!DOCTYPE html>
   // 四页签照样能切（2026-12-14 主脚本一处转义语法错误整段没跑，
   // 页签点不动+自动检测卡死，教训）。
   function show(name) {
-    ['bind','sites','dl','me'].forEach(function (n) {
+    ['bind','sites','mp','dl','me'].forEach(function (n) {
       var p = document.getElementById('page-' + n);
       var t = document.getElementById('tab-' + n);
       if (p) p.classList.toggle('hide', n !== name);
       if (t) t.classList.toggle('on', n === name);
     });
     if (name === 'sites' && window.__onShowSites) window.__onShowSites();
+    if (name === 'mp' && window.__onShowMp) window.__onShowMp();
   }
 </script>
 <script>
@@ -4471,6 +4816,110 @@ export const PANEL_HTML = `<!DOCTYPE html>
     }
   }
   var checkingIn = false;
+
+  // 云端自动化观影（MoviePilot 改 CF 版）：搜索/订阅/任务走
+  // /api/mp，身份 initData，免填服务器。
+  var mpLoaded = false;
+  var MP_STATUS = { pending: '待离线', submitted: '离线中',
+    done: '已入库', failed: '失败' };
+  function mpPanName(p) {
+    return p === '115' ? '115网盘' : p === 'pikpak' ? 'PikPak' : '自动网盘';
+  }
+  function mpRender(d) {
+    if (!d || !d.ok) {
+      document.getElementById('mp-state').textContent =
+        d && d.reason === 'not_member' ? '先在鸿蒙群内才能用自动化观影'
+        : '读取失败，稍后再试';
+      return;
+    }
+    document.getElementById('mp-state').textContent =
+      '订阅 ' + d.subs.length + ' 个 · 任务 ' + d.tasks.length + ' 个'
+      + (d.sources && d.sources.length
+        ? ' · 搜索源 ' + d.sources.join('、') : ' · 搜索源待配置，可订阅或贴磁力');
+    document.getElementById('mp-subs').innerHTML = d.subs.length
+      ? d.subs.map(function (e) {
+          return '<div class="task-row"><div><div class="task-name">'
+            + esc(e.keyword) + '</div><div class="task-sub">'
+            + mpPanName(e.pan) + (e.last_check
+              ? ' · 上次查到 ' + e.last_found + ' 个' : ' · 还没查过')
+            + '</div></div><button class="task-state" data-id="' + e.id
+            + '" onclick="mpUnsub(this.dataset.id)">取消订阅</button></div>';
+        }).join('')
+      : '<div class="muted">还没订阅，搜片名点「订阅追更」，有新资源自动建离线任务并通知你。</div>';
+    document.getElementById('mp-tasks').innerHTML = d.tasks.length
+      ? d.tasks.map(function (e) {
+          var btn = e.status === 'failed'
+            ? '<button class="task-state" data-id="' + e.id
+              + '" onclick="mpRetry(this.dataset.id)">重试</button>'
+            : '<button class="task-state' + (e.status === 'done' ? ' done' : '')
+              + '" data-id="' + e.id + '" onclick="mpDelTask(this.dataset.id)">删除</button>';
+          return '<div class="task-row"><div style="min-width:0">'
+            + '<div class="task-name">' + esc(e.title) + '</div>'
+            + '<div class="task-sub">' + (MP_STATUS[e.status] || e.status)
+            + ' · ' + mpPanName(e.pan)
+            + (e.note ? ' · ' + esc(e.note) : '') + '</div></div>'
+            + btn + '</div>';
+        }).join('')
+      : '<div class="muted">还没任务，贴磁力或订阅追更自动建。</div>';
+  }
+  function mpPost(body) {
+    body.initData = initData;
+    return post('/api/mp', body).then(mpRender).catch(function () {
+      document.getElementById('mp-state').textContent = '网络失败，稍后再试';
+    });
+  }
+  window.__onShowMp = function () {
+    if (mpLoaded) return;
+    mpLoaded = true;
+    mpPost({ action: 'state' });
+  };
+  function mpSearch() {
+    var q = document.getElementById('mp-q').value.trim();
+    if (!q) return;
+    document.getElementById('mp-state').textContent = '搜索中…';
+    post('/api/mp', { initData: initData, action: 'search', keyword: q })
+      .then(function (d) {
+        var box = document.getElementById('mp-results');
+        if (!d || !d.ok) {
+          document.getElementById('mp-state').textContent = '搜索失败，稍后再试';
+          return;
+        }
+        document.getElementById('mp-state').textContent =
+          d.hint || ('找到 ' + d.results.length + ' 个资源');
+        box.innerHTML = d.results.map(function (e, i) {
+          return '<div class="task-row"><div style="min-width:0">'
+            + '<div class="task-name">' + esc(e.title) + '</div>'
+            + '<div class="task-sub">' + esc(e.source) + '</div></div>'
+            + '<button class="task-state" data-mp-link="'
+            + esc(e.link) + '" data-mp-title="' + esc(e.title)
+            + '" onclick="mpAddFromSearch(this)">离线</button></div>';
+        }).join('');
+      }).catch(function () {
+        document.getElementById('mp-state').textContent = '搜索失败，稍后再试';
+      });
+  }
+  function mpAddFromSearch(btn) {
+    mpPost({ action: 'add_task', title: btn.getAttribute('data-mp-title'),
+      link: btn.getAttribute('data-mp-link'),
+      pan: document.getElementById('mp-pan').value });
+  }
+  function mpSubscribe() {
+    var q = document.getElementById('mp-q').value.trim();
+    if (!q) return;
+    mpPost({ action: 'subscribe', keyword: q,
+      pan: document.getElementById('mp-pan').value });
+  }
+  function mpAddTask() {
+    var link = document.getElementById('mp-link').value.trim();
+    if (!link) return;
+    document.getElementById('mp-link').value = '';
+    mpPost({ action: 'add_task', link: link,
+      pan: document.getElementById('mp-pan').value });
+  }
+  function mpUnsub(id) { mpPost({ action: 'unsubscribe', id: id }); }
+  function mpCheck() { mpPost({ action: 'check' }); }
+  function mpDelTask(id) { mpPost({ action: 'delete_task', id: id }); }
+  function mpRetry(id) { mpPost({ action: 'retry_task', id: id }); }
   function doFeedback() {
     var ta = document.getElementById('fb-text');
     var ver = document.getElementById('fb-version');

@@ -26,6 +26,7 @@ export function buildEnv(env = process.env) {
     PANEL_URL: env.PANEL_URL,
     RELEASE_REPO: env.RELEASE_REPO,
     CHANNEL_URL: env.CHANNEL_URL,
+    MP_SEARCH_SOURCES: env.MP_SEARCH_SOURCES,
     SITES_JSON: env.SITES_JSON,
     SIGN_PROXY_URL: env.SIGN_PROXY_URL,
     INTERNAL_SECRET: env.INTERNAL_SECRET,

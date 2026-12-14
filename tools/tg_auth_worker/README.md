@@ -90,3 +90,24 @@ wrangler.toml；secrets 已在部署侧，改版不用重设）。
 拿不到密钥解清单），故本批不切；额度恢复、真机验通 claim 全链
 后再切：用 `encrypt_builtin.mjs` 把内置源清单加密成 `.bin` 随包，
 明文资产下线，壳侧 `TgGroupAuth.decryptBuiltinBlob` 已备齐。
+
+## 云端自动化观影（MoviePilot 改 CF 版，2026-12-14）
+
+原版 MoviePilot 是 Docker 长驻程序（qBittorrent 下载、本地转移/
+做种/辅种、Emby 刮削入库），CF Worker 跑不了这些，不假装能跑。
+改成能在 CF 部署运行的云端版，与鉴权同一 Worker、同一 KV：
+
+- 面板「自动化观影」页：搜索资源、订阅追更、贴磁力建离线任务、
+  订阅/任务管理，免填服务器（initData 验签+查鸿蒙群）。
+- `POST /api/mp` 搜索聚合/订阅/任务；搜索源由部署侧 env
+  `MP_SEARCH_SOURCES`（JSON `[{name,url}]`，url 里 `{q}` 换关键词）
+  配置，服务端抓取解析磁力链。没配源明示未配、不编结果。
+- CF cron（wrangler `[triggers]` 每 6 小时）查订阅新资源，
+  自动建离线任务并 TG 私发通知本人。
+- `POST /api/mp-tasks` 壳带绑定凭证拉待离线任务、回报状态；
+  下载落用户已登录的 115/PikPak 离线（网盘凭证只在手机里，
+  服务器不存），刮削走软件网盘刮削、入库通知发鸿蒙群（已通）。
+- 部署：`cd tools/tg_auth_worker && wrangler deploy`，KV 绑定
+  `TG_AUTH` 已在 wrangler.toml；CF 独立运行不要设 `PROXY_TO`
+  （设了请求代理去 Vercel、cron 与存储分叉）。Vercel 同步部署
+  只是兜底（同代码，cron 只在 CF 跑）。

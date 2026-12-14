@@ -1,7 +1,7 @@
 // Worker 逻辑单测：node --test worker.test.mjs（KV/TG/GitHub 全 mock）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { handleRequest, isInChat, verifyInitData, verifyInitDataDetailed } from './worker.js';
+import { handleRequest, isInChat, mpCron, PANEL_HTML, verifyInitData, verifyInitDataDetailed } from './worker.js';
 
 function makeKv() {
   const map = new Map();
@@ -1809,4 +1809,96 @@ test('刮削入库群通知：验凭证发群，批量汇总，伪造/未绑定�
   }), env, deps)).json();
   assert.equal(unbound.reason, 'unbound');
   assert.equal(sent.length, 0);
+});
+
+test('云端自动化观影：搜索聚合/订阅建任务/壳拉任务回报/cron 追更', async () => {
+  const { env, publicKey } = await makeEnv();
+  const pubJwk = await crypto.subtle.exportKey('jwk', publicKey);
+  env.CREDENTIAL_PUBLIC_KEYS_JWK = JSON.stringify([
+    { kty: 'EC', crv: 'P-256', x: pubJwk.x, y: pubJwk.y }]);
+  env.MP_SEARCH_SOURCES = JSON.stringify([
+    { name: '测试源', url: 'https://src.example/search?q={q}' }]);
+  const sent = [];
+  const now = () => 1_700_000_000;
+  const magnet = 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=%E6%B5%8B%E8%AF%95%E7%89%87';
+  const baseFetch = makeFetch({ sent });
+  const fetchImpl = async (url, init = {}) => {
+    if (String(url).startsWith('https://src.example/')) {
+      return { status: 200, text: async () =>
+        `<a href="${magnet.replace(/&/g, '&amp;')}">x</a>` };
+    }
+    return baseFetch(url, init);
+  };
+  const deps = { fetch: fetchImpl, now };
+  const initData = await makeInitData(env.BOT_TOKEN,
+    { id: 42, first_name: '甲' }, now());
+  const mp = async (body) => (await handleRequest(
+    req('/api/mp', { initData, ...body }), env, deps)).json();
+
+  // 面板有自动化观影页签且内联脚本可解析。
+  assert.match(PANEL_HTML, /自动化观影/);
+  assert.match(PANEL_HTML, /page-mp/);
+
+  // 搜索聚合解析磁力。
+  const found = await mp({ action: 'search', keyword: '测试片' });
+  assert.equal(found.ok, true);
+  assert.equal(found.results.length, 1);
+  assert.equal(found.results[0].title, '测试片');
+  assert.equal(found.results[0].source, '测试源');
+
+  // 订阅立即查新建任务 + TG 通知；重复订阅不重建。
+  const sub = await mp({ action: 'subscribe', keyword: '测试片', pan: '115' });
+  assert.equal(sub.ok, true);
+  assert.equal(sub.added, 1);
+  assert.equal(sub.tasks.length, 1);
+  assert.equal(sub.tasks[0].status, 'pending');
+  assert.equal(sub.tasks[0].pan, '115');
+  assert.ok(sent.some((x) => x.url.endsWith('/sendMessage') &&
+    x.payload.chat_id === 42 && /新资源/.test(x.payload.text)));
+  const dupSub = await mp({ action: 'subscribe', keyword: '测试片' });
+  assert.equal(dupSub.dup, true);
+  assert.equal(dupSub.tasks.length, 1);
+
+  // 贴磁力建任务去重；坏链接拒绝。
+  const bad = await mp({ action: 'add_task', link: 'http://x' });
+  assert.equal(bad.ok, true); // https/http 直链也收
+  const bad2 = await mp({ action: 'add_task', link: 'javascript:alert(1)' });
+  assert.equal(bad2.ok, false);
+  assert.equal(bad2.reason, 'bad_link');
+
+  // 壳拉待离线任务 + 回报入库通知本人。
+  const device = 'device-1234567890abcdef';
+  await env.TG_AUTH.put('reg:ABCDEFGHJK',
+    JSON.stringify({ tg_id: 42, exp: 1_700_000_600 }));
+  const claim = await (await handleRequest(req('/bind/claim',
+    { device_id: device, reg_id: 'ABCDEFGHJK' }), env, deps)).json();
+  const pull = await (await handleRequest(req('/api/mp-tasks',
+    { device_id: device, credential: claim.credential }), env, deps)).json();
+  assert.equal(pull.ok, true);
+  assert.ok(pull.tasks.length >= 1);
+  sent.length = 0;
+  const report = await (await handleRequest(req('/api/mp-tasks', {
+    device_id: device, credential: claim.credential,
+    action: 'report', id: pull.tasks[0].id, status: 'done',
+  }), env, deps)).json();
+  assert.equal(report.ok, true);
+  assert.equal(report.task.status, 'done');
+  assert.ok(sent.some((x) => /已落网盘/.test(x.payload.text || '')));
+  const forged = await (await handleRequest(req('/api/mp-tasks',
+    { device_id: device, credential: 'AAAA.BBBB' }), env, deps)).json();
+  assert.equal(forged.ok, false);
+
+  // cron 追更：已见资源不重复建任务。
+  const cron = await mpCron(env, fetchImpl, now);
+  assert.equal(cron.checked, 1);
+  assert.equal(cron.added, 0);
+
+  // 群外不能用。
+  const outDeps = { fetch: makeFetch({ memberStatus: 'left', sent: [] }), now };
+  const outInit = await makeInitData(env.BOT_TOKEN,
+    { id: 99, first_name: '乙' }, now());
+  const out = await (await handleRequest(req('/api/mp',
+    { initData: outInit, action: 'state' }), env, outDeps)).json();
+  assert.equal(out.ok, false);
+  assert.equal(out.reason, 'not_member');
 });

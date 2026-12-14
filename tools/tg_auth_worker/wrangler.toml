@@ -16,7 +16,15 @@ CHAT_ID = "-1004456248152"
 PANEL_URL = "https://hongmeng-tg-auth.vercel.app/panel"
 RELEASE_REPO = "hoyittvggfh45/wanyuan-tongguan"
 CHANNEL_URL = "https://t.me/+KcwQEM-7SqA0M2Rl"  # 鸿蒙群邀请链接，按钮面板「进鸿蒙群」直达
+# 云端自动化观影（MoviePilot 改 CF 版）搜索源，可选：
+# MP_SEARCH_SOURCES = '[{"name":"源名","url":"https://example.com/search?q={q}"}]'
+# 没配不编结果，订阅/贴磁力建任务照常用。CF 独立运行须不设
+# PROXY_TO（设了会把请求代理去 Vercel，cron 与 KV 存储分叉）。
 
 [[kv_namespaces]]
 binding = "TG_AUTH"
 id = "b147cbf896114b77bb9e3db03e4d8011"
+
+# 云端自动化观影订阅追更：每 6 小时查新资源建离线任务+TG 通知。
+[triggers]
+crons = ["17 */6 * * *"]
