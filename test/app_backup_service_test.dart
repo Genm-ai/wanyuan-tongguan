@@ -219,6 +219,32 @@ void main() {
     expect(prefs.getBool('player_autoplay'), isTrue);
   });
 
+  test('大文件往返不卡主线程路径，站点库 sqlite 本体不入包', () async {
+    await seedFile(
+      support.path,
+      'fxp_plugins/big/jars/big.jar',
+      List<int>.generate(4 * 1024 * 1024, (i) => i % 251),
+    );
+    await seedFile(support.path, 'site_library/site_library.db', [1, 2, 3]);
+    await seedFile(support.path, 'site_library/site_library.db-wal', [4]);
+    await seedFile(support.path, 'site_library/plugin_site_library.sql.gz', [
+      9,
+    ]);
+    final backup = await service().createBackup();
+    expect(backup.files, 2, reason: 'db/wal 可重建不入包，jar+sql.gz 入包');
+    await Directory(
+      p.join(support.path, 'fxp_plugins'),
+    ).delete(recursive: true);
+    final restored = await service().restoreBackup(backup.file);
+    expect(restored.files, 2);
+    expect(
+      await File(
+        p.join(support.path, 'fxp_plugins/big/jars/big.jar'),
+      ).length(),
+      4 * 1024 * 1024,
+    );
+  });
+
   test('不是本格式的 zip 直接拒绝', () async {
     final zipFile = File(p.join(root.path, 'other.zip'));
     final archive = Archive()

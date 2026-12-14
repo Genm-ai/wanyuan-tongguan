@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:archive/archive_io.dart';
 import 'package:hive_ce/hive.dart';
@@ -144,7 +145,7 @@ class AppBackupService {
   static const _supportToken = '{{APP_SUPPORT}}';
   static const _docsToken = '{{APP_DOCS}}';
 
-  String _portable(String value, Directory support, Directory docs) {
+  static String _portable(String value, Directory support, Directory docs) {
     var out = value;
     // 长路径先换，防 docs 是 support 前缀时换错。
     final pairs = [(support.path, _supportToken), (docs.path, _docsToken)]
@@ -155,9 +156,10 @@ class AppBackupService {
     return out;
   }
 
-  String _localize(String value, Directory support, Directory docs) => value
-      .replaceAll(_supportToken, support.path)
-      .replaceAll(_docsToken, docs.path);
+  static String _localize(String value, Directory support, Directory docs) =>
+      value
+          .replaceAll(_supportToken, support.path)
+          .replaceAll(_docsToken, docs.path);
 
   Future<Map<String, Box<dynamic>>> _openHiveBoxes() async {
     final injected = _hiveBoxes;
@@ -271,30 +273,29 @@ class AppBackupService {
 
     final name = 'hongmeng-backup-${_stamp(createdAt)}.zip';
     final target = await _backupTarget(name, docs);
-    final encoder = ZipFileEncoder()..create(target.path);
+    // 压缩打包放后台 isolate：archive 的 deflate 是同步 CPU 活，
+    // 在主线程压站点库/jar 会长时间卡死界面、被系统当无响应杀掉
+    // （12.125 真机点备份闪退定根）。level 1 快速压缩，jar/gz
+    // 本就压过，不为体积拖时间。
     try {
-      void addJson(String arcName, String text) {
-        final bytes = utf8.encode(text);
-        encoder.addArchiveFile(ArchiveFile(arcName, bytes.length, bytes));
-      }
-
-      addJson('manifest.json', jsonEncode(manifest));
-      addJson('prefs.json', jsonEncode(prefsJson));
-      for (final entry in hiveJson.entries) {
-        addJson('hive/${entry.key}.json', entry.value);
-      }
-      for (final item in files) {
-        final rewritten = await _rewrittenText(item.file, support, docs);
-        if (rewritten != null) {
-          encoder.addArchiveFile(
-            ArchiveFile(item.arcName, rewritten.length, rewritten),
-          );
-        } else {
-          await encoder.addFile(item.file, item.arcName);
-        }
-      }
-    } finally {
-      await encoder.close();
+      await Isolate.run(
+        () => _packZip(
+          targetPath: target.path,
+          jsonEntries: {
+            'manifest.json': jsonEncode(manifest),
+            'prefs.json': jsonEncode(prefsJson),
+            for (final e in hiveJson.entries) 'hive/${e.key}.json': e.value,
+          },
+          files: [
+            for (final item in files)
+              (path: item.file.path, arcName: item.arcName),
+          ],
+          supportPath: support.path,
+          docsPath: docs.path,
+        ),
+      );
+    } catch (error) {
+      throw FormatException('备份打包失败，请确认存储空间充足后重试（$error）');
     }
     return AppBackupResult(
       file: target,
@@ -321,7 +322,7 @@ class AppBackupService {
     }
   }
 
-  bool _isSkippedFile(String rel) {
+  static bool _isSkippedFile(String rel) {
     final normalized = rel.replaceAll('\\', '/');
     final base = p.basename(normalized);
     if (base.endsWith('.tmp') ||
@@ -332,6 +333,17 @@ class AppBackupService {
     }
     // 站点库代码缓存可按哈希重抽；海阔下载/分享不是规则本体。
     if (normalized.startsWith('site_library/code/')) return true;
+    // 站点库 sqlite 本体可由 sql.gz/随包资产重建，体积大且正被
+    // 打开着，入包既慢又可能拷到半写状态；只带 sql(.gz) 源。
+    if (normalized.startsWith('site_library/bundled_site_library/')) {
+      return true;
+    }
+    if (normalized.startsWith('site_library/') &&
+        (base == 'site_library.db' ||
+            base.startsWith('site_library.db-') ||
+            base == 'site_library.db.bak')) {
+      return true;
+    }
     if (normalized.startsWith('haikuo/fileSelect/')) return true;
     return false;
   }
@@ -350,21 +362,122 @@ class AppBackupService {
 
   /// 文本文件里的本机绝对路径换成占位符再入包（换机/重装路径
   /// 变了也能对上）；二进制（jar/db/sql.gz）原样流式入包。
-  Future<List<int>?> _rewrittenText(
+  static List<int>? _rewrittenTextSync(
     File file,
     Directory support,
     Directory docs,
-  ) async {
+  ) {
     if (!_textExtensions.contains(p.extension(file.path).toLowerCase())) {
       return null;
     }
-    if (await file.length() > 8 * 1024 * 1024) return null;
+    if (file.lengthSync() > 8 * 1024 * 1024) return null;
     try {
-      final text = await file.readAsString();
+      final text = file.readAsStringSync();
       final portable = _portable(text, support, docs);
       return portable == text ? null : utf8.encode(portable);
     } catch (_) {
       return null;
+    }
+  }
+
+  /// 后台 isolate 打包：同步压缩不占主线程。
+  static void _packZip({
+    required String targetPath,
+    required Map<String, String> jsonEntries,
+    required List<({String path, String arcName})> files,
+    required String supportPath,
+    required String docsPath,
+  }) {
+    final support = Directory(supportPath);
+    final docs = Directory(docsPath);
+    final encoder = ZipFileEncoder()..create(targetPath, level: 1);
+    try {
+      for (final entry in jsonEntries.entries) {
+        final bytes = utf8.encode(entry.value);
+        encoder.addArchiveFile(ArchiveFile(entry.key, bytes.length, bytes));
+      }
+      for (final item in files) {
+        final file = File(item.path);
+        if (!file.existsSync()) continue;
+        final rewritten = _rewrittenTextSync(file, support, docs);
+        if (rewritten != null) {
+          encoder.addArchiveFile(
+            ArchiveFile(item.arcName, rewritten.length, rewritten),
+          );
+        } else {
+          encoder.addFileSync(file, item.arcName);
+        }
+      }
+    } finally {
+      encoder.closeSync();
+    }
+  }
+
+  /// 后台 isolate 解包文件树，prefs/hive json 原文带回主线程。
+  static ({int files, String? prefsJson, Map<String, String> hiveJson})
+  _extractZip({
+    required String zipPath,
+    required String supportPath,
+    required String docsPath,
+    required List<String> supportDirs,
+    required List<String> docsDirs,
+  }) {
+    final support = Directory(supportPath);
+    final docs = Directory(docsPath);
+    final archive = ZipDecoder().decodeStream(InputFileStream(zipPath));
+    var restoredFiles = 0;
+    String? prefsJson;
+    final hiveJson = <String, String>{};
+    for (final entry in archive.files) {
+      if (!entry.isFile) continue;
+      final name = entry.name.replaceAll('\\', '/');
+      if (name == 'prefs.json') {
+        prefsJson = utf8.decode(entry.content);
+        continue;
+      }
+      if (name.startsWith('hive/') && name.endsWith('.json')) {
+        hiveJson[name.substring(5, name.length - 5)] = utf8.decode(
+          entry.content,
+        );
+        continue;
+      }
+      final (root, dirs) = switch (name) {
+        _ when name.startsWith('files/support/') => (support, supportDirs),
+        _ when name.startsWith('files/docs/') => (docs, docsDirs),
+        _ => (null, const <String>[]),
+      };
+      if (root == null) continue;
+      final rel = name.substring(name.indexOf('/', 6) + 1);
+      final segments = rel.split('/');
+      if (segments.any((s) => s.isEmpty || s == '.' || s == '..') ||
+          !dirs.contains(segments.first) ||
+          _isSkippedFile(rel)) {
+        continue;
+      }
+      final target = File(p.joinAll([root.path, ...segments]));
+      target.parent.createSync(recursive: true);
+      if (_textExtensions.contains(p.extension(rel).toLowerCase()) &&
+          entry.size <= 8 * 1024 * 1024) {
+        try {
+          final text = utf8.decode(entry.content);
+          target.writeAsStringSync(_localize(text, support, docs), flush: true);
+        } catch (_) {
+          _writeEntrySync(entry, target);
+        }
+      } else {
+        _writeEntrySync(entry, target);
+      }
+      restoredFiles++;
+    }
+    return (files: restoredFiles, prefsJson: prefsJson, hiveJson: hiveJson);
+  }
+
+  static void _writeEntrySync(ArchiveFile entry, File target) {
+    final out = OutputFileStream(target.path);
+    try {
+      entry.writeContent(out);
+    } finally {
+      out.closeSync();
     }
   }
 
@@ -403,54 +516,36 @@ class AppBackupService {
   /// 本机现有鉴权绑定原样保留。恢复后重载各存储当场生效。
   Future<AppBackupResult> restoreBackup(File file) async {
     final manifest = await readManifest(file);
-    final archive = await _decode(file);
     final support = await _supportDir();
     final docs = await _docsDir();
     final prefs = await _prefs();
 
-    // 1) 文件树：只许写回白名单目录，路径穿越一律拒。
-    var restoredFiles = 0;
-    for (final entry in archive.files) {
-      if (!entry.isFile) continue;
-      final name = entry.name.replaceAll('\\', '/');
-      final (root, dirs) = switch (name) {
-        _ when name.startsWith('files/support/') => (support, _supportDirs),
-        _ when name.startsWith('files/docs/') => (docs, _docsDirs),
-        _ => (null, const <String>[]),
-      };
-      if (root == null) continue;
-      final rel = name.substring(name.indexOf('/', 6) + 1);
-      final segments = rel.split('/');
-      if (segments.any((s) => s.isEmpty || s == '.' || s == '..') ||
-          !dirs.contains(segments.first) ||
-          _isSkippedFile(rel)) {
-        continue;
-      }
-      final target = File(p.joinAll([root.path, ...segments]));
-      await target.parent.create(recursive: true);
-      if (_textExtensions.contains(p.extension(rel).toLowerCase()) &&
-          entry.size <= 8 * 1024 * 1024) {
-        try {
-          final text = utf8.decode(entry.content);
-          await target.writeAsString(
-            _localize(text, support, docs),
-            flush: true,
-          );
-        } catch (_) {
-          await _writeEntry(entry, target);
-        }
-      } else {
-        await _writeEntry(entry, target);
-      }
-      restoredFiles++;
+    // 1) 文件树解包放后台 isolate（解压同步 CPU 活，主线程跑会
+    //    卡死被杀，12.125 恢复闪退同根）；只许写回白名单目录，
+    //    路径穿越一律拒。prefs/hive 的 json 原文带回主线程落账。
+    final ({int files, String? prefsJson, Map<String, String> hiveJson})
+    extracted;
+    try {
+      extracted = await Isolate.run(
+        () => _extractZip(
+          zipPath: file.path,
+          supportPath: support.path,
+          docsPath: docs.path,
+          supportDirs: _supportDirs,
+          docsDirs: _docsDirs,
+        ),
+      );
+    } catch (error) {
+      throw FormatException('备份解包失败，文件可能已损坏（$error）');
     }
+    final restoredFiles = extracted.files;
 
     // 2) prefs：凭证/鉴权键跳过（备份里塞了也不写），其余覆盖；
     //    备份没有的键不动（本机鉴权、账号凭证都在这一类）。
     var restoredPrefs = 0;
-    final prefsEntry = archive.findFile('prefs.json');
-    if (prefsEntry != null) {
-      final decoded = jsonDecode(utf8.decode(prefsEntry.content));
+    final prefsText = extracted.prefsJson;
+    if (prefsText != null) {
+      final decoded = jsonDecode(prefsText);
       if (decoded is Map) {
         for (final e in decoded.entries) {
           final key = '${e.key}';
@@ -482,13 +577,10 @@ class AppBackupService {
     // 3) Hive：整箱替换为备份状态（收藏/历史往返一致）。
     var restoredRecords = 0;
     final boxes = await _openHiveBoxes();
-    for (final entry in archive.files) {
-      final name = entry.name.replaceAll('\\', '/');
-      if (!name.startsWith('hive/') || !name.endsWith('.json')) continue;
-      final boxName = name.substring(5, name.length - 5);
-      final box = boxes[boxName];
-      if (box == null || !hiveBoxNames.contains(boxName)) continue;
-      final decoded = jsonDecode(utf8.decode(entry.content));
+    for (final entry in extracted.hiveJson.entries) {
+      final box = boxes[entry.key];
+      if (box == null || !hiveBoxNames.contains(entry.key)) continue;
+      final decoded = jsonDecode(entry.value);
       if (decoded is! Map) continue;
       await box.clear();
       await box.putAll({for (final e in decoded.entries) '${e.key}': e.value});
@@ -512,15 +604,6 @@ class AppBackupService {
       bytes: await file.length(),
       createdAt: manifest.createdAt,
     );
-  }
-
-  Future<void> _writeEntry(ArchiveFile entry, File target) async {
-    final out = OutputFileStream(target.path);
-    try {
-      entry.writeContent(out);
-    } finally {
-      await out.close();
-    }
   }
 
   Future<void> _reloadStores() async {
