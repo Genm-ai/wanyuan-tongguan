@@ -7,6 +7,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../actress/actress_javdb_image.dart';
 import '../actress/actress_models.dart' show canonicalAvCodeKey;
 import '../actress/javdb_api.dart';
 import 'mp_auto_offline.dart';
@@ -191,7 +192,7 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
             children: [
               // 左边分类栏（MP 网站版式）。
               SizedBox(
-                width: 104,
+                width: 76,
                 child: ListView(
                   key: const ValueKey('mp-auto-left-categories'),
                   children: [
@@ -199,9 +200,12 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                       ListTile(
                         key: ValueKey('mp-cat-$c'),
                         dense: true,
+                        contentPadding:
+                            const EdgeInsets.symmetric(horizontal: 8),
                         selected: _category == c,
-                        title: Text(c),
-                        trailing: Text('${countOf(c)}'),
+                        title: Text(c, style: const TextStyle(fontSize: 13)),
+                        trailing: Text('${countOf(c)}',
+                            style: const TextStyle(fontSize: 12)),
                         onTap: () => setState(() => _category = c),
                       ),
                   ],
@@ -241,41 +245,86 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                       ] else if (_discover.isEmpty)
                         const Text('暂无可订阅视频')
                       else
-                        for (final m in _discover)
-                          Card(
-                            margin: const EdgeInsets.only(bottom: 8),
-                            child: ListTile(
-                            key: ValueKey('mp-discover-${m.number}'),
-                            leading: m.poster.isEmpty
-                                ? const Icon(Icons.movie)
-                                : Image.network(m.poster, width: 44,
-                                    height: 60, fit: BoxFit.cover,
-                                    errorBuilder: (_, _, _) =>
-                                        const Icon(Icons.movie)),
-                            title: Text(
-                              m.title.isEmpty ? m.number : m.title,
-                              maxLines: 2, overflow: TextOverflow.ellipsis),
-                            subtitle: Text(
-                              '${m.number}'
-                              '${m.releaseDate.isEmpty ? '' : ' · ${m.releaseDate}'}'
-                              '${m.hasCnsub ? ' · 中字' : ''}'
-                              '${m.magnetsCount > 0 ? ' · 磁力${m.magnetsCount}条' : ' · 暂无磁力，订阅等磁力'}'),
-                            trailing: _store.isSubscribed(
-                                    'code:${canonicalAvCodeKey(m.number)}')
-                                ? const Text('已订阅')
-                                : FilledButton(
-                                    key: ValueKey('mp-subscribe-${m.number}'),
-                                    onPressed: () => _subscribeMovie(m),
-                                    child: const Text('订阅'),
-                                  ),
-                            // 点视频卡片即订阅番号：自动获取磁力、
-                            // 自动化离线（已订阅点卡不误关）。
-                            onTap: _store.isSubscribed(
-                                    'code:${canonicalAvCodeKey(m.number)}')
-                                ? null
-                                : () => _subscribeMovie(m),
-                            ),
+                        GridView.builder(
+                          shrinkWrap: true,
+                          physics: const NeverScrollableScrollPhysics(),
+                          gridDelegate:
+                              const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 2,
+                            crossAxisSpacing: 8,
+                            mainAxisSpacing: 8,
+                            childAspectRatio: 0.62,
                           ),
+                          itemCount: _discover.length,
+                          itemBuilder: (context, i) {
+                            final m = _discover[i];
+                            final subscribed = _store.isSubscribed(
+                                'code:${canonicalAvCodeKey(m.number)}');
+                            return Card(
+                              margin: EdgeInsets.zero,
+                              clipBehavior: Clip.antiAlias,
+                              child: InkWell(
+                                key: ValueKey('mp-discover-${m.number}'),
+                                onTap: subscribed
+                                    ? null
+                                    : () => _subscribeMovie(m),
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    Expanded(
+                                      child: m.poster.isEmpty
+                                          ? const Icon(Icons.movie, size: 40)
+                                          : ActressNetImage(url: m.poster),
+                                    ),
+                                    Padding(
+                                      padding: const EdgeInsets.all(8),
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            m.title.isEmpty
+                                                ? m.number
+                                                : m.title,
+                                            maxLines: 2,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                                fontSize: 13),
+                                          ),
+                                          const SizedBox(height: 4),
+                                          Text(
+                                            '${m.number}'
+                                            '${m.releaseDate.isEmpty ? '' : ' · ${m.releaseDate}'}'
+                                            '${m.hasCnsub ? ' · 中字' : ''}'
+                                            '${m.magnetsCount > 0 ? ' · 磁力${m.magnetsCount}条' : ' · 暂无磁力，订阅等磁力'}',
+                                            style: const TextStyle(
+                                                fontSize: 11),
+                                          ),
+                                          const SizedBox(height: 6),
+                                          SizedBox(
+                                            width: double.infinity,
+                                            child: subscribed
+                                                ? const Text('已订阅',
+                                                    textAlign:
+                                                        TextAlign.center)
+                                                : FilledButton(
+                                                    key: ValueKey(
+                                                        'mp-subscribe-${m.number}'),
+                                                    onPressed: () =>
+                                                        _subscribeMovie(m),
+                                                    child: const Text('订阅'),
+                                                  ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                        ),
                       if (_discover.isNotEmpty && _discoverHasMore)
                         Padding(
                           padding: const EdgeInsets.symmetric(vertical: 8),
@@ -331,10 +380,9 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                                   MpTaskStatus.failed =>
                                     Icons.error_outline,
                                 })
-                              : Image.network(t.cover, width: 44,
-                                  height: 60, fit: BoxFit.cover,
-                                  errorBuilder: (_, _, _) =>
-                                      const Icon(Icons.movie)),
+                              : SizedBox(
+                                  width: 44, height: 60,
+                                  child: ActressNetImage(url: t.cover)),
                           title: Text(t.title, maxLines: 1,
                               overflow: TextOverflow.ellipsis),
                           subtitle: Text(

@@ -22,6 +22,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../actress/actress_database.dart';
 import '../actress/actress_film_library.dart';
 import '../actress/actress_magnet_import.dart';
+import '../actress/actress_magnet_web_sources.dart';
 import '../actress/actress_models.dart' show canonicalAvCodeKey;
 import '../actress/javdb_api.dart';
 import '../auth/tg_group_auth.dart';
@@ -586,6 +587,7 @@ class MpAutoOfflineService {
   static final MpAutoOfflineService instance = MpAutoOfflineService._();
   Timer? _timer;
   bool _running = false;
+  bool _rerunQueued = false;
   String lastMessage = '';
 
   void startBackground() {
@@ -638,11 +640,27 @@ class MpAutoOfflineService {
         }
       } catch (_) {}
     }
+    if (out.isEmpty) {
+      // 磁力站兜底（2026-12-14 用户实报：卡片明示磁力2条
+      // 却等磁力4提交0）：JavDB 磁力接口要登录令牌、内置
+      // 账号已被封，直取/重搜都回空；接详情页同款在线磁力
+      // 站补位（LTXlib/JavPK/1wk 按番号现查），查到即提交。
+      try {
+        for (final hit in await MagnetWebClient().searchAll(code)) {
+          out.add(hit.link.url);
+        }
+      } catch (_) {}
+    }
     return out.toList();
   }
 
   Future<MpRunResult> runOnce() async {
-    if (_running) return const MpRunResult(message: '自动化离线正在跑');
+    if (_running) {
+      // 连点订阅多张卡：本轮快照没带上新订阅，排一轮补跑，
+      // 不许把后点的订阅吞掉等 30 分钟定时。
+      _rerunQueued = true;
+      return const MpRunResult(message: '自动化离线正在跑');
+    }
     _running = true;
     try {
       final store = MpAutoOfflineStore.instance;
@@ -795,6 +813,10 @@ class MpAutoOfflineService {
       return result;
     } finally {
       _running = false;
+      if (_rerunQueued) {
+        _rerunQueued = false;
+        unawaited(runOnce());
+      }
     }
   }
 
