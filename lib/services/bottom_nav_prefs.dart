@@ -274,6 +274,15 @@ const List<BottomNavGroup> kBottomNavGroups = <BottomNavGroup>[
   ),
 ];
 
+/// 页签所属分组（首页/我的不在组内返回 null）：进入哪个页签
+/// 底栏跟着变成那个组的页签，靠它判定跟随形态。
+BottomNavGroup? bottomNavGroupFor(String tabId) {
+  for (final group in kBottomNavGroups) {
+    if (group.contains(tabId)) return group;
+  }
+  return null;
+}
+
 /// 实验版返回选择页签可选序列：首页/我的 + 两组子页签全集
 /// （演员库/直播/书架默认隐藏也够得着，页内门禁照常）。
 const List<String> kHmysTabPickerIds = <String>[

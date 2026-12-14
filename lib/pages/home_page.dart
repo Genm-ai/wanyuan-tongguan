@@ -1059,7 +1059,18 @@ class _HomePageState extends ConsumerState<HomePage> {
   @override
   void didUpdateWidget(HomePage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.active && !oldWidget.active) _alignLockedZone();
+    if (widget.active && !oldWidget.active) {
+      _alignLockedZone();
+      // 顶部分类切换站点变化显示（2026-12-14 用户补令）：实验版
+      // 各分区页各持一份站选择，在别的分区页/影视页切了站点，
+      // 切回本区时重读站选择，顶部站点分类条与内容网格随新站
+      // 变化，不停在旧站。切分类本身由分类条 setState + 内容
+      // 网格按 站+分类 key 重建即时跟随。正式版无锁区页，零变化。
+      if (widget.lockedZoneLabel != null) {
+        unawaited(_loadFilmSite());
+        unawaited(_loadReadingZoneSelections());
+      }
+    }
   }
 
   @override

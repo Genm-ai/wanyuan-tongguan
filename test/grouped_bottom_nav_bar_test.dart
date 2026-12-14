@@ -14,57 +14,100 @@ void main() {
     expect(reading.label, '阅读');
     expect(reading.tabIds, containsAll(['novel', 'comic', 'listen']));
     expect(kHmysTabPickerIds, containsAll(['home', 'mine', 'actress']));
+    expect(bottomNavGroupFor('cloud')?.id, 'media');
+    expect(bottomNavGroupFor('novel')?.id, 'reading');
+    expect(bottomNavGroupFor('home'), isNull);
+    expect(bottomNavGroupFor('mine'), isNull);
   });
 
-  Widget host(ValueChanged<String> onSelect, {String selected = 'home'}) {
+  /// 模拟壳层：选中页签由外部持有，底栏回调切页。
+  Widget host({String initial = 'home', void Function(String)? onPicked}) {
     return MaterialApp(
-      home: Scaffold(
-        bottomNavigationBar: GroupedBottomNavBar(
-          selectedId: selected,
-          selectedColor: Colors.red,
-          unselectedColor: Colors.grey,
-          indicatorColor: Colors.red.withValues(alpha: 0.12),
-          onSelect: onSelect,
-        ),
-      ),
+      home: _Host(initial: initial, onPicked: onPicked),
     );
   }
 
-  testWidgets('底栏五槽：首页多媒体短剧阅读我的，中间短剧直达', (tester) async {
+  testWidgets('主底栏五槽：首页多媒体短剧阅读我的，中间短剧直达停主底栏', (tester) async {
     String? picked;
-    await tester.pumpWidget(host((id) => picked = id));
+    await tester.pumpWidget(host(onPicked: (id) => picked = id));
     for (final label in ['首页', '多媒体', '短剧', '阅读', '我的']) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
     await tester.tap(find.byKey(const Key('grouped_nav_drama_center')));
     await tester.pumpAndSettle();
     expect(picked, 'drama');
+    // 中间直达不停进多媒体组底栏，主底栏五槽不变。
+    expect(find.text('多媒体'), findsOneWidget);
+    expect(find.text('返回选择页签'), findsNothing);
   });
 
-  testWidgets('点多媒体展开子页签，选网盘回调', (tester) async {
+  testWidgets('进多媒体底栏跟着变：短剧点播演员库网盘，组内切页保持，返回回主底栏',
+      (tester) async {
     String? picked;
-    await tester.pumpWidget(host((id) => picked = id));
+    await tester.pumpWidget(host(onPicked: (id) => picked = id));
+    final barTopBefore = tester
+        .getTopLeft(find.byType(GroupedBottomNavBar))
+        .dy;
     await tester.tap(find.byKey(const Key('grouped_nav_group_media')));
     await tester.pumpAndSettle();
-    for (final label in ['短剧', '点播', '演员库', '网盘']) {
-      expect(find.text(label), findsWidgets, reason: label);
+    expect(picked, 'drama');
+    for (final label in ['返回选择页签', '短剧', '点播', '演员库', '网盘']) {
+      expect(find.text(label), findsOneWidget, reason: label);
     }
-    await tester.tap(find.byKey(const Key('grouped_nav_cell_cloud')));
+    expect(find.text('多媒体'), findsNothing);
+    expect(find.text('阅读'), findsNothing);
+    // 导航栏显示位置不变：同槽位同高度，只是页签内容变。
+    expect(
+      tester.getTopLeft(find.byType(GroupedBottomNavBar)).dy,
+      barTopBefore,
+    );
+    expect(tester.getSize(find.byType(GroupedBottomNavBar)).height, 64);
+
+    await tester.tap(find.byKey(const Key('grouped_nav_cloud')));
     await tester.pumpAndSettle();
+    expect(picked, 'cloud');
+    expect(find.text('返回选择页签'), findsOneWidget);
+    expect(find.text('网盘'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('grouped_nav_return')));
+    await tester.pumpAndSettle();
+    for (final label in ['首页', '多媒体', '阅读', '我的']) {
+      expect(find.text(label), findsOneWidget, reason: label);
+    }
+    // 返回只换底栏，当前页不动。
     expect(picked, 'cloud');
   });
 
-  testWidgets('点阅读展开小说漫画听书，选小说回调；当前组内选当前不回调', (tester) async {
+  testWidgets('进阅读底栏显小说漫画听书；已在组内点分组不跳页', (tester) async {
     String? picked;
-    await tester.pumpWidget(host((id) => picked = id, selected: 'novel'));
+    await tester.pumpWidget(
+      host(initial: 'novel', onPicked: (id) => picked = id),
+    );
     await tester.tap(find.byKey(const Key('grouped_nav_group_reading')));
     await tester.pumpAndSettle();
-    for (final label in ['小说', '漫画', '听书']) {
+    expect(picked, isNull);
+    for (final label in ['返回选择页签', '小说', '漫画', '听书']) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
-    await tester.tap(find.byKey(const Key('grouped_nav_cell_novel')));
+    await tester.tap(find.byKey(const Key('grouped_nav_listen')));
     await tester.pumpAndSettle();
-    expect(picked, isNull);
+    expect(picked, 'listen');
+    expect(find.text('返回选择页签'), findsOneWidget);
+  });
+
+  testWidgets('外部切到组内页签底栏跟随进组，切首页回主底栏', (tester) async {
+    final key = GlobalKey<_HostState>();
+    await tester.pumpWidget(
+      MaterialApp(home: _Host(key: key, initial: 'home')),
+    );
+    key.currentState!.select('comic');
+    await tester.pumpAndSettle();
+    expect(find.text('返回选择页签'), findsOneWidget);
+    expect(find.text('漫画'), findsOneWidget);
+    key.currentState!.select('home');
+    await tester.pumpAndSettle();
+    expect(find.text('多媒体'), findsOneWidget);
+    expect(find.text('返回选择页签'), findsNothing);
   });
 
   testWidgets('中间短剧大播放按钮：88dp，暂停显三角播放显双杠，点按回调', (tester) async {
@@ -95,4 +138,36 @@ void main() {
     await tester.tap(btn);
     expect(taps, 2);
   });
+}
+
+class _Host extends StatefulWidget {
+  const _Host({super.key, required this.initial, this.onPicked});
+
+  final String initial;
+  final void Function(String)? onPicked;
+
+  @override
+  State<_Host> createState() => _HostState();
+}
+
+class _HostState extends State<_Host> {
+  late String _selected = widget.initial;
+
+  void select(String id) => setState(() => _selected = id);
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      bottomNavigationBar: GroupedBottomNavBar(
+        selectedId: _selected,
+        selectedColor: Colors.red,
+        unselectedColor: Colors.grey,
+        indicatorColor: Colors.red.withValues(alpha: 0.12),
+        onSelect: (id) {
+          widget.onPicked?.call(id);
+          select(id);
+        },
+      ),
+    );
+  }
 }
