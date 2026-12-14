@@ -1,0 +1,135 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fqapp/cloud_drive/cloud_drive_types.dart';
+import 'package:fqapp/cloud_drive/mp_auto_offline.dart';
+
+void main() {
+  MpAutoOfflineEngine engine({
+    List<MpSubscription> subs = const [],
+    List<MpAutoTask> tasks = const [],
+    int total = 0,
+    List<String> providers = const ['pan115'],
+    List<MpCandidate> cands = const [],
+    bool submitOk = true,
+    String poll = 'done',
+    void Function(List<MpAutoTask>)? onSave,
+    void Function(MpAutoTask)? onIngest,
+  }) {
+    return MpAutoOfflineEngine(
+      loadState: () async =>
+          (subs: subs, tasks: tasks, submittedTotal: total),
+      saveState: (s, t, total2) async => onSave?.call(t),
+      loggedProviders: () async => providers,
+      candidatesFor: (_) async => cands,
+      submit: (_, _, _) async => submitOk,
+      pollDone: (_) async => poll,
+      cleanAds: (_) async => 2,
+      ingest: (t) async => onIngest?.call(t),
+    );
+  }
+
+  const sub = MpSubscription(
+    kind: MpSubKind.actress, key: 'actress:1', name: '女优甲', personId: 1,
+  );
+  const cand = (
+    code: 'SONE-351', title: '作品甲', actress: '女优甲', cover: '',
+    links: ['magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'],
+  );
+
+  test('订阅查新自动提交离线', () async {
+    List<MpAutoTask> saved = [];
+    final r = await engine(
+      subs: [sub], cands: [cand], onSave: (t) => saved = t,
+    ).runOnce();
+    expect(r.newTasks, 1);
+    expect(r.submitted, 1);
+    expect(saved.single.status, MpTaskStatus.offlining);
+    expect(saved.single.provider, 'pan115');
+  });
+
+  test('按番号去重已离线跳过', () async {
+    final r = await engine(
+      subs: [sub], cands: [cand],
+      tasks: const [
+        MpAutoTask(id: 'x', code: 'SONE-351', title: '旧',
+            status: MpTaskStatus.ingested),
+      ],
+    ).runOnce();
+    expect(r.newTasks, 0);
+  });
+
+  test('没登录网盘不跑明示', () async {
+    List<MpAutoTask> saved = [];
+    final r = await engine(
+      providers: const [],
+      tasks: const [MpAutoTask(id: 'x', code: 'A-1', title: 't', link: 'magnet:?xt=urn:btih:BBBB')],
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(r.submitted, 0);
+    expect(r.message, contains('未登录网盘'));
+    expect(saved.single.status, MpTaskStatus.waiting);
+  });
+
+  test('额度上限1500暂停提交', () async {
+    final r = await engine(
+      total: 1500, cands: [cand], subs: [sub],
+    ).runOnce();
+    expect(r.submitted, 0);
+  });
+
+  test('离线完成清广告刮削入库通知', () async {
+    MpAutoTask? ingested;
+    List<MpAutoTask> saved = [];
+    final r = await engine(
+      tasks: const [
+        MpAutoTask(id: 'x', code: 'SONE-351', title: 't',
+            status: MpTaskStatus.offlining, provider: 'pan115'),
+      ],
+      onSave: (t) => saved = t,
+      onIngest: (t) => ingested = t,
+    ).runOnce();
+    expect(r.ingested, 1);
+    expect(saved.single.status, MpTaskStatus.ingested);
+    expect(saved.single.adCleaned, 2);
+    expect(ingested?.code, 'SONE-351');
+  });
+
+  test('离线失败自动重试后落失败', () async {
+    List<MpAutoTask> saved = [];
+    await engine(
+      poll: 'failed',
+      tasks: const [
+        MpAutoTask(id: 'x', code: 'A-1', title: 't', retries: 3,
+            status: MpTaskStatus.offlining),
+      ],
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(saved.single.status, MpTaskStatus.failed);
+  });
+
+  test('广告垃圾判定只清广告不动正片', () {
+    CloudDriveFile f(String name, int size, [int? dur]) => CloudDriveFile(
+          id: name, name: name, isFolder: false,
+          kind: CloudFileKind.video, sizeBytes: size, durationSeconds: dur,
+        );
+    expect(mpIsAdGarbage(f('xuu62.com.mp4', 900 * 1024 * 1024)), isTrue);
+    expect(mpIsAdGarbage(f('广告.txt', 100)), isTrue);
+    expect(mpIsAdGarbage(f('game.apk', 100)), isTrue);
+    expect(mpIsAdGarbage(f('page.html', 100)), isTrue);
+    expect(mpIsAdGarbage(f('SONE-351.mp4', 50 * 1024 * 1024)), isTrue);
+    expect(
+        mpIsAdGarbage(f('SONE-351.mp4', 900 * 1024 * 1024, 20)), isTrue);
+    expect(
+        mpIsAdGarbage(f('SONE-351.mp4', 900 * 1024 * 1024, 3600)), isFalse);
+    expect(
+        mpIsAdGarbage(f('madoubt.com KAM-279.mp4', 900 * 1024 * 1024, 3600)),
+        isFalse);
+  });
+
+  test('迅雷链接解码', () {
+    // thunder:// + base64(AA + url + ZZ)
+    expect(
+      mpDecodeThunder('thunder://QUFodHRwczovL2V4YW1wbGUuY29tL2EubXA0Wlo='),
+      'https://example.com/a.mp4',
+    );
+  });
+}

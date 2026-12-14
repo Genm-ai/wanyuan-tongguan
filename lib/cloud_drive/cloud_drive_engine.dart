@@ -307,6 +307,44 @@ class CloudDriveEngine {
     );
   }
 
+  /// PikPak 离线任务列表（自动化离线轮询用）。
+  Future<List<PikPakOfflineTask>> pikPakOfflineTasks() async {
+    final provider = _provider('pikpak');
+    if (provider is! PikPakProvider) return const [];
+    return provider.offlineTasks(_httpClient, _credentials('pikpak'));
+  }
+
+  /// 指定网盘按关键词搜文件（自动化离线清广告用）。
+  Future<List<CloudDriveFile>> searchDriveFiles(
+    String providerId,
+    String keyword,
+  ) async {
+    final provider = _provider(providerId);
+    if (provider == null) return const [];
+    return provider.search(
+      _httpClient,
+      _credentials(providerId),
+      keyword,
+      provider.rootFolderId,
+    );
+  }
+
+  /// 删网盘文件（入回收站/垃圾箱口径，自动化离线清广告用；
+  /// 只删判定为广告垃圾的文件，正片不动）。
+  Future<void> deleteDriveFile(String providerId, CloudDriveFile file) async {
+    final provider = _provider(providerId);
+    if (provider == null || !provider.supportsDeleteFolder) {
+      throw AppFailure('该网盘不支持删除文件');
+    }
+    await provider.deleteFolder(
+      _httpClient,
+      _credentials(providerId),
+      file,
+      parentId: provider.rootFolderId,
+    );
+    _clearCatalogCaches(clearFileCache: true);
+  }
+
   /// 115 按关键词搜文件（根目录搜索即全盘范围）。
   Future<List<CloudDriveFile>> searchPan115Files(String keyword) async {
     final provider = _provider('pan115');

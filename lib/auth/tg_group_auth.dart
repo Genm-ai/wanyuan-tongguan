@@ -148,6 +148,42 @@ class TgGroupAuth {
     return res?['ok'] == true;
   }
 
+  /// 自动化观影云端任务（段德收磁力/面板/RSS/番号/同步）：
+  /// 带绑定凭证拉待执行任务，未绑定回空表。
+  Future<List<Map<String, dynamic>>> mpPendingTasks() async {
+    final res = await _mpPost({'action': 'pull'});
+    final tasks = res?['tasks'];
+    return [
+      if (tasks is List)
+        for (final t in tasks)
+          if (t is Map) Map<String, dynamic>.from(t),
+    ];
+  }
+
+  /// 回报云端任务状态（submitted/done/failed，服务端私发通知）。
+  Future<bool> mpTaskReport(String id, String status, String note) async {
+    final res = await _mpPost({
+      'action': 'report', 'id': id, 'status': status, 'note': note,
+    });
+    return res?['ok'] == true;
+  }
+
+  Future<Map<String, dynamic>?> _mpPost(Map<String, dynamic> body) async {
+    var credential = _credentialRaw;
+    if (credential == null || credential.isEmpty) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        credential = prefs.getString(_kCredential);
+      } catch (_) {}
+    }
+    if (credential == null || credential.isEmpty) return null;
+    return _post('/api/mp-tasks', {
+      'device_id': await deviceId(),
+      'credential': credential,
+      ...body,
+    }, continueReasons: const {'bad_credential', 'unbound'});
+  }
+
   Future<void> fetchLatestUpdate() async {
     if (debugPostOverride != null) return;
     for (final base in kTgAuthServerUrls) {

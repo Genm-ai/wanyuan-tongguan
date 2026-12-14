@@ -1,0 +1,784 @@
+/// MP 式自动化离线（2026-12-14 用户定版：照 MoviePilot
+/// 自动化逻辑，演员库磁力订阅自动化离线 + TG 通知入库；
+/// 段德收磁力建任务、壳拉任务落网盘；Telegram-115bot
+/// 功能全集口径）。
+///
+/// 链路：订阅女优/番号 → 后台查新磁力（库内磁力+增量层+
+/// JavDB 磁力站补）→ 自动提交已登录网盘离线（115 优先、
+/// PikPak 备选，额度上限 1500、按番号去重、已离线跳过）
+/// → 离线完成自动清广告垃圾 → 触发网盘刮削（智能分类+
+/// STRM 虚拟库既有链）→ TG 群入库通知（刮削通知链复用）。
+/// 段德/面板建的云端任务（磁力/ed2k/迅雷/FTP/HTTPS、番号
+/// 下载、RSS、目录同步）壳拉下来同路执行并回报状态。
+/// 没登录网盘不跑、任务留等待并明示原因。
+library;
+
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../actress/actress_database.dart';
+import '../actress/actress_film_library.dart';
+import '../actress/actress_magnet_import.dart';
+import '../actress/actress_models.dart' show canonicalAvCodeKey;
+import '../actress/javdb_api.dart';
+import '../auth/tg_group_auth.dart';
+import 'auto_offline.dart';
+import 'cloud_115_offline.dart';
+import 'cloud_drive_factory.dart';
+import 'cloud_drive_types.dart';
+import 'magnet_offline.dart';
+import 'pan_scrape_auto_queue.dart';
+import 'pan_scrape_tg_notify.dart';
+
+enum MpSubKind { actress, code }
+
+class MpSubscription {
+  const MpSubscription({
+    required this.kind,
+    required this.key,
+    required this.name,
+    this.personId = 0,
+    this.code = '',
+    this.enabled = true,
+    this.createdMs = 0,
+    this.lastCheckMs = 0,
+  });
+  final MpSubKind kind;
+  final String key;
+  final String name;
+  final int personId;
+  final String code;
+  final bool enabled;
+  final int createdMs;
+  final int lastCheckMs;
+  MpSubscription copyWith({bool? enabled, int? lastCheckMs}) => MpSubscription(
+    kind: kind, key: key, name: name, personId: personId, code: code,
+    enabled: enabled ?? this.enabled, createdMs: createdMs,
+    lastCheckMs: lastCheckMs ?? this.lastCheckMs,
+  );
+  Map<String, dynamic> toJson() => {
+    'kind': kind.name, 'key': key, 'name': name, 'personId': personId,
+    'code': code, 'enabled': enabled, 'createdMs': createdMs,
+    'lastCheckMs': lastCheckMs,
+  };
+  factory MpSubscription.fromJson(Map<String, dynamic> j) => MpSubscription(
+    kind: j['kind'] == 'code' ? MpSubKind.code : MpSubKind.actress,
+    key: '${j['key'] ?? ''}', name: '${j['name'] ?? ''}',
+    personId: (j['personId'] as num?)?.toInt() ?? 0,
+    code: '${j['code'] ?? ''}', enabled: j['enabled'] != false,
+    createdMs: (j['createdMs'] as num?)?.toInt() ?? 0,
+    lastCheckMs: (j['lastCheckMs'] as num?)?.toInt() ?? 0,
+  );
+}
+
+enum MpTaskStatus { waiting, offlining, ingested, failed }
+
+extension MpTaskStatusLabel on MpTaskStatus {
+  String get label => switch (this) {
+    MpTaskStatus.waiting => '等待',
+    MpTaskStatus.offlining => '离线中',
+    MpTaskStatus.ingested => '已入库',
+    MpTaskStatus.failed => '失败',
+  };
+}
+
+class MpAutoTask {
+  const MpAutoTask({
+    required this.id,
+    required this.code,
+    required this.title,
+    this.actress = '',
+    this.cover = '',
+    this.link = '',
+    this.provider = '',
+    this.status = MpTaskStatus.waiting,
+    this.message = '',
+    this.retries = 0,
+    this.source = 'subscribe',
+    this.cloudId = '',
+    this.updatedMs = 0,
+    this.adCleaned = 0,
+  });
+  final String id;
+  final String code;
+  final String title;
+  final String actress;
+  final String cover;
+  final String link;
+  final String provider;
+  final MpTaskStatus status;
+  final String message;
+  final int retries;
+  final String source;
+  final String cloudId;
+  final int updatedMs;
+  final int adCleaned;
+  String get codeKey => canonicalAvCodeKey(code);
+  MpAutoTask copyWith({
+    String? link, String? provider, MpTaskStatus? status, String? message,
+    int? retries, int? updatedMs, int? adCleaned,
+  }) => MpAutoTask(
+    id: id, code: code, title: title, actress: actress, cover: cover,
+    link: link ?? this.link, provider: provider ?? this.provider,
+    status: status ?? this.status, message: message ?? this.message,
+    retries: retries ?? this.retries, source: source, cloudId: cloudId,
+    updatedMs: updatedMs ?? this.updatedMs,
+    adCleaned: adCleaned ?? this.adCleaned,
+  );
+  Map<String, dynamic> toJson() => {
+    'id': id, 'code': code, 'title': title, 'actress': actress,
+    'cover': cover, 'link': link, 'provider': provider,
+    'status': status.name, 'message': message, 'retries': retries,
+    'source': source, 'cloudId': cloudId, 'updatedMs': updatedMs,
+    'adCleaned': adCleaned,
+  };
+  factory MpAutoTask.fromJson(Map<String, dynamic> j) => MpAutoTask(
+    id: '${j['id'] ?? ''}', code: '${j['code'] ?? ''}',
+    title: '${j['title'] ?? ''}', actress: '${j['actress'] ?? ''}',
+    cover: '${j['cover'] ?? ''}', link: '${j['link'] ?? ''}',
+    provider: '${j['provider'] ?? ''}',
+    status: MpTaskStatus.values.firstWhere(
+      (e) => e.name == j['status'], orElse: () => MpTaskStatus.waiting),
+    message: '${j['message'] ?? ''}',
+    retries: (j['retries'] as num?)?.toInt() ?? 0,
+    source: '${j['source'] ?? 'subscribe'}',
+    cloudId: '${j['cloudId'] ?? ''}',
+    updatedMs: (j['updatedMs'] as num?)?.toInt() ?? 0,
+    adCleaned: (j['adCleaned'] as num?)?.toInt() ?? 0,
+  );
+}
+
+/// 候选作品（订阅查新产出）。
+typedef MpCandidate = ({
+  String code, String title, String actress, String cover,
+  List<String> links,
+});
+
+/// 广告垃圾判定（用户口径）：uu 网址类 mp4（域名文件名/
+/// 品牌域名）、txt/html/apk/exe、mp4<80M 或 ≤30 秒。
+/// 只清广告不动正片：带真番号的正片名不因域名前缀判。
+bool mpIsAdGarbage(CloudDriveFile file) {
+  if (file.isFolder) return false;
+  final ext = fileExtension(file.name);
+  if (panAutoAdExtensions.contains(ext)) return true;
+  if (panFileIsSmallOrShortMp4Ad(file)) return true;
+  if (panNameIsAdDomainFile(file.name)) return true;
+  if (panNameHasAdBrandDomain(file.name)) return true;
+  if (panNameHasAdKeyword(file.name) && ext == 'mp4' &&
+      file.sizeBytes > 0 && file.sizeBytes < panSmallMp4AdMaxBytes) {
+    return true;
+  }
+  return false;
+}
+
+/// 迅雷链接解码：thunder://base64(AA+url+ZZ) → 原 url。
+String mpDecodeThunder(String link) {
+  final t = link.trim();
+  if (!t.toLowerCase().startsWith('thunder://')) return t;
+  try {
+    var b64 = t.substring('thunder://'.length);
+    b64 = b64.padRight((b64.length + 3) ~/ 4 * 4, '=');
+    var decoded = utf8.decode(base64.decode(b64));
+    if (decoded.startsWith('AA')) decoded = decoded.substring(2);
+    if (decoded.endsWith('ZZ')) {
+      decoded = decoded.substring(0, decoded.length - 2);
+    }
+    return decoded.trim();
+  } catch (_) {
+    return t;
+  }
+}
+
+class MpRunResult {
+  const MpRunResult({
+    this.newTasks = 0, this.submitted = 0, this.ingested = 0,
+    this.failed = 0, this.message = '',
+  });
+  final int newTasks;
+  final int submitted;
+  final int ingested;
+  final int failed;
+  final String message;
+}
+
+/// 自动化离线编排器：依赖全注入（生产见 [MpAutoOfflineService]，
+/// 测试注入假件）。
+class MpAutoOfflineEngine {
+  MpAutoOfflineEngine({
+    required this.loadState,
+    required this.saveState,
+    required this.loggedProviders,
+    required this.candidatesFor,
+    required this.submit,
+    required this.pollDone,
+    required this.cleanAds,
+    required this.ingest,
+    this.wasSubmitted,
+    this.markSubmitted,
+    this.quotaCap = 1500,
+    this.maxRetries = 3,
+    DateTime Function()? now,
+  }) : _now = now ?? DateTime.now;
+
+  final Future<({List<MpSubscription> subs, List<MpAutoTask> tasks, int submittedTotal})>
+  Function() loadState;
+  final Future<void> Function(
+    List<MpSubscription> subs, List<MpAutoTask> tasks, int submittedTotal)
+  saveState;
+
+  /// 已登录网盘 id 列表（pan115 在前优先）。
+  final Future<List<String>> Function() loggedProviders;
+  final Future<List<MpCandidate>> Function(MpSubscription sub) candidatesFor;
+
+  /// 提交离线：回 true 成功，抛错/回 false 失败。
+  final Future<bool> Function(String provider, String link, String title)
+  submit;
+
+  /// 轮询离线任务：done/failed/running/unknown。
+  final Future<String> Function(MpAutoTask task) pollDone;
+
+  /// 离线完成清广告：回清掉条数。
+  final Future<int> Function(MpAutoTask task) cleanAds;
+
+  /// 刮削入库+TG 群通知。
+  final Future<void> Function(MpAutoTask task) ingest;
+  final Future<bool> Function(String fingerprint)? wasSubmitted;
+  final Future<void> Function(String fingerprint)? markSubmitted;
+
+  /// 离线额度上限（用户口径 1500）：累计提交达上限不再交新。
+  final int quotaCap;
+  final int maxRetries;
+  final DateTime Function() _now;
+
+  Future<MpRunResult> runOnce({List<MpAutoTask> extraTasks = const []}) async {
+    final state = await loadState();
+    var subs = [...state.subs];
+    var tasks = [...state.tasks];
+    var submittedTotal = state.submittedTotal;
+    var newTasks = 0, submitted = 0, ingested = 0, failed = 0;
+
+    // 云端任务（段德/面板/RSS/同步）并入本地账本去重。
+    for (final t in extraTasks) {
+      if (tasks.any((e) => e.id == t.id)) continue;
+      tasks.insert(0, t);
+      newTasks++;
+    }
+
+    final providers = await loggedProviders();
+    if (providers.isEmpty) {
+      const msg = '未登录网盘（115/PikPak），自动化离线不跑，登录后自动继续';
+      tasks = [
+        for (final t in tasks)
+          t.status == MpTaskStatus.waiting
+              ? t.copyWith(message: msg, updatedMs: _now().millisecondsSinceEpoch)
+              : t,
+      ];
+      await saveState(subs, tasks, submittedTotal);
+      return MpRunResult(newTasks: newTasks, message: msg);
+    }
+
+    // 订阅查新：按番号去重，已有任务/已离线跳过。
+    final knownCodes = {
+      for (final t in tasks)
+        if (t.codeKey.isNotEmpty) t.codeKey,
+    };
+    for (var i = 0; i < subs.length; i++) {
+      final sub = subs[i];
+      if (!sub.enabled) continue;
+      List<MpCandidate> cands;
+      try {
+        cands = await candidatesFor(sub);
+      } catch (_) {
+        cands = const [];
+      }
+      subs[i] = sub.copyWith(lastCheckMs: _now().millisecondsSinceEpoch);
+      for (final c in cands) {
+        final key = canonicalAvCodeKey(c.code);
+        if (key.isEmpty || knownCodes.contains(key)) continue;
+        final best = pickBestOfflineLink([
+          for (final l in c.links) (name: c.title, url: mpDecodeThunder(l)),
+        ]);
+        if (best == null) continue;
+        if (wasSubmitted != null &&
+            await wasSubmitted!(offlineLinkFingerprint(best.url))) {
+          knownCodes.add(key);
+          continue;
+        }
+        knownCodes.add(key);
+        tasks.insert(0, MpAutoTask(
+          id: 'mp_${key}_${_now().millisecondsSinceEpoch}',
+          code: c.code, title: c.title.isEmpty ? c.code : c.title,
+          actress: c.actress, cover: c.cover, link: best.url,
+          updatedMs: _now().millisecondsSinceEpoch,
+        ));
+        newTasks++;
+      }
+    }
+
+    // 轮询离线中：完成→清广告→刮削入库通知；失败→重试/落失败。
+    for (var i = 0; i < tasks.length; i++) {
+      var t = tasks[i];
+      if (t.status != MpTaskStatus.offlining) continue;
+      String poll;
+      try {
+        poll = await pollDone(t);
+      } catch (_) {
+        poll = 'unknown';
+      }
+      if (poll == 'done') {
+        var cleaned = 0;
+        try {
+          cleaned = await cleanAds(t);
+        } catch (_) {}
+        t = t.copyWith(
+          status: MpTaskStatus.ingested, adCleaned: cleaned,
+          message: cleaned > 0 ? '已入库，清广告 $cleaned 个' : '已入库',
+          updatedMs: _now().millisecondsSinceEpoch,
+        );
+        tasks[i] = t;
+        ingested++;
+        try {
+          await ingest(t);
+        } catch (_) {}
+      } else if (poll == 'failed') {
+        if (t.retries < maxRetries) {
+          tasks[i] = t.copyWith(
+            status: MpTaskStatus.waiting, retries: t.retries + 1,
+            message: '离线失败，自动重试 ${t.retries + 1}/$maxRetries',
+            updatedMs: _now().millisecondsSinceEpoch,
+          );
+        } else {
+          tasks[i] = t.copyWith(
+            status: MpTaskStatus.failed, message: '离线失败，可手动重试',
+            updatedMs: _now().millisecondsSinceEpoch,
+          );
+          failed++;
+        }
+      }
+    }
+
+    // 提交等待任务（额度内、顺序交不并行轰）。
+    for (var i = 0; i < tasks.length; i++) {
+      var t = tasks[i];
+      if (t.status != MpTaskStatus.waiting) continue;
+      if (submittedTotal >= quotaCap) {
+        tasks[i] = t.copyWith(
+          message: '离线额度已达上限 $quotaCap，暂停提交',
+          updatedMs: _now().millisecondsSinceEpoch,
+        );
+        continue;
+      }
+      if (t.link.isEmpty) continue; // 番号/同步任务由生产层先补链
+      final provider = providers.first;
+      bool ok;
+      try {
+        ok = await submit(provider, mpDecodeThunder(t.link), t.title);
+      } catch (e) {
+        ok = false;
+        t = t.copyWith(message: MagnetOfflineSubmitter.failureMessageOf(e));
+      }
+      if (ok) {
+        submittedTotal++;
+        submitted++;
+        if (markSubmitted != null) {
+          await markSubmitted!(offlineLinkFingerprint(t.link));
+        }
+        tasks[i] = t.copyWith(
+          provider: provider, status: MpTaskStatus.offlining,
+          message: '已提交${provider == 'pan115' ? '115' : 'PikPak'}离线',
+          updatedMs: _now().millisecondsSinceEpoch,
+        );
+      } else if (t.retries < maxRetries) {
+        tasks[i] = t.copyWith(
+          retries: t.retries + 1,
+          message: t.message.isEmpty
+              ? '提交失败，自动重试 ${t.retries + 1}/$maxRetries'
+              : t.message,
+          updatedMs: _now().millisecondsSinceEpoch,
+        );
+        // 本轮失败不立刻重交同一条，下一轮再试。
+        tasks[i] = tasks[i].copyWith(status: MpTaskStatus.waiting);
+      } else {
+        tasks[i] = t.copyWith(
+          status: MpTaskStatus.failed,
+          message: t.message.isEmpty ? '提交失败，可手动重试' : t.message,
+          updatedMs: _now().millisecondsSinceEpoch,
+        );
+        failed++;
+      }
+    }
+
+    await saveState(subs, tasks, submittedTotal);
+    return MpRunResult(
+      newTasks: newTasks, submitted: submitted, ingested: ingested,
+      failed: failed,
+      message: '新任务 $newTasks · 提交 $submitted · 入库 $ingested',
+    );
+  }
+}
+
+/// 本地账本（SharedPreferences）：订阅+任务+累计提交数。
+class MpAutoOfflineStore extends ChangeNotifier {
+  MpAutoOfflineStore({Future<SharedPreferences> Function()? prefsLoader})
+    : _prefsLoader = prefsLoader ?? SharedPreferences.getInstance;
+  static final MpAutoOfflineStore instance = MpAutoOfflineStore();
+  static const _kSubs = 'mp_auto_subs_v1';
+  static const _kTasks = 'mp_auto_tasks_v1';
+  static const _kSubmitted = 'mp_auto_submitted_total_v1';
+  final Future<SharedPreferences> Function() _prefsLoader;
+  List<MpSubscription> subs = [];
+  List<MpAutoTask> tasks = [];
+  int submittedTotal = 0;
+  bool _loaded = false;
+
+  Future<void> ensureLoaded() async {
+    if (_loaded) return;
+    _loaded = true;
+    try {
+      final prefs = await _prefsLoader();
+      final rawSubs = prefs.getString(_kSubs);
+      if (rawSubs != null) {
+        subs = [
+          for (final e in jsonDecode(rawSubs) as List)
+            MpSubscription.fromJson(Map<String, dynamic>.from(e as Map)),
+        ];
+      }
+      final rawTasks = prefs.getString(_kTasks);
+      if (rawTasks != null) {
+        tasks = [
+          for (final e in jsonDecode(rawTasks) as List)
+            MpAutoTask.fromJson(Map<String, dynamic>.from(e as Map)),
+        ];
+      }
+      submittedTotal = prefs.getInt(_kSubmitted) ?? 0;
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  Future<void> save() async {
+    try {
+      final prefs = await _prefsLoader();
+      await prefs.setString(
+        _kSubs, jsonEncode([for (final s in subs) s.toJson()]));
+      await prefs.setString(_kTasks,
+          jsonEncode([for (final t in tasks.take(500)) t.toJson()]));
+      await prefs.setInt(_kSubmitted, submittedTotal);
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  bool isSubscribed(String key) =>
+      subs.any((s) => s.key == key && s.enabled);
+
+  Future<void> toggleActress({
+    required int personId, required String name,
+  }) async {
+    await ensureLoaded();
+    final key = 'actress:$personId';
+    final i = subs.indexWhere((s) => s.key == key);
+    if (i >= 0) {
+      subs[i] = subs[i].copyWith(enabled: !subs[i].enabled);
+    } else {
+      subs.insert(0, MpSubscription(
+        kind: MpSubKind.actress, key: key, name: name, personId: personId,
+        createdMs: DateTime.now().millisecondsSinceEpoch,
+      ));
+    }
+    await save();
+  }
+
+  Future<void> toggleCode(String code, {String title = ''}) async {
+    await ensureLoaded();
+    final key = 'code:${canonicalAvCodeKey(code)}';
+    final i = subs.indexWhere((s) => s.key == key);
+    if (i >= 0) {
+      subs[i] = subs[i].copyWith(enabled: !subs[i].enabled);
+    } else {
+      subs.insert(0, MpSubscription(
+        kind: MpSubKind.code, key: key,
+        name: title.isEmpty ? code : title, code: code,
+        createdMs: DateTime.now().millisecondsSinceEpoch,
+      ));
+    }
+    await save();
+  }
+
+  Future<void> retryTask(String id) async {
+    await ensureLoaded();
+    tasks = [
+      for (final t in tasks)
+        t.id == id
+            ? t.copyWith(
+                status: MpTaskStatus.waiting, retries: 0, message: '等待重试')
+            : t,
+    ];
+    await save();
+  }
+}
+
+/// 生产服务：接引擎/演员库/刮削/云端任务，后台定时跑。
+class MpAutoOfflineService {
+  MpAutoOfflineService._();
+  static final MpAutoOfflineService instance = MpAutoOfflineService._();
+  Timer? _timer;
+  bool _running = false;
+  String lastMessage = '';
+
+  void startBackground() {
+    _timer ??= Timer.periodic(
+      const Duration(minutes: 30), (_) => unawaited(runOnce()));
+    unawaited(runOnce());
+  }
+
+  Future<List<String>> _magnetsForCode(String code) async {
+    final out = <String>{};
+    try {
+      out.addAll(await MagnetImportStore.instance.magnetUrlsForCode(code));
+    } catch (_) {}
+    try {
+      final service = FilmLibraryService(
+        database: SqfliteActressDatabase.instance);
+      for (final e in await service.entriesForCode(code)) {
+        for (final m in RegExp(r'magnet:\?[^\s$#]+')
+            .allMatches(e.vodPlayUrl)) {
+          out.add(m.group(0)!);
+        }
+      }
+    } catch (_) {}
+    if (out.isEmpty) {
+      // 磁力站补：JavDB 按番号搜作品取磁力（拿不到不编）。
+      try {
+        final client = JavdbApiClient();
+        final movies = await client.searchMovies(code);
+        for (final movie in movies) {
+          if (canonicalAvCodeKey(movie.number) !=
+              canonicalAvCodeKey(code)) {
+            continue;
+          }
+          for (final m in await client.movieMagnets(movie.id)) {
+            out.add(m.url);
+          }
+          break;
+        }
+      } catch (_) {}
+    }
+    return out.toList();
+  }
+
+  Future<MpRunResult> runOnce() async {
+    if (_running) return const MpRunResult(message: '自动化离线正在跑');
+    _running = true;
+    try {
+      final store = MpAutoOfflineStore.instance;
+      await store.ensureLoaded();
+      // 云端任务（段德收磁力/面板/RSS/番号/同步）拉下来并入。
+      final extra = await _pullCloudTasks();
+      final engine = MpAutoOfflineEngine(
+        loadState: () async => (
+          subs: store.subs, tasks: store.tasks,
+          submittedTotal: store.submittedTotal,
+        ),
+        saveState: (subs, tasks, total) async {
+          store.subs = subs;
+          store.tasks = tasks;
+          store.submittedTotal = total;
+          await store.save();
+        },
+        loggedProviders: () async {
+          final e = await CloudDriveFactory.engine();
+          return [
+            if (e.pan115LoggedIn) 'pan115',
+            if (e.pikPakLoggedIn) 'pikpak',
+          ];
+        },
+        candidatesFor: (sub) async {
+          if (sub.kind == MpSubKind.code) {
+            final links = await _magnetsForCode(sub.code);
+            return links.isEmpty
+                ? const []
+                : [(code: sub.code, title: sub.name, actress: '',
+                    cover: '', links: links)];
+          }
+          final works = await SqfliteActressDatabase.instance
+              .worksForPerson(sub.personId, offset: 0, limit: 60);
+          final out = <MpCandidate>[];
+          for (final w in works) {
+            final code = w.codeDisplay.isNotEmpty ? w.codeDisplay : w.codeKey;
+            if (code.isEmpty) continue;
+            if (store.tasks.any(
+                (t) => t.codeKey == canonicalAvCodeKey(code))) {
+              continue;
+            }
+            final links = await _magnetsForCode(code);
+            if (links.isEmpty) continue;
+            out.add((code: code, title: w.displayTitle, actress: sub.name,
+                cover: w.coverUrl, links: links));
+          }
+          return out;
+        },
+        submit: (provider, link, title) async {
+          final e = await CloudDriveFactory.engine();
+          if (provider == 'pan115') {
+            final client = e.pan115OfflineClient();
+            if (client == null) return false;
+            final r = await client.submitOffline(link);
+            return r.ok;
+          }
+          await e.submitPikPakOffline(link, name: title);
+          return true;
+        },
+        pollDone: (task) async {
+          final e = await CloudDriveFactory.engine();
+          if (task.provider == 'pikpak') {
+            for (final t in await e.pikPakOfflineTasks()) {
+              final extracted = pan115ExtractCode(t.name);
+              if (extracted == null ||
+                  canonicalAvCodeKey(extracted) != task.codeKey) {
+                continue;
+              }
+              if (t.phase.contains('COMPLETE')) return 'done';
+              if (t.phase.contains('ERROR')) return 'failed';
+              return 'running';
+            }
+            return 'unknown';
+          }
+          final client = e.pan115OfflineClient();
+          if (client == null) return 'unknown';
+          final hash = pan115InfoHashOf(task.link);
+          for (final t in await client.listTasks()) {
+            final extracted = pan115ExtractCode(t.name);
+            final hit = (hash.isNotEmpty && t.infoHash == hash) ||
+                (extracted != null &&
+                    canonicalAvCodeKey(extracted) == task.codeKey);
+            if (!hit) continue;
+            if (t.done) return 'done';
+            if (t.failed) return 'failed';
+            return 'running';
+          }
+          // 任务列表没有但盘里已有成品：算完成。
+          if (task.code.isNotEmpty) {
+            final files = await e.searchPan115Files(task.code);
+            if (pan115FileForCode(files, task.code) != null) return 'done';
+          }
+          return 'unknown';
+        },
+        cleanAds: (task) async {
+          if (task.code.isEmpty) return 0;
+          final e = await CloudDriveFactory.engine();
+          final provider = task.provider.isEmpty ? 'pan115' : task.provider;
+          var cleaned = 0;
+          final files = await e.searchDriveFiles(provider, task.code);
+          for (final f in files) {
+            if (!mpIsAdGarbage(f)) continue;
+            try {
+              await e.deleteDriveFile(provider, f);
+              cleaned++;
+            } catch (_) {}
+          }
+          return cleaned;
+        },
+        ingest: (task) async {
+          // 智能分类+STRM：触发网盘刮削重扫（既有链分类归档/
+          // strm 虚拟库）；TG 群通知走刮削通知收集器同路。
+          try {
+            final queue = await PanScrapeAutoBootstrap.start();
+            queue.requestRescrape();
+          } catch (_) {}
+          await PanScrapeTgNotify.instance.offer(PanScrapeNotifyItem(
+            itemKey: 'mp:${task.id}',
+            title: task.title, code: task.code,
+            actresses: task.actress.isEmpty ? const [] : [task.actress],
+            cover: task.cover,
+            panName: panNotifyPanName(
+                task.provider.isEmpty ? 'pan115' : task.provider),
+          ));
+          if (task.cloudId.isNotEmpty) {
+            await TgGroupAuth.instance.mpTaskReport(
+                task.cloudId, 'done', task.message);
+          }
+        },
+        wasSubmitted: SubmittedOfflineLinks.contains,
+        markSubmitted: SubmittedOfflineLinks.add,
+      );
+      // 番号/同步云端任务先补链/执行同步，再进编排。
+      final prepared = await _prepareExtra(extra);
+      final result = await engine.runOnce(extraTasks: prepared);
+      // 云端任务提交/失败回报服务端（私发通知）。
+      for (final t in store.tasks) {
+        if (t.cloudId.isEmpty) continue;
+        if (t.status == MpTaskStatus.offlining) {
+          await TgGroupAuth.instance
+              .mpTaskReport(t.cloudId, 'submitted', t.message);
+        } else if (t.status == MpTaskStatus.failed) {
+          await TgGroupAuth.instance
+              .mpTaskReport(t.cloudId, 'failed', t.message);
+        }
+      }
+      lastMessage = result.message;
+      return result;
+    } finally {
+      _running = false;
+    }
+  }
+
+  Future<List<MpAutoTask>> _pullCloudTasks() async {
+    try {
+      final rows = await TgGroupAuth.instance.mpPendingTasks();
+      return [
+        for (final r in rows)
+          MpAutoTask(
+            id: 'cloud_${r['id']}',
+            code: '${r['code'] ?? ''}',
+            title: '${r['title'] ?? '未命名资源'}',
+            link: '${r['link'] ?? ''}',
+            source: '${r['from'] ?? 'bot'}',
+            cloudId: '${r['id'] ?? ''}',
+            message: r['kind'] == 'sync'
+                ? '目录同步：重扫刮削生成 STRM（不删文件）'
+                : '',
+            updatedMs: DateTime.now().millisecondsSinceEpoch,
+          ),
+      ];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<List<MpAutoTask>> _prepareExtra(List<MpAutoTask> extra) async {
+    final out = <MpAutoTask>[];
+    for (final t in extra) {
+      if (t.message.startsWith('目录同步')) {
+        // 目录同步（非破坏版）：重扫网盘刮削+STRM 虚拟库，
+        // 不删目标目录（原版 /sync 会删，这里不照搬危险口径）。
+        try {
+          final queue = await PanScrapeAutoBootstrap.start();
+          queue.requestRescrape();
+        } catch (_) {}
+        out.add(t.copyWith(
+          status: MpTaskStatus.ingested, message: '目录同步已触发刮削+STRM'));
+        if (t.cloudId.isNotEmpty) {
+          await TgGroupAuth.instance
+              .mpTaskReport(t.cloudId, 'done', '目录同步已触发');
+        }
+        continue;
+      }
+      if (t.link.isEmpty && t.code.isNotEmpty) {
+        // 番号下载：库内+磁力站补磁力再离线。
+        final links = await _magnetsForCode(t.code);
+        final best = pickBestOfflineLink([
+          for (final l in links) (name: t.title, url: l),
+        ]);
+        out.add(best == null
+            ? t.copyWith(
+                status: MpTaskStatus.failed, message: '番号没找到磁力')
+            : t.copyWith(link: best.url));
+        continue;
+      }
+      out.add(t);
+    }
+    return out;
+  }
+}

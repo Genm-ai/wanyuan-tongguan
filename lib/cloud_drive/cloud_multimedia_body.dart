@@ -49,6 +49,7 @@ import 'pan_scrape_actress.dart';
 import 'pan_scrape_adapter.dart';
 import 'pan_scrape_archiver.dart';
 import 'pan_scrape_auto_queue.dart';
+import 'mp_auto_offline.dart';
 import 'pan_scrape_move_executor.dart';
 import 'pan_actress_works.dart';
 import 'pan_media_wall.dart';
@@ -244,6 +245,7 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
   void initState() {
     super.initState();
     _syncDrives();
+    if (!_fakePipeline) MpAutoOfflineService.instance.startBackground();
     unawaited(_loadTmdbConfig());
     if (widget.scrapeSettings == null && !_fakePipeline) {
       unawaited(_loadScrapeSettings());

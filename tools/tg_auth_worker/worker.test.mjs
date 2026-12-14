@@ -1902,3 +1902,57 @@ test('云端自动化观影：搜索聚合/订阅建任务/壳拉任务回报/cr
   assert.equal(out.ok, false);
   assert.equal(out.reason, 'not_member');
 });
+
+test('段德收磁力全集：私聊磁力/ed2k/迅雷/FTP/HTTPS、/av、/rss、/sync、/rl', async () => {
+  const { env } = await makeEnv();
+  const sent = [];
+  const now = () => 1_700_000_000;
+  const baseFetch = makeFetch({ sent });
+  const rssMagnet = 'magnet:?xt=urn:btih:abcdefabcdefabcdefabcdefabcdefabcdefabcd';
+  const fetchImpl = async (url, init = {}) => {
+    if (String(url).startsWith('https://rss.example/')) {
+      return { status: 200, text: async () =>
+        `<item><link>${rssMagnet}</link></item>` };
+    }
+    return baseFetch(url, init);
+  };
+  const deps = { fetch: fetchImpl, now };
+  const msg = (text) => hook({ message: {
+    message_id: 1, text,
+    from: { id: 42, first_name: '甲' },
+    chat: { id: 42, type: 'private' },
+  } });
+  const magnet = 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567';
+  await handleRequest(msg(magnet), env, deps);
+  await handleRequest(msg(magnet), env, deps); // 重复不重建
+  await handleRequest(msg('ed2k://|file|a.mp4|123|ABC|/'), env, deps);
+  await handleRequest(msg('thunder://QUFodHRwczovL2V4YW1wbGUuY29tL2EubXA0Wlo='), env, deps);
+  await handleRequest(msg('ftp://example.com/a.mp4'), env, deps);
+  await handleRequest(msg('https://example.com/a.torrent'), env, deps);
+  await handleRequest(msg('/av SONE-351'), env, deps);
+  await handleRequest(msg('/rss https://rss.example/feed'), env, deps);
+  await handleRequest(msg('/sync'), env, deps);
+  const data = JSON.parse(env.TG_AUTH.map.get('mp:42'));
+  assert.equal(data.tasks.length, 8, JSON.stringify(data.tasks.map(t=>t.link||t.kind)));
+  assert.ok(data.tasks.some((t) => t.kind === 'code' && t.code === 'SONE-351'));
+  assert.ok(data.tasks.some((t) => t.kind === 'sync'));
+  assert.ok(data.tasks.some((t) => t.from === 'rss'));
+  assert.equal(data.rss.length, 1);
+  assert.ok(sent.some((x) => /已收 1 条链接/.test(x.payload.text || '')));
+  // /rl 重试失败任务。
+  data.tasks[0].status = 'failed';
+  env.TG_AUTH.map.set('mp:42', JSON.stringify(data));
+  await handleRequest(msg('/rl'), env, deps);
+  const after = JSON.parse(env.TG_AUTH.map.get('mp:42'));
+  assert.equal(after.tasks[0].status, 'pending');
+  // 群外不回不建任务。
+  const outDeps = { fetch: makeFetch({ memberStatus: 'left', sent: [] }), now };
+  await handleRequest(hook({ message: {
+    message_id: 2, text: 'magnet:?xt=urn:btih:ffffffffffffffffffffffffffffffffffffffff',
+    from: { id: 99, first_name: '乙' }, chat: { id: 99, type: 'private' },
+  } }), env, outDeps);
+  assert.equal(env.TG_AUTH.map.has('mp:99'), false);
+  assert.match(PANEL_HTML, /RSS 订阅/);
+  assert.match(PANEL_HTML, /目录同步/);
+  assert.match(PANEL_HTML, /失败全重试/);
+});

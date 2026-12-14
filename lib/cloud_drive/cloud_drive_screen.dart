@@ -29,6 +29,7 @@ import 'package:http/http.dart' as http;
 import 'cloud_credential_store.dart';
 import 'cloud_drive_factory.dart';
 import 'cloud_offline_panel.dart';
+import 'mp_auto_offline_page.dart';
 import 'cloud_pan115_offline_page.dart' show PanOfflineTarget;
 import 'cloud_drive_login.dart';
 import 'cloud_drive_settings.dart';
@@ -669,6 +670,23 @@ class _CloudDriveBodyState extends State<CloudDriveBody> {
                   await _settings?.setActressAutoOffline(value);
                   if (mounted) setState(() {});
                 },
+              ),
+              // 自动化离线入口（网盘页签子页；多媒体播放首页
+              // 保留不动，本入口不替换它）。
+              ListTile(
+                key: const ValueKey('cloud-drive-mp-auto-entry'),
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.auto_awesome),
+                title: const Text('自动化离线'),
+                subtitle: const Text(
+                  '订阅女优/番号自动离线入库通知群里；段德收磁力自动建任务',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const MpAutoOfflinePage(),
+                  ),
+                ),
               ),
             ],
           ],

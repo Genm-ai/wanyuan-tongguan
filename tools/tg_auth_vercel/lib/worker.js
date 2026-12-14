@@ -2485,6 +2485,7 @@ function mpCleanLink(v) {
   if (/^magnet:\?xt=urn:btih:[A-Za-z0-9]{32,64}/i.test(u)) return u;
   if (/^ed2k:\/\/\|file\|/i.test(u)) return u;
   if (/^thunder:\/\//i.test(u)) return u;
+  if (/^ftp:\/\/\S+$/i.test(u)) return u;
   if (/^https?:\/\/\S+$/i.test(u)) return u;
   return '';
 }
@@ -2505,16 +2506,17 @@ async function mpLoad(env, tgId) {
     if (raw) {
       const d = JSON.parse(raw);
       return { subs: Array.isArray(d.subs) ? d.subs : [],
-        tasks: Array.isArray(d.tasks) ? d.tasks : [] };
+        tasks: Array.isArray(d.tasks) ? d.tasks : [],
+        rss: Array.isArray(d.rss) ? d.rss : [] };
     }
   } catch (_) {}
-  return { subs: [], tasks: [] };
+  return { subs: [], tasks: [], rss: [] };
 }
 async function mpSave(env, tgId, data) {
   data.subs = data.subs.slice(0, MP_MAX_SUBS);
   data.tasks = data.tasks.slice(0, MP_MAX_TASKS);
   const ok = await safePut(env, `mp:${tgId}`, JSON.stringify(data));
-  if (ok && data.subs.length) {
+  if (ok && (data.subs.length || (data.rss || []).length)) {
     try {
       const raw = await safeGet(env, 'mp:index');
       const idx = raw ? JSON.parse(raw) : [];
@@ -2527,7 +2529,7 @@ async function mpSave(env, tgId, data) {
   return ok;
 }
 function mpView(data) {
-  return { subs: data.subs, tasks: data.tasks,
+  return { subs: data.subs, tasks: data.tasks, rss: data.rss || [],
     note: '云端版：搜索/订阅/任务在服务器，下载落你已登录的网盘离线，刮削在软件里自动入库通知群里' };
 }
 // 搜索源：env MP_SEARCH_SOURCES = JSON [{name,url}]，url 里 {q}
@@ -2570,16 +2572,20 @@ async function mpSearch(env, fetchImpl, keyword) {
   }
   return { keyword: kw, sources: sources.map((e) => e.name), results };
 }
-function mpAddTask(data, now, { title, link, pan, from }) {
-  const key = mpLinkKey(link);
-  const dup = data.tasks.find((t) => mpLinkKey(t.link) === key &&
-    t.status !== 'failed');
+function mpAddTask(data, now, { title, link, pan, from, kind, code }) {
+  const key = link ? mpLinkKey(link)
+    : (kind || 'link') + ':' + String(code || '');
+  const dup = data.tasks.find((t) => t.status !== 'failed' &&
+    (link ? mpLinkKey(t.link) === key
+      : !t.link && (t.kind || 'link') === (kind || 'link') &&
+        String(t.code || '') === String(code || '')));
   if (dup) return { task: dup, dup: true };
   const task = {
     id: 't' + now() + Math.floor(Math.random() * 1e6),
     title: mpCleanTitle(title) || mpMagnetName(link) || '未命名资源',
     link, pan: MP_PANS.includes(pan) ? pan : 'auto',
-    status: 'pending', from: from || 'panel',
+    status: 'pending', from: from || 'panel', kind: kind || 'link',
+    code: String(code || '').slice(0, 40),
     created_at: now(), updated_at: now(), note: '',
   };
   data.tasks.unshift(task);
@@ -2684,6 +2690,37 @@ async function mpAction(env, fetchImpl, now, user, body) {
     await mpSave(env, tgId, data);
     return { ok: true, ...mpView(data) };
   }
+  if (action === 'add_rss') {
+    const url = String(body.url || '').trim();
+    if (!/^https?:\/\/\S+$/.test(url)) return { ok: false, reason: 'bad_url' };
+    data.rss = data.rss || [];
+    if (!data.rss.some((r) => r.url === url)) {
+      data.rss.unshift({ id: 'r' + now(), url: url.slice(0, 500),
+        seen: [], created_at: now(), last_check: 0 });
+    }
+    const added = await mpCheckRss(env, fetchImpl, now, data);
+    await mpSave(env, tgId, data);
+    return { ok: true, added, ...mpView(data) };
+  }
+  if (action === 'delete_rss') {
+    data.rss = (data.rss || []).filter((e) => e.id !== body.id);
+    await mpSave(env, tgId, data);
+    return { ok: true, ...mpView(data) };
+  }
+  if (action === 'sync') {
+    mpAddTask(data, now, { title: '目录同步', link: '', pan: 'auto',
+      from: 'panel', kind: 'sync' });
+    await mpSave(env, tgId, data);
+    return { ok: true, ...mpView(data) };
+  }
+  if (action === 'retry_all') {
+    let n = 0;
+    for (const t of data.tasks) {
+      if (t.status === 'failed') { t.status = 'pending'; t.note = ''; n++; }
+    }
+    await mpSave(env, tgId, data);
+    return { ok: true, retried: n, ...mpView(data) };
+  }
   return { ok: false, reason: 'bad_action' };
 }
 // 壳侧：带绑定凭证拉待离线任务、回报状态。网盘凭证只在手机里，
@@ -2724,11 +2761,120 @@ async function mpTasksForShell(env, fetchImpl, now, body) {
   return { ok: true,
     tasks: data.tasks.filter((e) => e.status === 'pending') };
 }
+
+// 段德收磁力（用户确认方案：发磁力给段德→115离线→分类入库→
+// 通知，不用填服务器）：私聊/鸿蒙群发磁力/ed2k/迅雷/FTP/HTTPS
+// 链接建云端任务，壳拉走落已登录 115/PikPak 离线，清广告+
+// 刮削分类+STRM+TG 群通知在壳侧既有链。/av 番号下载、/rss
+// 订阅、/sync 目录同步、/rl 任务重试列表同路（115bot 全集）。
+function mpExtractLinks(text) {
+  const t = String(text || '');
+  const found = t.match(/(magnet:\?xt=urn:btih:[A-Za-z0-9]{32,64}[^\s<>"']*|ed2k:\/\/\|file\|[^\s<>"']+|thunder:\/\/[A-Za-z0-9+/=]+|ftp:\/\/\S+|https?:\/\/\S+\.(?:torrent|mp4|mkv|avi|mov)(?:\?\S*)?)/gi) || [];
+  const out = []; const seen = new Set();
+  for (const raw of found) {
+    const link = mpCleanLink(raw.replace(/[，。；、）】\]]+$/, ''));
+    if (!link) continue;
+    const key = mpLinkKey(link);
+    if (seen.has(key)) continue;
+    seen.add(key); out.push(link);
+  }
+  return out.slice(0, 10);
+}
+async function mpBotIntake(env, fetchImpl, now, user, chatId, text) {
+  const member = await checkMember(env, user.id, fetchImpl);
+  if (!member.ok || !member.inGroup) return false; // 群外不回
+  const data = await mpLoad(env, user.id);
+  const reply = async (msg) => tgApi(env, 'sendMessage',
+    { chat_id: chatId, text: msg }, fetchImpl).catch(() => null);
+  const cmd = text.split(/\s+/)[0].toLowerCase().replace(/@\w+$/, '');
+  const arg = text.slice(text.split(/\s+/)[0].length).trim();
+  if (cmd === '/av') {
+    const code = arg.toUpperCase().replace(/\s+/g, '');
+    if (!/^[A-Z]{2,}-?\d{2,}$/.test(code)) {
+      await reply('用法：/av 番号，如 /av SONE-351');
+      return true;
+    }
+    const { dup } = mpAddTask(data, now, { title: code, link: '',
+      pan: 'auto', from: 'bot', kind: 'code', code });
+    await mpSave(env, user.id, data);
+    await reply(dup ? `番号 ${code} 已在任务里`
+      : `🎬 番号下载已建任务 ${code}，打开软件自动找磁力落网盘离线，入库通知群里`);
+    return true;
+  }
+  if (cmd === '/rss') {
+    if (!/^https?:\/\/\S+$/.test(arg)) {
+      const list = (data.rss || []).map((r, i) =>
+        `${i + 1}. ${r.url}`).join('\n');
+      await reply(list ? `RSS 订阅：\n${list}\n加订阅：/rss 链接`
+        : '用法：/rss 订阅链接（自动抓磁力建离线任务）');
+      return true;
+    }
+    data.rss = data.rss || [];
+    if (!data.rss.some((r) => r.url === arg)) {
+      data.rss.unshift({ id: 'r' + now(), url: arg.slice(0, 500),
+        seen: [], created_at: now(), last_check: 0 });
+    }
+    const added = await mpCheckRss(env, fetchImpl, now, data);
+    await mpSave(env, user.id, data);
+    await reply(`📡 RSS 已订阅，本轮抓到 ${added} 个新资源建离线任务`);
+    return true;
+  }
+  if (cmd === '/sync') {
+    mpAddTask(data, now, { title: '目录同步', link: '', pan: 'auto',
+      from: 'bot', kind: 'sync' });
+    await mpSave(env, user.id, data);
+    await reply('🔄 目录同步已建任务，打开软件重扫刮削生成 STRM（不删文件）');
+    return true;
+  }
+  if (cmd === '/rl') {
+    const failed = data.tasks.filter((t) => t.status === 'failed');
+    if (!failed.length) { await reply('没有失败任务'); return true; }
+    for (const t of failed) { t.status = 'pending'; t.note = ''; }
+    await mpSave(env, user.id, data);
+    await reply(`↻ 已重试 ${failed.length} 条失败任务：\n` +
+      failed.map((t) => '· ' + t.title).join('\n'));
+    return true;
+  }
+  const links = mpExtractLinks(text);
+  if (!links.length) return false;
+  let added = 0;
+  for (const link of links) {
+    const { dup } = mpAddTask(data, now,
+      { title: '', link, pan: 'auto', from: 'bot' });
+    if (!dup) added += 1;
+  }
+  await mpSave(env, user.id, data);
+  await reply(added
+    ? `🎬 已收 ${added} 条链接建离线任务，打开软件自动落 115/PikPak 离线，清广告刮削入库通知群里`
+    : '这条链接已在任务里，不重复离线');
+  return true;
+}
+async function mpCheckRss(env, fetchImpl, now, data) {
+  let added = 0;
+  for (const r of (data.rss || []).slice(0, 10)) {
+    try {
+      const res = await fetchImpl(r.url,
+        { headers: { 'user-agent': 'Mozilla/5.0 HongmengVision' } });
+      const text = (await res.text()).slice(0, 600000);
+      for (const link of mpExtractLinks(text.replace(/&amp;/g, '&'))) {
+        const key = mpLinkKey(link);
+        if (r.seen.includes(key)) continue;
+        r.seen.push(key);
+        const { dup } = mpAddTask(data, now,
+          { title: '', link, pan: 'auto', from: 'rss' });
+        if (!dup) added += 1;
+      }
+      r.seen = r.seen.slice(-200);
+      r.last_check = now();
+    } catch (_) {}
+  }
+  return added;
+}
 // CF cron 追更：wrangler [triggers] 定时触发，逐个有订阅的用户
 // 查新资源建任务+TG 通知。没配搜索源直接空跑不烧额度。
 export async function mpCron(env, fetchImpl = fetch,
     now = () => Math.floor(Date.now() / 1000)) {
-  if (!mpSearchSources(env).length) return { checked: 0, added: 0 };
+  const hasSources = mpSearchSources(env).length > 0;
   let idx = [];
   try { idx = JSON.parse(await safeGet(env, 'mp:index') || '[]'); }
   catch (_) {}
@@ -2736,10 +2882,11 @@ export async function mpCron(env, fetchImpl = fetch,
   let added = 0;
   for (const tgId of idx.slice(0, 20)) {
     const data = await mpLoad(env, tgId);
-    if (!data.subs.length) continue;
-    for (const sub of data.subs.slice(0, 10)) {
+    if (!data.subs.length && !(data.rss || []).length) continue;
+    if (hasSources) for (const sub of data.subs.slice(0, 10)) {
       added += await mpCheckSub(env, fetchImpl, now, tgId, data, sub);
     }
+    added += await mpCheckRss(env, fetchImpl, now, data);
     await mpSave(env, tgId, data);
   }
   return { checked: Math.min(idx.length, 20), added };
@@ -3406,6 +3553,9 @@ async function handleRequestInner(request, env, deps = {}) {
             text: (await feedbackListText(benv, n)).slice(0, 4000),
           }, fetchImpl);
         }
+      } else if (['/av', '/rss', '/sync', '/rl'].includes(command) ||
+          mpExtractLinks(text).length) {
+        await mpBotIntake(benv, fetchImpl, now, msg.from, chatId, text);
       } else if (command === '/help') {
         await tgApi(benv, 'sendMessage', {
           chat_id: chatId,
@@ -3453,6 +3603,13 @@ async function handleRequestInner(request, env, deps = {}) {
         await feedbackReply(benv, fetchImpl, now, msg.from, chatId,
           { text: fbText, photoFileId, source: 'bot' });
       }
+      return json({ ok: true });
+    }
+    // 段德收磁力/番号/RSS/同步/重试（115bot 全集）：链接消息
+    // 不走注册发码，先建离线任务回执；群外静默由 intake 查群兜底。
+    if (['/av', '/rss', '/sync', '/rl'].includes(command) ||
+        mpExtractLinks(text).length) {
+      await mpBotIntake(benv, fetchImpl, now, msg.from, chatId, text);
       return json({ ok: true });
     }
     // pending 反馈：点了反馈按钮后 10 分钟内下一条私聊（文字/截图）
@@ -3957,7 +4114,18 @@ export const PANEL_HTML = `<!DOCTYPE html>
       <div id="mp-subs"><div class="muted">读取中…</div></div>
     </div>
     <div class="card">
-      <div class="card-title">📥 离线任务</div>
+      <div class="card-title">📡 RSS 订阅</div>
+      <input id="mp-rss" class="text-in" placeholder="RSS 订阅链接，自动抓磁力建任务">
+      <button class="btn" onclick="mpAddRss()">订阅 RSS</button>
+      <div id="mp-rss-list" style="margin-top:8px"></div>
+    </div>
+    <div class="card">
+      <div class="card-title">🔄 目录同步</div>
+      <div class="muted">重扫网盘刮削生成 STRM 入库（不删文件）。发磁力给段德、/av 番号、/rss、/sync、/rl 也能用。</div>
+      <button class="btn" onclick="mpSync()">立即同步</button>
+    </div>
+    <div class="card">
+      <div class="card-title">📥 离线任务<span class="right"><button class="btn small" onclick="mpRetryAll()">失败全重试</button></span></div>
       <div id="mp-tasks"><div class="muted">读取中…</div></div>
     </div>
   </section>
@@ -4846,6 +5014,12 @@ export const PANEL_HTML = `<!DOCTYPE html>
             + '" onclick="mpUnsub(this.dataset.id)">取消订阅</button></div>';
         }).join('')
       : '<div class="muted">还没订阅，搜片名点「订阅追更」，有新资源自动建离线任务并通知你。</div>';
+    document.getElementById('mp-rss-list').innerHTML =
+      (d.rss && d.rss.length) ? d.rss.map(function (r) {
+        return '<div class="task-row"><div class="task-name">' + esc(r.url)
+          + '</div><button class="task-state" data-id="' + r.id
+          + '" onclick="mpDelRss(this.dataset.id)">删</button></div>';
+      }).join('') : '<div class="muted">暂无 RSS 订阅</div>';
     document.getElementById('mp-tasks').innerHTML = d.tasks.length
       ? d.tasks.map(function (e) {
           var btn = e.status === 'failed'
@@ -4920,6 +5094,15 @@ export const PANEL_HTML = `<!DOCTYPE html>
   function mpCheck() { mpPost({ action: 'check' }); }
   function mpDelTask(id) { mpPost({ action: 'delete_task', id: id }); }
   function mpRetry(id) { mpPost({ action: 'retry_task', id: id }); }
+  function mpRetryAll() { mpPost({ action: 'retry_all' }); }
+  function mpSync() { mpPost({ action: 'sync' }); }
+  function mpAddRss() {
+    var url = document.getElementById('mp-rss').value.trim();
+    if (!url) return;
+    document.getElementById('mp-rss').value = '';
+    mpPost({ action: 'add_rss', url: url });
+  }
+  function mpDelRss(id) { mpPost({ action: 'delete_rss', id: id }); }
   function doFeedback() {
     var ta = document.getElementById('fb-text');
     var ver = document.getElementById('fb-version');

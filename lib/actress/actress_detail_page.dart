@@ -20,6 +20,7 @@ import 'actress_library_db.dart';
 import 'actress_work_detail_page.dart';
 import 'actress_adapter_store.dart';
 import '../services/actress_fav_store.dart';
+import '../cloud_drive/mp_auto_offline.dart';
 import '../services/fav_dashboard.dart' show ActressFav;
 
 /// 人物详情页：头像、名、标签、作品数 + 作品卡片网格。
@@ -817,6 +818,31 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
                     color: faved ? Colors.amber : null,
                   ),
                   onPressed: () => unawaited(_toggleFav(person)),
+                );
+              },
+            ),
+          if (person != null)
+            ListenableBuilder(
+              listenable: MpAutoOfflineStore.instance,
+              builder: (context, _) {
+                final subbed = MpAutoOfflineStore.instance
+                    .isSubscribed('actress:${person.localId}');
+                return IconButton(
+                  key: const ValueKey('actress-detail-mp-subscribe'),
+                  tooltip: subbed ? '取消订阅自动化' : '订阅自动化',
+                  icon: Icon(
+                    subbed
+                        ? Icons.auto_awesome
+                        : Icons.auto_awesome_outlined,
+                    color: subbed ? AvStyle.accent : null,
+                  ),
+                  onPressed: () async {
+                    await MpAutoOfflineStore.instance.toggleActress(
+                      personId: person.localId,
+                      name: person.displayName,
+                    );
+                    unawaited(MpAutoOfflineService.instance.runOnce());
+                  },
                 );
               },
             ),
