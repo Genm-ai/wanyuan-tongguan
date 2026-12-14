@@ -177,6 +177,82 @@ void main() {
     });
   });
 
+  group('详情页线路真实来源标注', () {
+    test('网盘显具体网盘名，本地显本地，在线显站点名', () {
+      expect(playLineSourceLabel(routeId: 'cloud-pan115'), '115网盘');
+      expect(
+        playLineSourceLabel(url: 'cloud://pikpak/file1', source: 'cloud'),
+        'PikPak网盘',
+      );
+      expect(playLineSourceLabel(source: 'engine:cloud:guangya'), '光鸭云盘');
+      expect(playLineSourceLabel(source: 'telegram:123'), 'TG网盘');
+      expect(playLineSourceLabel(routeId: 'local-0', rawLabel: '女优库'), '本地');
+      expect(
+        playLineSourceLabel(routeId: 'local-1', rawLabel: '女优库 · 线路2'),
+        '本地 · 线路2',
+      );
+      expect(
+        playLineSourceLabel(routeId: 'dart-av01', rawLabel: 'AV01'),
+        'AV01',
+      );
+      expect(playLineSourceLabel(routeId: '线路1', source: 'somesite'), '线路1');
+      expect(playLineSourceLabel(source: 'somesite'), '在线');
+    });
+
+    test('不串标：网盘线不标在线，在线线不标网盘', () {
+      expect(
+        playLineSourceLabel(routeId: 'cloud-pan115', rawLabel: '在线播放'),
+        '115网盘',
+      );
+      expect(
+        playLineSourceLabel(routeId: 'dart-123av', rawLabel: '123AV'),
+        '123AV',
+      );
+    });
+  });
+
+  group('网盘登录才显示线路', () {
+    test('对应网盘未登录不显示，登录了才显示', () {
+      expect(
+        playLineVisible(routeId: 'cloud-pan115', loggedInProviders: const {}),
+        isFalse,
+      );
+      expect(
+        playLineVisible(
+          routeId: 'cloud-pan115',
+          loggedInProviders: const {'pikpak'},
+        ),
+        isFalse,
+      );
+      expect(
+        playLineVisible(
+          routeId: 'cloud-pan115',
+          loggedInProviders: const {'pan115'},
+        ),
+        isTrue,
+      );
+      expect(
+        playLineVisible(
+          url: 'cloud://guangya/f1',
+          source: 'cloud',
+          loggedInProviders: const {'guangya'},
+        ),
+        isTrue,
+      );
+    });
+
+    test('本地与在线线路不受网盘登录影响', () {
+      expect(
+        playLineVisible(routeId: 'local-0', loggedInProviders: const {}),
+        isTrue,
+      );
+      expect(
+        playLineVisible(routeId: 'dart-av01', loggedInProviders: const {}),
+        isTrue,
+      );
+    });
+  });
+
   group('库内直链判定（AV01 定根）', () {
     test('http(s) m3u8/mp4 是直链，磁力与相对地址不是', () {
       expect(

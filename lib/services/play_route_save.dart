@@ -57,6 +57,109 @@ String normalizePlayRouteId(String routeId) {
   return id;
 }
 
+/// 网盘 id → 详情页线路显示名（与网盘区显示名同口径）。
+const playRouteCloudDisplayNames = <String, String>{
+  'pan115': '115网盘',
+  'quark': '夸克网盘',
+  'aliyun': '阿里云盘',
+  'baidu': '百度网盘',
+  'yun139': '移动云盘',
+  'guangya': '光鸭云盘',
+  'pikpak': 'PikPak网盘',
+  'telegram': 'TG网盘',
+};
+
+/// 从线路 id / 来源串 / 地址里认出是哪家网盘，认不出回空串。
+/// 形态：cloud-pan115、cloud://pikpak/…、engine:cloud:guangya、
+/// pan115-magnet、telegram:…。
+String cloudProviderOfPlayLine({
+  String routeId = '',
+  String source = '',
+  String url = '',
+}) {
+  for (final raw in [routeId, source, url]) {
+    final value = normalizePlayRouteId(raw).trim().toLowerCase();
+    if (value.isEmpty) continue;
+    for (final provider in playRouteCloudProviders) {
+      if (value == provider ||
+          value.startsWith('$provider:') ||
+          value.startsWith('$provider-') ||
+          value.startsWith('$provider/') ||
+          value.startsWith('cloud-$provider') ||
+          value.startsWith('cloud://$provider/') ||
+          value.startsWith('cloud:$provider') ||
+          value.startsWith('engine:cloud:$provider') ||
+          value.startsWith('engine:$provider:')) {
+        return provider;
+      }
+    }
+    if (value.contains('pan115')) return 'pan115';
+  }
+  return '';
+}
+
+/// 详情页线路真实来源标注（2026-12-14 用户令：「来自网盘就
+/// 显示网盘来自本地就是本地来自在线就是在线」）：网盘显具体
+/// 网盘名、本地显「本地」、在线显站点名（没站点名才退线路
+/// 原名/「在线」）。不许串标：网盘线不标在线、在线线不标网盘、
+/// 本地线不标女优库之类库名冒充来源。
+String playLineSourceLabel({
+  String routeId = '',
+  String source = '',
+  String url = '',
+  String rawLabel = '',
+  String siteName = '',
+}) {
+  final origin = classifyPlayRouteOrigin(routeId: routeId, source: source);
+  switch (origin) {
+    case PlayRouteOrigin.cloud:
+      final provider = cloudProviderOfPlayLine(
+        routeId: routeId,
+        source: source,
+        url: url,
+      );
+      return playRouteCloudDisplayNames[provider] ?? '网盘';
+    case PlayRouteOrigin.local:
+      final suffix = RegExp(r'线路\s*\d+').firstMatch(rawLabel)?.group(0);
+      return suffix == null ? '本地' : '本地 · $suffix';
+    case PlayRouteOrigin.online:
+      final site = siteName.trim();
+      if (site.isNotEmpty) return site;
+      final raw = rawLabel.trim();
+      if (raw.isNotEmpty && raw != '在线播放') return raw;
+      final id = normalizePlayRouteId(routeId).trim();
+      if (id.isNotEmpty &&
+          !id.startsWith('dart-') &&
+          !id.startsWith('py-') &&
+          !id.startsWith('xsite-') &&
+          !id.startsWith('cache:')) {
+        return id;
+      }
+      return '在线';
+  }
+}
+
+/// 详情页线路是否可显示（2026-12-14 用户补令：「网盘要登入
+/// 才能显示线路」）：网盘线路只在对应网盘已登录时显示，未
+/// 登录/认不出哪家网盘一律不显示；本地与在线线路照常显示。
+bool playLineVisible({
+  String routeId = '',
+  String source = '',
+  String url = '',
+  required Set<String> loggedInProviders,
+}) {
+  if (classifyPlayRouteOrigin(routeId: routeId, source: source) !=
+      PlayRouteOrigin.cloud) {
+    return true;
+  }
+  final provider = cloudProviderOfPlayLine(
+    routeId: routeId,
+    source: source,
+    url: url,
+  );
+  return provider.isNotEmpty && loggedInProviders.contains(provider);
+}
+
 /// 按线路 id / 来源串判来源类别。判不出的归在线（站内线路本
 /// 就是在线取流；本地与网盘都有明确前缀，不会误判过去）。
 PlayRouteOrigin classifyPlayRouteOrigin({
@@ -89,6 +192,7 @@ PlayRouteOrigin classifyPlayRouteOrigin({
       value.startsWith('localdb') ||
       value.startsWith('engine:localdb') ||
       value.startsWith('actress:local') ||
+      value.startsWith('file://') ||
       value == 'local';
 
   if (cloudHit(id) || cloudHit(src)) return PlayRouteOrigin.cloud;

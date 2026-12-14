@@ -419,6 +419,11 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   var _shelfBusy = false;
 
   String? _playingLineId;
+
+  /// 已登录网盘 id 集（详情页网盘线路显隐判据：未登录不显
+  /// 该网盘线路，2026-12-14 用户令）。开页异步读引擎，读到
+  /// 前网盘线不显示，读到后登录了的才出现。
+  Set<String> _loggedInProviders = const {};
   String? _playingUrl;
 
   /// 当前起播线路的原始目标（代理加工前的 url + 请求头）：
@@ -530,6 +535,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   @override
   void initState() {
     super.initState();
+    unawaited(_loadLoggedInProviders());
     if (_isOnlineEntry) {
       final card = widget.onlineCard!;
       final source = widget.onlineSource!;
@@ -650,7 +656,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
             for (var i = 0; i < playUrls.length; i++)
               _Line(
                 id: 'local-$i',
-                label: playUrls.length > 1 ? '女优库 · 线路${i + 1}' : '女优库',
+                label: playUrls.length > 1 ? '本地 · 线路${i + 1}' : '本地',
                 target: ActressPlayTarget(playUrls[i]),
               ),
           ]);
@@ -768,7 +774,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     );
     if (_isOnlineEntry || widget.entryCode != null) {
       _lines.add(
-        _Line(id: 'local-by-code', label: '女优库', resolver: _resolveLocalByCode),
+        _Line(id: 'local-by-code', label: '本地', resolver: _resolveLocalByCode),
       );
     }
     for (final line in _lines) {
@@ -816,7 +822,12 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
           insertAt++,
           _Line(
             id: id,
-            label: line.sourceLabel,
+            // 缓存旧标注按真实来源归一（本地旧标女优库改本地，
+            // 网盘显具体网盘名），不沿用串标。
+            label: playLineSourceLabel(
+              routeId: line.sourceId,
+              rawLabel: line.sourceLabel,
+            ),
             target: ActressPlayTarget(line.url, line.headers),
           ),
         );
@@ -3303,14 +3314,51 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     );
   }
 
-  /// 站源卡第二行起的线路名：在播线路名优先；没在播时网盘
-  /// 池有线就显网盘名（115网盘等）；都没有才回在线播放。
+  Future<void> _loadLoggedInProviders() async {
+    try {
+      final engine = await CloudDriveFactory.engine();
+      if (!mounted) return;
+      setState(() => _loggedInProviders = engine.loggedInDriveIds().toSet());
+    } catch (_) {
+      // 读不到登录态保持空集：网盘线不显示，不误显。
+    }
+  }
+
+  /// 一条线路的真实来源标注 + 是否可显示：网盘显具体网盘名
+  /// 且对应网盘登录了才显示，本地显本地，在线显站点名。
+  String? _visibleLineLabel(_Line line) {
+    if (!playLineVisible(
+      routeId: line.id,
+      loggedInProviders: _loggedInProviders,
+    )) {
+      return null;
+    }
+    return playLineSourceLabel(routeId: line.id, rawLabel: line.label);
+  }
+
+  /// 站源卡第二行起的线路名（真实来源，不串标）：在播线路
+  /// 优先；没在播显第一条已就绪的可显示线路；都没有时在线
+  /// 入口显站点名、本地入口显本地。网盘未登录不显示网盘线，
+  /// 也不拿网盘池有线冒充在播来源。
   List<String> _sourceLineLabels() {
-    final playing = _lines.where((line) => line.id == _playingLineId);
-    if (playing.isNotEmpty) return [playing.first.label];
-    final drive = _lines.where((line) => line.id.startsWith('cloud-'));
-    if (drive.isNotEmpty) return [drive.first.label];
-    if (widget.onlineSource != null) return const ['在线播放'];
+    for (final line in _lines) {
+      if (line.id != _playingLineId) continue;
+      final label = _visibleLineLabel(line);
+      if (label != null) return [label];
+    }
+    for (final line in _lines) {
+      if (line.status != _LineStatus.ready) continue;
+      final label = _visibleLineLabel(line);
+      if (label != null) return [label];
+    }
+    final online = widget.onlineSource;
+    if (online != null) return [online.label];
+    if (_lines.any(
+      (line) =>
+          classifyPlayRouteOrigin(routeId: line.id) == PlayRouteOrigin.local,
+    )) {
+      return const ['本地'];
+    }
     return const [];
   }
 
@@ -3330,7 +3378,10 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
           // 在播线路优先，其次网盘池线路，不只显「在线播放」。
           for (final label in _sourceLineLabels()) ...[
             const SizedBox(height: 6),
-            Text('站源：$label', style: TextStyle(color: Neon.text, fontSize: 13.5)),
+            Text(
+              '站源：$label',
+              style: TextStyle(color: Neon.text, fontSize: 13.5),
+            ),
           ],
         ],
       ),

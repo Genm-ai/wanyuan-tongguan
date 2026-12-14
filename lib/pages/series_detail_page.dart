@@ -466,6 +466,7 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
       _detailDone = true;
     }
     unawaited(_loadHistory());
+    unawaited(_loadLoggedInProviders());
     if (!_detailDone) unawaited(_loadDetail());
     unawaited(_loadEpisodes());
     unawaited(_loadComments());
@@ -747,7 +748,6 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
     }
   }
 
-
   /// 无视频自动离线一条：无可播集+有磁力才跑一次。115 优先
   /// （查重闸：指纹/任务命中不重交不占新额度）；进度帧落磁力
   /// 区状态行；就绪注入「115网盘」集并内联起播，实时可播。
@@ -785,16 +785,14 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
       );
     }
     final finder = DriveCodePlayFinder(
-      isLoggedIn: () async =>
-          (await CloudDriveFactory.engine()).pan115LoggedIn,
+      isLoggedIn: () async => (await CloudDriveFactory.engine()).pan115LoggedIn,
       search: (keyword) async =>
           (await CloudDriveFactory.engine()).searchPan115Files(keyword),
       directLink: (file) async =>
           (await CloudDriveFactory.engine()).pan115DirectLink(file),
     );
     final waiter = MagnetPlayWaiter(
-      isLoggedIn: () async =>
-          (await CloudDriveFactory.engine()).pan115LoggedIn,
+      isLoggedIn: () async => (await CloudDriveFactory.engine()).pan115LoggedIn,
       findInDrive: finder.find,
       wasSubmitted: SubmittedOfflineLinks.contains,
       markSubmitted: SubmittedOfflineLinks.add,
@@ -1200,24 +1198,59 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
       .where((part) => part.isNotEmpty)
       .toList(growable: false);
 
-  /// 影视区播放线路名：站原字段 `vod_play_from` / `play_from` / `from` /
-  /// `source`（多线路用 `$$$` 隔开，见 TVBox `vod_play_from`）。
-  /// 没有线路信息的站默认一行「在线播放」；注意这只是展示行——多线路的
-  /// 选集本就按线路名前缀拼在集名里（`线路-集名`），不另做线路筛选，
-  /// 选集仍走现有选集区。
+  /// 已登录网盘 id 集（网盘线路显隐判据：未登录不显该网盘
+  /// 线路，2026-12-14 用户令）。开页异步读，读到前网盘线不显。
+  Set<String> _loggedInProviders = const {};
+
+  Future<void> _loadLoggedInProviders() async {
+    try {
+      final engine = await CloudDriveFactory.engine();
+      if (!mounted) return;
+      setState(() => _loggedInProviders = engine.loggedInDriveIds().toSet());
+    } catch (_) {
+      // 读不到保持空集：网盘线不显示，不误显。
+    }
+  }
+
+  /// 影视区播放线路名（真实来源标注，2026-12-14 用户令）：
+  /// 来自网盘显具体网盘名且对应网盘登录了才显示，来自本地
+  /// 显本地，来自在线显站线路原名。站原字段 `vod_play_from`
+  /// 等多线路用 `$$$` 隔开；没有线路信息时按来源站类别给一行，
+  /// 不再一律「在线播放」串标。
   List<String> _filmLines() {
+    final site = widget.shelfSiteId.isNotEmpty
+        ? widget.shelfSiteId
+        : widget.engineSiteId;
+    String? labelOf(String raw) {
+      if (!playLineVisible(
+        routeId: raw,
+        source: site,
+        loggedInProviders: _loggedInProviders,
+      )) {
+        return null;
+      }
+      return playLineSourceLabel(routeId: raw, source: site, rawLabel: raw);
+    }
+
     for (final key in const ['vod_play_from', 'play_from', 'from', 'source']) {
       final raw = _filmExtra(key);
       if (raw.isEmpty) continue;
-      final lines = raw
-          .split('\$\$\$')
-          .expand((part) => part.split(','))
-          .map((part) => part.trim())
-          .where((part) => part.isNotEmpty)
-          .toList(growable: false);
-      if (lines.isNotEmpty) return lines.toSet().toList(growable: false);
+      final lines = <String>[];
+      for (final part
+          in raw
+              .split('\$\$\$')
+              .expand((part) => part.split(','))
+              .map((part) => part.trim())
+              .where((part) => part.isNotEmpty)) {
+        final label = labelOf(part);
+        if (label != null && !lines.contains(label)) lines.add(label);
+      }
+      if (lines.isNotEmpty) return lines;
+      // 原字段全是未登录网盘线：不显示，不退回在线串标。
+      return const [];
     }
-    return const ['在线播放'];
+    final fallback = labelOf('');
+    return fallback == null ? const [] : [fallback];
   }
 
   /// 影视区头项状态行：集数标签 + 年份 / 地区 / 备注（站原字段）。
@@ -1337,9 +1370,7 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
 
   /// 生效剧集：宿主带的优先，否则用自拉的。
   List<Chapter> get _episodes {
-    final base = widget.episodes.isNotEmpty
-        ? widget.episodes
-        : _loadedEpisodes;
+    final base = widget.episodes.isNotEmpty ? widget.episodes : _loadedEpisodes;
     if (base.any((e) => !e.disabled)) return base;
     final offline = _offlineEpisode;
     return offline == null ? base : [offline];
@@ -1369,7 +1400,10 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
   /// 这里只是不可播。
   String get _playLabel {
     if (!_episodesDone || !_historyDone) return '加载中…';
-    if (_episodes.isEmpty) return _filmCode.isNotEmpty ? '找源中…' : (_episodesFailed ? '暂不可播放' : '暂无剧集');
+    if (_episodes.isEmpty)
+      return _filmCode.isNotEmpty
+          ? '找源中…'
+          : (_episodesFailed ? '暂不可播放' : '暂无剧集');
     if (_episodes[_currentIndex].disabled) return '暂不可播放';
     return _hasProgress ? '继续播放 · 第${_currentIndex + 1}集' : '立即播放';
   }
@@ -2153,10 +2187,7 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
     episodeIndex: _currentIndex,
     contentLoader: (itemId, tab) async {
       if (itemId.startsWith('115-offline:') && _offlinePlayUrl.isNotEmpty) {
-        return {
-          'video_url': _offlinePlayUrl,
-          'headers': _offlinePlayHeaders,
-        };
+        return {'video_url': _offlinePlayUrl, 'headers': _offlinePlayHeaders};
       }
       final loader = widget.contentLoader;
       if (loader == null) return const <String, dynamic>{};
@@ -2260,18 +2291,20 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
                 ..._filmActorRow(),
                 const SizedBox(height: 12),
                 // 站源卡片：圆角卡片 + 紫色描边，线路名在卡片里各占一行。
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 10,
+                // 线路全被未登录网盘过滤时整卡不画，不留空卡。
+                if (lines.isNotEmpty)
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: moyiCardDecoration(radius: 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: _filmSourceLines(lines),
+                    ),
                   ),
-                  decoration: moyiCardDecoration(radius: 12),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: _filmSourceLines(lines),
-                  ),
-                ),
                 // 追剧 / 刷剧 / 一起看已上移至标题行小芯片（2026-12-10
                 // 用户令），这里不再另占一整行大按钮；详情工具行
                 // （分享 / 复制 / 刷新 / 页面净化开关）整行已删
@@ -2555,7 +2588,11 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
                 ? '本站/网盘暂无视频，在线线路与磁力都没找到，稍后再试。'
                 : '本站/网盘暂无视频，正在找在线线路与磁力…',
             key: const ValueKey('film-detail-no-video-searching'),
-            style: const TextStyle(fontSize: 13, height: 1.5, color: Colors.white70),
+            style: const TextStyle(
+              fontSize: 13,
+              height: 1.5,
+              color: Colors.white70,
+            ),
           ),
         ];
       }
