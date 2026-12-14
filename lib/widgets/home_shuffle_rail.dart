@@ -4,6 +4,8 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 
 import '../actress/actress_search_match.dart' show matchesSearchTokens;
+import '../cloud_drive/cloud_drive_factory.dart' show CloudDriveFactory;
+import '../cloud_drive/cloud_providers.dart' show cloudDriveDisplayNames;
 import '../cloud_drive/pan_media_wall.dart'
     show PanMediaWallEntry, buildPanMediaWall;
 import '../cloud_drive/pan_scrape_auto_queue.dart'
@@ -70,8 +72,18 @@ class _HomeShuffleFilmRailState extends State<HomeShuffleFilmRail> {
   void initState() {
     super.initState();
     if (HomeShuffleFilmRail.cache.isNotEmpty) {
-      _items = HomeShuffleFilmRail.cache;
-      _loading = false;
+      // 退出网盘登录后重进首页：缓存里该盘刮削卡先摘掉，
+      // 不等刷新回来才消失（登录了才推荐、没登录不推荐）。
+      final loggedIn = {
+        for (final entry in SourceRegistry.instance.cloudDriveEntries)
+          if (entry.id.startsWith('cloud:')) entry.id.substring(6),
+      };
+      _items = filterRecommendByLoggedInDrives(
+        HomeShuffleFilmRail.cache,
+        loggedIn,
+      );
+      HomeShuffleFilmRail.cache = _items;
+      _loading = _items.isEmpty;
     }
     _load();
   }
@@ -360,7 +372,38 @@ MediaItem _shuffleItem(DramaSiteItem item, SourceEntry entry) => MediaItem(
 List<PanMediaWallEntry>? _scrapedPoolCache;
 String _scrapedPoolKey = '';
 
+/// 推荐条目按网盘登录态过滤（2026-12-14 用户令：登录了才
+/// 推荐网盘刮削、没登录不推荐）：`engine:cloud:<盘>` 条目只在
+/// 该盘已登录时保留，各盘分别判；站点条目不受影响。
+@visibleForTesting
+List<MediaItem> filterRecommendByLoggedInDrives(
+  List<MediaItem> items,
+  Set<String> loggedInProviderIds,
+) => [
+  for (final item in items)
+    if (!item.source.startsWith('engine:cloud:') ||
+        loggedInProviderIds.contains(
+          item.source.substring('engine:cloud:'.length),
+        ))
+      item,
+];
+
+/// 当前已登录网盘 id 集合（读凭证存储，与网盘站表同口径）；
+/// 读不到按未登录处理——宁可不推荐，不推没登录的盘。
+Future<Set<String>> _loggedInProviderIds() async {
+  try {
+    final store = await CloudDriveFactory.credentialStore();
+    return store
+        .loggedInProviderIds(cloudDriveDisplayNames.keys)
+        .toSet();
+  } catch (_) {
+    return const {};
+  }
+}
+
 Future<List<PanMediaWallEntry>> _loadScrapedPool() async {
+  final loggedIn = await _loggedInProviderIds();
+  if (loggedIn.isEmpty) return const [];
   final settings = await PanScrapeSettingsStore().load();
   final records =
       await PanScrapeAutoQueue.sharedCacheFor(settings).allRecords();
@@ -370,16 +413,15 @@ Future<List<PanMediaWallEntry>> _loadScrapedPool() async {
     if (record.atMs > latestAt) latestAt = record.atMs;
   }
   final poolKey =
-      '${records.length}|$latestAt|${MidnightGate.activated.value}';
+      '${records.length}|$latestAt|${MidnightGate.activated.value}'
+      '|${(loggedIn.toList()..sort()).join(',')}';
   final cachedPool = _scrapedPoolCache;
   if (cachedPool != null && _scrapedPoolKey == poolKey) {
     return cachedPool;
   }
-  final scope = <String>{
-    for (final key in records.keys)
-      if (key.contains('|')) key.split('|').first,
-  };
-  if (scope.isEmpty) return const [];
+  // 范围只认已登录盘：未登录盘的刮削记录不进推荐池
+  // （首页推荐与全剧搜索网盘段共用此池，同口径）。
+  final scope = loggedIn;
   final wall = buildPanMediaWall(records: records, providerScope: scope);
   const adultCategories = {
     'coded', 'uncensored', 'fc2', 'domestic_adult',
