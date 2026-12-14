@@ -27,6 +27,8 @@
 //   POST /api/reg    {initData}          → 面板内要注册 ID
 //   POST /api/checkin {initData}         → 面板签到保活（连签/积分/等级/榜）
 //   POST /api/feedback {initData,text,version?} → 面板个人中心反馈
+//   POST /api/feedback-list {initData?,limit?,since?} → 管理员只读反馈清单
+//        （管理员 initData，或 x-feedback-admin-token=FEEDBACK_ADMIN_TOKEN）
 //   POST /api/task     {initData,action,...}   → 今日任务/补签/关注/主题
 //   POST /api/quiz     {initData,answers}      → 每日答题（3 题）
 //   GET  /api/ping                       → 线路测速探针
@@ -1992,6 +1994,18 @@ async function feedbackListText(env, limit = 20) {
     shown.map((it, i) => `${i + 1}. ${feedbackLine(it)}`).join('\n\n');
 }
 
+/// 管理员只读反馈清单（收集轮读 feedback:log 用）：只读不写，
+/// since 为秒级时间戳增量拉，limit 上限 200，最新在前。
+async function feedbackListView(env, { limit = 50, since = 0 } = {}) {
+  const items = await feedbackLog(env);
+  const sinceSec = Number(since) || 0;
+  const filtered = sinceSec
+    ? items.filter((it) => (it.at ?? 0) > sinceSec) : items;
+  const n = Math.max(1, Math.min(Number(limit) || 50, FEEDBACK_LOG_CAP));
+  return { ok: true, total: items.length,
+    items: filtered.slice(-n).reverse() };
+}
+
 const FEEDBACK_PROMPT =
   '把问题发给我就行：文字说明 + 截图都可以，写上软件版本号更好定位' +
   '（如 12.122）。\n例如：/feedback 直播页黄按钮字体看不见，12.121\n' +
@@ -2520,8 +2534,15 @@ async function handleRequestInner(request, env, deps = {}) {
       tg_id, now, fetchImpl));
   }
 
+  if (url.pathname === '/api/feedback-list' && env.FEEDBACK_ADMIN_TOKEN &&
+      request.headers.get('x-feedback-admin-token') ===
+        env.FEEDBACK_ADMIN_TOKEN) {
+    // 收集轮只读口：部署侧配 FEEDBACK_ADMIN_TOKEN 后带头拉清单。
+    return json(await feedbackListView(env, body));
+  }
   if (url.pathname === '/api/panel' || url.pathname === '/api/reg' ||
       url.pathname === '/api/checkin' || url.pathname === '/api/feedback' ||
+      url.pathname === '/api/feedback-list' ||
       url.pathname === '/api/task' || url.pathname === '/api/quiz') {
     // 双机器人验签：面板从哪个机器人打开就按哪个 token 签，
     // 旧/新 token 逐个试，任一验通即认（伪造全路拒）。
@@ -2542,6 +2563,13 @@ async function handleRequestInner(request, env, deps = {}) {
       if (card.error) return json({ ok: false, reason: card.error });
       const view = await checkinBoardView(env, user.id);
       return json({ ok: true, checkin: card, board: view.top });
+    }
+    if (url.pathname === '/api/feedback-list') {
+      // 管理员本人面板只读拉清单，非管理员一律拒。
+      if (String(user.id) !== FEEDBACK_ADMIN_ID) {
+        return json({ ok: false, error: 'not_admin' }, 403);
+      }
+      return json(await feedbackListView(env, body));
     }
     if (url.pathname === '/api/feedback') {
       // 面板个人中心反馈：initData 验签 + 查在群 + 每天限 5 条。

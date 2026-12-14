@@ -1556,3 +1556,38 @@ test('关注/提醒/桌面/主题：落账且桌面奖励只领一次', async ()
     { initData, action: 'desktop' }), env, outDeps)).json();
   assert.equal(out.reason, 'not_member');
 });
+
+test('反馈只读口：管理员 initData/令牌头可读，非管理员/伪造拒，since 增量', async () => {
+  const { env } = await makeEnv();
+  const now = 1_700_000_000;
+  const deps = { fetch: makeFetch(), now: () => now };
+  env.TG_AUTH.map.set('feedback:log', JSON.stringify({ items: [
+    { id: '1', tg_id: '42', text: '旧问题', at: now - 100 },
+    { id: '2', tg_id: '43', text: '新问题', at: now - 10 },
+  ] }));
+  const admin = await makeInitData('test-bot-token',
+    { id: 8670231448, first_name: '管' }, now);
+  let r = await (await handleRequest(
+    req('/api/feedback-list', { initData: admin }), env, deps)).json();
+  assert.equal(r.ok, true);
+  assert.equal(r.total, 2);
+  assert.equal(r.items[0].text, '新问题');
+  r = await (await handleRequest(req('/api/feedback-list',
+    { initData: admin, since: now - 50 }), env, deps)).json();
+  assert.equal(r.items.length, 1);
+  const other = await makeInitData('test-bot-token',
+    { id: 42, first_name: '测' }, now);
+  const denied = await handleRequest(
+    req('/api/feedback-list', { initData: other }), env, deps);
+  assert.equal(denied.status, 403);
+  const forged = await handleRequest(
+    req('/api/feedback-list', { initData: 'x' }), env, deps);
+  assert.equal(forged.status, 403);
+  env.FEEDBACK_ADMIN_TOKEN = 'collect-secret';
+  r = await (await handleRequest(req('/api/feedback-list', { limit: 1 },
+    { 'x-feedback-admin-token': 'collect-secret' }), env, deps)).json();
+  assert.equal(r.items.length, 1);
+  const badToken = await handleRequest(req('/api/feedback-list', {},
+    { 'x-feedback-admin-token': 'wrong' }), env, deps);
+  assert.equal(badToken.status, 403);
+});
