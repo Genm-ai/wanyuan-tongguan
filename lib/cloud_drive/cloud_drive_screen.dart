@@ -393,7 +393,8 @@ class _CloudDriveBodyState extends State<CloudDriveBody> {
             physics: widget.embedded
                 ? const NeverScrollableScrollPhysics()
                 : null,
-            padding: const EdgeInsets.all(16),
+            // 底部留白避开悬浮底栏，最后一张卡能完整滑出。
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 110),
             children: [
               const Text('登录一次全局通用：登录后的网盘会作为站源出现在站源列表、搜索里。凭证只存本机，可随时清除。'),
               const SizedBox(height: 16),

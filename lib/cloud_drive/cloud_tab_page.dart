@@ -93,7 +93,10 @@ class _CloudTabPageState extends State<CloudTabPage> {
               children: const [
                 CloudMultimediaBody(),
                 MpAutoOfflinePage(),
-                CloudDriveBody(embedded: true),
+                // 账号管理在 Expanded 里有界高度，必须自滚；
+                // embedded 是给外层 sliver 贴合用的禁滚动模式，
+                // 用在这里整页滑不动、下面网盘看不到。
+                CloudDriveBody(),
               ],
             ),
           ),
