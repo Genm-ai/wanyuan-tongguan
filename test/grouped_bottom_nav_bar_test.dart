@@ -49,6 +49,13 @@ void main() {
       ),
       findsOneWidget,
     );
+    // 中间圆钮上下间隙齐平居中：栏高 64、圆钮 52，上下各 6。
+    final barRect = tester.getRect(find.byType(GroupedBottomNavBar));
+    final circleRect = tester.getRect(
+      find.byKey(const Key('grouped_nav_drama_center_circle')),
+    );
+    expect(circleRect.top - barRect.top, 6);
+    expect(barRect.bottom - circleRect.bottom, 6);
     await tester.tap(find.byKey(const Key('grouped_nav_drama_center')));
     await tester.pumpAndSettle();
     expect(picked, 'drama');

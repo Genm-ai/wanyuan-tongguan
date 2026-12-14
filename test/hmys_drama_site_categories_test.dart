@@ -12,10 +12,13 @@ import 'package:fqapp/services/drama_sites.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('全屏流频道条只有成人+最近+收藏，没有看剧漫剧', () {
-    final labels = [for (final c in hmysFullscreenChannels()) c.label];
-    expect(labels, ['成人', '最近', '收藏']);
-    expect(hmysFullscreenChannels().first.playsInline, isTrue);
+  test('全屏流保留成人与原始短剧，没有推荐看剧漫剧', () {
+    final channels = hmysFullscreenChannels();
+    expect([for (final c in channels) c.label], ['成人', '短剧', '最近', '收藏']);
+    expect(channels[0].source, DramaChannelSource.adultFeed);
+    expect(channels[1].source, DramaChannelSource.feed);
+    expect(channels[0].playsInline, isTrue);
+    expect(channels[1].playsInline, isTrue);
   });
 
   test('短剧页签频道条是当前站点分类', () {

@@ -321,35 +321,30 @@ class _GroupedBottomNavBarState extends State<GroupedBottomNavBar> {
     return InkWell(
       key: const Key('grouped_nav_drama_center'),
       onTap: _selectCenterDrama,
+      // 栏高 64、圆钮 52：真居中上下各留 6，不上移。
       child: Center(
-        child: Transform.translate(
-          offset: const Offset(0, -6),
-          child: Container(
-            width: 52,
-            height: 52,
-            // 全部透明玻璃：中间圆钮也不用实色，选中色半透
-            // 玻璃 + 高光描边，栏下内容透出来。
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: widget.selectedColor.withValues(alpha: 0.35),
-              border: Border.all(
-                color: Colors.white.withValues(alpha: 0.45),
-                width: 0.8,
+        child: Container(
+          key: const Key('grouped_nav_drama_center_circle'),
+          width: 52,
+          height: 52,
+          // 全部透明玻璃：中间圆钮也不用实色，选中色半透
+          // 玻璃 + 高光描边，栏下内容透出来。
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: widget.selectedColor.withValues(alpha: 0.35),
+            border: Border.all(
+              color: Colors.white.withValues(alpha: 0.45),
+              width: 0.8,
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: widget.selectedColor.withValues(alpha: 0.25),
+                blurRadius: 10,
+                offset: const Offset(0, 3),
               ),
-              boxShadow: [
-                BoxShadow(
-                  color: widget.selectedColor.withValues(alpha: 0.25),
-                  blurRadius: 10,
-                  offset: const Offset(0, 3),
-                ),
-              ],
-            ),
-            child: const Icon(
-              LucideIcons.play,
-              size: 26,
-              color: Colors.white,
-            ),
+            ],
           ),
+          child: const Icon(LucideIcons.play, size: 26, color: Colors.white),
         ),
       ),
     );
