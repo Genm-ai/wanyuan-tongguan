@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../widgets/home/home_scrape_progress_button.dart';
 import 'cloud_drive_screen.dart';
+import 'cloud_offline_panel.dart';
 import 'cloud_multimedia_body.dart';
 import 'mp_auto_offline_page.dart';
 
@@ -38,6 +39,22 @@ class _CloudTabPageState extends State<CloudTabPage> {
             height: 46,
             child: Row(
               children: [
+                // 网盘头像离线入口（2026-12-14 用户问去哪了）：
+                // 原挂首页网盘档品牌行头像，网盘移底栏后品牌行
+                // 没了、入口跟着丢；迁到网盘页分类行左侧头像，
+                // 点一下弹网盘离线（115/PikPak、磁力粘贴、
+                // 一键全部离线）。
+                Padding(
+                  padding: const EdgeInsets.only(left: 12),
+                  child: GestureDetector(
+                    key: const ValueKey('cloud_avatar_offline'),
+                    onTap: () => showPanOfflineDialog(context),
+                    child: const CircleAvatar(
+                      radius: 16,
+                      child: Icon(Icons.person, size: 18),
+                    ),
+                  ),
+                ),
                 Expanded(
                   child: ListView.separated(
                     scrollDirection: Axis.horizontal,

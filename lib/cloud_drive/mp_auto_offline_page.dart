@@ -172,7 +172,7 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                     ],
                     const SizedBox(height: 12),
                     if (_category == '发现') ...[
-                      const Text('网站最新视频，点订阅自动离线入库'),
+                      const Text('磁力站 JavDB 最新视频，卡片点订阅自动离线入库'),
                       const SizedBox(height: 8),
                       if (_discoverLoading)
                         const Center(child: CircularProgressIndicator())
@@ -188,7 +188,9 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                         const Text('暂无可订阅视频')
                       else
                         for (final m in _discover)
-                          ListTile(
+                          Card(
+                            margin: const EdgeInsets.only(bottom: 8),
+                            child: ListTile(
                             key: ValueKey('mp-discover-${m.number}'),
                             leading: m.poster.isEmpty
                                 ? const Icon(Icons.movie)
@@ -202,7 +204,8 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                             subtitle: Text(
                               '${m.number}'
                               '${m.releaseDate.isEmpty ? '' : ' · ${m.releaseDate}'}'
-                              '${m.hasCnsub ? ' · 中字' : ''}'),
+                              '${m.hasCnsub ? ' · 中字' : ''}'
+                              '${m.magnetsCount > 0 ? ' · 磁力${m.magnetsCount}条' : ''}'),
                             trailing: _store.isSubscribed(
                                     'code:${canonicalAvCodeKey(m.number)}')
                                 ? const Text('已订阅')
@@ -215,6 +218,7 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                                     },
                                     child: const Text('订阅'),
                                   ),
+                            ),
                           ),
                     ] else if (_category == '订阅') ...[
                       if (_store.subs.isEmpty)
