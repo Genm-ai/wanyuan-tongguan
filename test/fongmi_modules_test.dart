@@ -4,7 +4,10 @@ import 'package:fqapp/services/js_bridge.dart';
 import 'dart:typed_data';
 
 import 'package:fqapp/services/js_catvod_runtime.dart';
+import 'dart:math';
+
 import 'package:fqapp/services/ocr_service.dart';
+import 'package:fqapp/services/voice_activity.dart';
 
 void main() {
   group('Node.js 片源兼容层', () {
@@ -67,6 +70,60 @@ void main() {
       expect(srt, contains('00:00:01,000 --> 00:00:02,500'));
       expect(srt, contains('你好世界'));
       expect(srt, isNot(contains('00:00:03,000')));
+    });
+  });
+
+  group('语音段检测 VAD', () {
+    Uint8List pcm(List<(int, int)> spansMs, int totalMs) {
+      const rate = 16000;
+      final samples = totalMs * rate ~/ 1000;
+      final bytes = Uint8List(samples * 2);
+      final data = ByteData.sublistView(bytes);
+      for (var i = 0; i < samples; i++) {
+        final ms = i * 1000 ~/ rate;
+        final loud = spansMs.any((s) => ms >= s.$1 && ms < s.$2);
+        final v = loud ? (sin(i * 0.11) * 9000).round() : 20;
+        data.setInt16(i * 2, v, Endian.little);
+      }
+      return bytes;
+    }
+
+    test('检出两段语音并合并短停顿', () {
+      final segs = const VoiceActivityDetector().detect(
+        pcm([(500, 1500), (1700, 2600), (4000, 5200)], 6000),
+      );
+      expect(segs.length, 2);
+      expect(segs[0].startMs, lessThan(600));
+      expect(segs[0].endMs, greaterThan(2500));
+      expect(segs[1].startMs, inInclusiveRange(3800, 4100));
+    });
+
+    test('全静音无段', () {
+      expect(const VoiceActivityDetector().detect(pcm([], 2000)), isEmpty);
+    });
+
+    test('WAV PCM16 解析与双声道混音', () {
+      final body = pcm([(0, 100)], 100);
+      final wav = Uint8List(44 + body.length);
+      final d = ByteData.sublistView(wav);
+      wav.setRange(0, 4, 'RIFF'.codeUnits);
+      d.setUint32(4, 36 + body.length, Endian.little);
+      wav.setRange(8, 12, 'WAVE'.codeUnits);
+      wav.setRange(12, 16, 'fmt '.codeUnits);
+      d.setUint32(16, 16, Endian.little);
+      d.setUint16(20, 1, Endian.little);
+      d.setUint16(22, 1, Endian.little);
+      d.setUint32(24, 16000, Endian.little);
+      d.setUint32(28, 32000, Endian.little);
+      d.setUint16(32, 2, Endian.little);
+      d.setUint16(34, 16, Endian.little);
+      wav.setRange(36, 40, 'data'.codeUnits);
+      d.setUint32(40, body.length, Endian.little);
+      wav.setRange(44, wav.length, body);
+      final parsed = VoiceActivityDetector.parseWavPcm16(wav);
+      expect(parsed?.sampleRate, 16000);
+      expect(parsed?.pcm16.length, body.length);
+      expect(VoiceActivityDetector.parseWavPcm16(Uint8List(10)), isNull);
     });
   });
 }
