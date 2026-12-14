@@ -43,4 +43,27 @@ void main() {
     expect(kPluginMarketIndexMirrors.length, greaterThanOrEqualTo(2));
     expect(kPluginMarketProxies.length, greaterThanOrEqualTo(3));
   });
+
+  test('索引拉取新鲜源优先，jsDelivr 旧缓存只作最后兜底', () {
+    final candidates = kPluginMarketIndexCandidates;
+    expect(candidates.first, kPluginMarketIndexUrl);
+    // 加速前缀排在 jsDelivr 前：jsDelivr @main 长缓存会回旧
+    // 索引，在线导入版本号倒退就是它抢先（2026-12-15 定根）。
+    final jsdelivrAt = candidates.indexWhere((u) => u.contains('jsdelivr'));
+    expect(jsdelivrAt, candidates.length - 1);
+    expect(
+      candidates
+          .sublist(1, jsdelivrAt)
+          .every((u) => u.endsWith(kPluginMarketIndexUrl)),
+      isTrue,
+    );
+  });
+
+  test('镜像回旧索引判旧不倒退，空日期不误判', () {
+    expect(marketIndexIsStale('2026-12-14', '2026-12-15'), isTrue);
+    expect(marketIndexIsStale('2026-12-15', '2026-12-15'), isFalse);
+    expect(marketIndexIsStale('2026-12-15', '2026-12-14'), isFalse);
+    expect(marketIndexIsStale('', '2026-12-15'), isFalse);
+    expect(marketIndexIsStale('2026-12-14', ''), isFalse);
+  });
 }

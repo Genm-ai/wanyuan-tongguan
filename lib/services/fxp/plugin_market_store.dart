@@ -54,11 +54,33 @@ const List<String> kPluginMarketProxies = <String>[
   'https://gh-proxy.org/',
 ];
 
-/// 索引镜像候选：直连 raw → jsDelivr CDN → 加速前缀，失败自动换源。
+/// 索引镜像候选：直连 raw → jsDelivr CDN，失败自动换源。
 const List<String> kPluginMarketIndexMirrors = <String>[
   kPluginMarketIndexUrl,
   'https://cdn.jsdelivr.net/gh/hoyittvggfh45/fanren-apk-plugins@main/index.json',
 ];
+
+/// 索引实际拉取顺序（2026-12-15 在线导入版本号不对定根）：
+/// jsDelivr 对 @main 有长缓存，仓库刚更新时它还回旧索引
+/// （女优库显旧版 20261214slim3lyt、真版已是 …lyt2suren），
+/// 原顺序 raw 失败就落 jsDelivr、把旧版当新版显还写进缓存。
+/// 改新鲜源优先：直连 raw → 加速前缀（实测回新版）→
+/// jsDelivr 只作最后兜底。
+List<String> get kPluginMarketIndexCandidates => <String>[
+  kPluginMarketIndexUrl,
+  for (final proxy in kPluginMarketProxies) '$proxy$kPluginMarketIndexUrl',
+  ...kPluginMarketIndexMirrors.skip(1),
+];
+
+/// 拉到的索引比缓存还旧（镜像缓存未刷新）时判旧：顶层
+/// updatedAt 是 ISO 日期串，字典序即时间序；任一为空不判旧
+/// （没登记日期的老索引照常接纳）。
+bool marketIndexIsStale(String fetchedUpdatedAt, String cachedUpdatedAt) {
+  final fetched = fetchedUpdatedAt.trim();
+  final cached = cachedUpdatedAt.trim();
+  if (fetched.isEmpty || cached.isEmpty) return false;
+  return fetched.compareTo(cached) < 0;
+}
 
 /// FXPK 条目的载荷形态（pluginId 结构段）：一站一包口径
 /// `com.fanren.plugin.<形态>.<canon>`，形态段就是包内站行 kind
@@ -453,6 +475,17 @@ class PluginMarketStore {
       if (text != null) {
         final parsed = _parseIndexText(text);
         if (parsed != null) {
+          // 镜像回旧索引不许倒退：缓存更新就留缓存（版本号
+          // 显示倒退、在线导入下旧包都是这么来的）。
+          final cachedText = prefs.getString(_cacheKey);
+          final cachedParsed = (cachedText != null && cachedText.isNotEmpty)
+              ? _parseIndexText(cachedText)
+              : null;
+          if (cachedParsed != null &&
+              marketIndexIsStale(parsed.updatedAt, cachedParsed.updatedAt)) {
+            _applyParsed(cachedParsed);
+            return _entries;
+          }
           _applyParsed(parsed);
           await prefs.setString(_cacheKey, text);
           return _entries;
@@ -474,7 +507,7 @@ class PluginMarketStore {
     }
   }
 
-  ({String name, List<MarketPluginEntry> plugins, int minShellVersion})?
+  ({String name, List<MarketPluginEntry> plugins, int minShellVersion, String updatedAt})?
   _parseIndexText(String text) {
     try {
       final decoded = jsonDecode(text);
@@ -496,6 +529,7 @@ class PluginMarketStore {
         minShellVersion: rawMin is num
             ? rawMin.toInt()
             : int.tryParse('${rawMin ?? ''}') ?? 0,
+        updatedAt: '${decoded['updatedAt'] ?? ''}'.trim(),
       );
     } catch (_) {
       return null;
@@ -503,7 +537,7 @@ class PluginMarketStore {
   }
 
   void _applyParsed(
-    ({String name, List<MarketPluginEntry> plugins, int minShellVersion})
+    ({String name, List<MarketPluginEntry> plugins, int minShellVersion, String updatedAt})
     parsed,
   ) {
     _indexName = parsed.name;
@@ -515,10 +549,7 @@ class PluginMarketStore {
   }
 
   Future<String?> _fetchIndexText() async {
-    for (final url in <String>[
-      ...kPluginMarketIndexMirrors,
-      for (final proxy in kPluginMarketProxies) '$proxy$kPluginMarketIndexUrl',
-    ]) {
+    for (final url in kPluginMarketIndexCandidates) {
       try {
         final res = await http
             .get(Uri.parse(url))
