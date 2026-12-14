@@ -1311,6 +1311,71 @@ test('段德收反馈：私聊/群里/面板收存+回执+管理员清单+限流
   assert.match(html, /doFeedback/);
 });
 
+test('群反馈收集后删原消息：/feedback/反馈关键词/截图删，私聊不删，删失败不重试', async () => {
+  const { env } = await makeEnv();
+  const now = 1_700_000_000;
+  const sent = [];
+  const deps = { fetch: makeFetch({ sent }), now: () => now };
+  const group = { id: -1004456248152, type: 'supergroup' };
+  const priv = { id: 42, type: 'private' };
+  const user = { id: 42, first_name: '小明', username: 'xiaoming' };
+  const deletes = () => sent.filter((m) => m.url.endsWith('/deleteMessage'));
+  // 群里 /feedback：收录后删原消息，回执照常。
+  await handleRequest(hook({ message: {
+    message_id: 501, text: '/feedback 直播没源，12.124',
+    from: user, chat: group,
+  } }), env, deps);
+  assert.equal(deletes().length, 1);
+  assert.equal(deletes()[0].payload.chat_id, group.id);
+  assert.equal(deletes()[0].payload.message_id, 501);
+  assert.ok(sent.some((m) => /反馈收到了/.test(m.payload.text || '')));
+  // 群里「反馈：」关键词同样删。
+  await handleRequest(hook({ message: {
+    message_id: 502, text: '反馈：面板打不开', from: user, chat: group,
+  } }), env, deps);
+  assert.equal(deletes().length, 2);
+  assert.equal(deletes()[1].payload.message_id, 502);
+  // 群里截图 + caption 反馈同样收+删。
+  await handleRequest(hook({ message: {
+    message_id: 503, caption: '反馈：按钮字体看不见',
+    photo: [{ file_id: 'shot' }], from: user, chat: group,
+  } }), env, deps);
+  assert.equal(deletes().length, 3);
+  assert.equal(deletes()[2].payload.message_id, 503);
+  let log = JSON.parse(env.TG_AUTH.map.get('feedback:log')).items;
+  assert.equal(log.length, 3);
+  assert.equal(log[2].photo_file_id, 'shot');
+  // 私聊反馈不删用户消息。
+  await handleRequest(hook({ message: {
+    message_id: 601, text: '/feedback 私聊的问题', from: user, chat: priv,
+  } }), env, deps);
+  assert.equal(deletes().length, 3);
+  // 删失败（deleteMessage 抛错）：不重试、不报错，回执照常、反馈已落账。
+  const failSent = [];
+  const baseFetch = makeFetch({ sent: failSent });
+  const failFetch = async (url, init) => {
+    if (url.endsWith('/deleteMessage')) {
+      failSent.push({ url, payload: JSON.parse(init.body) });
+      throw new Error('no admin rights');
+    }
+    return baseFetch(url, init);
+  };
+  await handleRequest(hook({ message: {
+    message_id: 504, text: '/feedback 删不掉也别刷屏', from: user, chat: group,
+  } }), env, { fetch: failFetch, now: () => now });
+  assert.equal(failSent.filter((m) =>
+    m.url.endsWith('/deleteMessage')).length, 1);
+  assert.ok(failSent.some((m) => /反馈收到了/.test(m.payload.text || '')));
+  log = JSON.parse(env.TG_AUTH.map.get('feedback:log')).items;
+  assert.equal(log.length, 5);
+  // 没收录不删：已达每日上限的群反馈原消息留着（用户还能改发）。
+  await handleRequest(hook({ message: {
+    message_id: 505, text: '/feedback 第六条超限', from: user, chat: group,
+  } }), env, deps);
+  assert.equal(deletes().length, 3);
+  assert.ok(sent.some((m) => /已达 5 条上限/.test(m.payload.text || '')));
+});
+
 test('签到卡 60 秒自动消失：waitUntil 延时删 + 队列落盘', async () => {
   const { env } = await makeEnv();
   const sent = [];

@@ -2011,9 +2011,23 @@ const FEEDBACK_PROMPT =
   '（如 12.122）。\n例如：/feedback 直播页黄按钮字体看不见，12.121\n' +
   '也可以直接发下一条消息（10 分钟内），我按反馈收。每天最多 5 条。';
 
-async function feedbackReply(env, fetchImpl, now, user, chatId, payload) {
+/// deleteMsg：群里反馈收集落账后删原消息（2026-12-14 用户令
+/// 「机器人收集的反馈要拉取消消息」，不留在群里）；只在真收录
+/// （r.ok）时删，限流/额度满没收录的不删，用户还能改发。私聊
+/// 不传 deleteMsg，不删用户消息。删失败（无管理员权限/消息已删）
+/// 不重试不报错刷屏，回执照常发。
+async function feedbackReply(env, fetchImpl, now, user, chatId, payload,
+  deleteMsg = null) {
   const r = await submitFeedback(env, fetchImpl, now, user, payload);
   if (r.error === 'not_member' || r.error === 'lookup_failed') return false;
+  if (r.ok && deleteMsg?.message_id != null) {
+    try {
+      await tgApi(env, 'deleteMessage', {
+        chat_id: deleteMsg.chat_id ?? chatId,
+        message_id: deleteMsg.message_id,
+      }, fetchImpl);
+    } catch (_) {}
+  }
   const text = r.ok
     ? `✅ 反馈收到了，谢谢！已记入 bug 清单排队改善（今天还能再发 ${r.left} 条）。`
     : r.error === 'rate_limited'
@@ -2876,11 +2890,17 @@ async function handleRequestInner(request, env, deps = {}) {
         await handleBotAction(benv, fetchImpl, now, 'download',
           tgId, chatId, msg.from);
       } else if (command === '/feedback' || command === '/bug' ||
-          text.startsWith('反馈')) {
-        // 群里反馈：/feedback 说明（可回复截图消息带 caption）；
+          text.startsWith('反馈') ||
+          /^\/(feedback|bug)(@\w+)?(\s|$)/i.test((msg.caption || '').trim()) ||
+          (msg.caption || '').trim().startsWith('反馈')) {
+        // 群里反馈：/feedback 说明、「反馈：…」、截图+caption；
         // 只回执收到，内容进清单不回显刷屏；空内容私发提示。
-        const fbText = (text.replace(/^\/(feedback|bug)(@\w+)?\s*/i, '')
-          .replace(/^反馈[:：\s]*/, '') || msg.caption || '').trim();
+        // 收集落账后删原消息，不留在群里（私聊不删）。
+        const caption = typeof msg.caption === 'string'
+          ? msg.caption.trim() : '';
+        const fbText = ((text || caption)
+          .replace(/^\/(feedback|bug)(@\w+)?\s*/i, '')
+          .replace(/^反馈[:：\s]*/, '')).trim();
         const photo = Array.isArray(msg.photo) && msg.photo.length
           ? msg.photo[msg.photo.length - 1].file_id : '';
         if (!fbText && !photo) {
@@ -2888,7 +2908,8 @@ async function handleRequestInner(request, env, deps = {}) {
             tgId, chatId, msg.from);
         } else {
           await feedbackReply(benv, fetchImpl, now, msg.from, chatId,
-            { text: fbText, photoFileId: photo, source: 'group' });
+            { text: fbText, photoFileId: photo, source: 'group' },
+            { chat_id: chatId, message_id: msg.message_id });
         }
       } else if (command === '/bugs') {
         // 管理员拉反馈清单（只认用户本人，别人发不回清单）。
