@@ -7,10 +7,16 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../actress/actress_models.dart' show canonicalAvCodeKey;
+import '../actress/javdb_api.dart';
 import 'mp_auto_offline.dart';
 
+/// 发现列表取数（生产 JavDB 最新作品，测试注入假件）。
+typedef MpDiscoverLoader = Future<List<JavdbMovie>> Function();
+
 class MpAutoOfflinePage extends StatefulWidget {
-  const MpAutoOfflinePage({super.key});
+  const MpAutoOfflinePage({super.key, this.discoverLoader});
+  final MpDiscoverLoader? discoverLoader;
   @override
   State<MpAutoOfflinePage> createState() => _MpAutoOfflinePageState();
 }
@@ -20,12 +26,36 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
   var _running = false;
   String _note = '';
   // MP 网站版式：左边分类栏选类，右边视频/任务列表。
-  String _category = '全部';
+  String _category = '发现';
+  List<JavdbMovie> _discover = const [];
+  bool _discoverLoading = true;
+  String _discoverError = '';
 
   @override
   void initState() {
     super.initState();
     unawaited(_store.ensureLoaded());
+    unawaited(_loadDiscover());
+  }
+
+  Future<void> _loadDiscover() async {
+    setState(() { _discoverLoading = true; _discoverError = ''; });
+    try {
+      final loader = widget.discoverLoader ??
+          () => JavdbApiClient().latestMovies();
+      final movies = await loader();
+      if (!mounted) return;
+      setState(() {
+        _discover = [for (final m in movies) if (m.number.isNotEmpty) m];
+        _discoverLoading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _discoverLoading = false;
+        _discoverError = '网站视频列表加载失败，点重试';
+      });
+    }
   }
 
   Future<void> _run() async {
@@ -91,9 +121,10 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
         listenable: _store,
         builder: (context, _) {
           final cats = <String>[
-            '全部', '等待', '离线中', '已入库', '失败', '订阅',
+            '发现', '全部', '等待', '离线中', '已入库', '失败', '订阅',
           ];
           int countOf(String c) => switch (c) {
+            '发现' => _discover.length,
             '订阅' => _store.subs.where((e) => e.enabled).length,
             '全部' => _store.tasks.length,
             _ => _store.tasks.where((t) => t.status.label == c).length,
@@ -140,7 +171,52 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                       Text(_note, key: const ValueKey('mp-auto-note')),
                     ],
                     const SizedBox(height: 12),
-                    if (_category == '订阅') ...[
+                    if (_category == '发现') ...[
+                      const Text('网站最新视频，点订阅自动离线入库'),
+                      const SizedBox(height: 8),
+                      if (_discoverLoading)
+                        const Center(child: CircularProgressIndicator())
+                      else if (_discoverError.isNotEmpty) ...[
+                        Text(_discoverError,
+                            key: const ValueKey('mp-discover-error')),
+                        TextButton(
+                          key: const ValueKey('mp-discover-retry'),
+                          onPressed: _loadDiscover,
+                          child: const Text('重试'),
+                        ),
+                      ] else if (_discover.isEmpty)
+                        const Text('暂无可订阅视频')
+                      else
+                        for (final m in _discover)
+                          ListTile(
+                            key: ValueKey('mp-discover-${m.number}'),
+                            leading: m.poster.isEmpty
+                                ? const Icon(Icons.movie)
+                                : Image.network(m.poster, width: 44,
+                                    height: 60, fit: BoxFit.cover,
+                                    errorBuilder: (_, _, _) =>
+                                        const Icon(Icons.movie)),
+                            title: Text(
+                              m.title.isEmpty ? m.number : m.title,
+                              maxLines: 2, overflow: TextOverflow.ellipsis),
+                            subtitle: Text(
+                              '${m.number}'
+                              '${m.releaseDate.isEmpty ? '' : ' · ${m.releaseDate}'}'
+                              '${m.hasCnsub ? ' · 中字' : ''}'),
+                            trailing: _store.isSubscribed(
+                                    'code:${canonicalAvCodeKey(m.number)}')
+                                ? const Text('已订阅')
+                                : FilledButton(
+                                    key: ValueKey('mp-subscribe-${m.number}'),
+                                    onPressed: () async {
+                                      await _store.toggleCode(m.number,
+                                          title: m.title);
+                                      unawaited(_run());
+                                    },
+                                    child: const Text('订阅'),
+                                  ),
+                          ),
+                    ] else if (_category == '订阅') ...[
                       if (_store.subs.isEmpty)
                         const Text('暂无订阅：女优页点「订阅自动化」，或右上角订阅番号'),
                       for (final sub in _store.subs)
