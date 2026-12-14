@@ -60,7 +60,13 @@ curl -fsS "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
 echo
 curl -fsS "https://api.telegram.org/bot${BOT_TOKEN}/setChatMenuButton" \
   -H 'content-type: application/json' \
-  -d "{\"menu_button\":{\"type\":\"web_app\",\"text\":\"鸿蒙视界面板\",\"web_app\":{\"url\":\"$PANEL_URL\"}}}"
+  -d "{\"menu_button\":{\"type\":\"web_app\",\"text\":\"万源同观面板\",\"web_app\":{\"url\":\"$PANEL_URL\"}}}"
+echo
+# 命令菜单（含群里 /menu 呼唤、/checkin 签到；群命令靠 webhook
+# message 更新，allowed_updates 已含 message）
+curl -fsS "https://api.telegram.org/bot${BOT_TOKEN}/setMyCommands" \
+  -H 'content-type: application/json' \
+  -d '{"commands":[{"command":"menu","description":"群菜单·打开面板/注册/签到"},{"command":"start","description":"主菜单·要注册ID"},{"command":"checkin","description":"签到保活"},{"command":"panel","description":"打开面板"},{"command":"mydev","description":"我的设备"},{"command":"status","description":"鉴权状态"},{"command":"download","description":"软件下载"},{"command":"help","description":"使用帮助"}]}'
 echo
 # 新机器人（可选）：webhook 指 /bot2、菜单按钮同指 Vercel 面板，
 # 与旧机器人共用存储/绑定/预设池；还须把新机器人拉进鸿蒙群设
@@ -72,7 +78,7 @@ if [ -n "${BOT_TOKEN_2:-}" ]; then
   echo
   curl -fsS "https://api.telegram.org/bot${BOT_TOKEN_2}/setChatMenuButton" \
     -H 'content-type: application/json' \
-    -d "{\"menu_button\":{\"type\":\"web_app\",\"text\":\"鸿蒙视界面板\",\"web_app\":{\"url\":\"$PANEL_URL\"}}}"
+    -d "{\"menu_button\":{\"type\":\"web_app\",\"text\":\"万源同观面板\",\"web_app\":{\"url\":\"$PANEL_URL\"}}}"
   echo
   echo "新机器人 webhook -> $AUTH_BASE_URL/bot2（记得拉进鸿蒙群设管理员）"
 fi

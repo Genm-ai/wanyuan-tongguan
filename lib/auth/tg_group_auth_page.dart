@@ -33,6 +33,7 @@ class _TgGroupAuthPageState extends State<TgGroupAuthPage> {
   @override
   void initState() {
     super.initState();
+    TgGroupAuth.instance.fetchLatestUpdate();
     _scheduleAutoCheck();
   }
 
@@ -127,6 +128,8 @@ class _TgGroupAuthPageState extends State<TgGroupAuthPage> {
             padding: const EdgeInsets.all(16),
             children: [
               Text(statusText, style: Theme.of(context).textTheme.titleMedium),
+              const SizedBox(height: 12),
+              const TgAuthUpdateBanner(),
               const SizedBox(height: 12),
               // 2 分钟退出倒计时明示（用户令）：未验证时常驻显示。
               ValueListenableBuilder<int?>(
@@ -254,6 +257,7 @@ class _TgCheckinGatePageState extends State<TgCheckinGatePage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    TgGroupAuth.instance.fetchLatestUpdate();
     _schedule();
   }
 
@@ -324,6 +328,8 @@ class _TgCheckinGatePageState extends State<TgCheckinGatePage>
             style: Theme.of(context).textTheme.titleLarge,
           ),
           const SizedBox(height: 12),
+          const TgAuthUpdateBanner(),
+          const SizedBox(height: 12),
           const Text(
             '去鸿蒙群签到后才能进软件界面。\n\n'
             '① 点下面「打开面板签到」，进机器人面板点「今日签到」；\n'
@@ -357,6 +363,66 @@ class _TgCheckinGatePageState extends State<TgCheckinGatePage>
           ],
         ],
       ),
+    );
+  }
+}
+
+/// 有新版本提示横幅（2026-12-14 用户令「每次发新版本鉴权弹窗
+/// 要新增提示更新软件」）：服务端下发最新版比本机新才显，入口
+/// 跳机器人面板软件下载页签（或直接下安装包）；老版本鉴权进
+/// 不去的装最新版，面板自动注册。已是最新/拉不到不显。
+class TgAuthUpdateBanner extends StatelessWidget {
+  const TgAuthUpdateBanner({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<
+        ({String tag, String? apkUrl, String pageUrl})?>(
+      valueListenable: TgGroupAuth.instance.latestUpdate,
+      builder: (context, update, _) {
+        if (update == null) return const SizedBox.shrink();
+        return Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: Theme.of(context).colorScheme.primaryContainer,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '📦 有新版本 ${update.tag}，建议更新软件。'
+                '老版本鉴权进不去的装最新版后打开机器人面板自动注册。',
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onPrimaryContainer,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 8),
+              FilledButton(
+                onPressed: () => launchUrl(
+                  Uri.parse(
+                    'https://t.me/'
+                    '${kTgAuthBotUsername.replaceFirst('@', '')}?start=panel',
+                  ),
+                  mode: LaunchMode.externalApplication,
+                ),
+                child: const Text('打开面板下载最新版'),
+              ),
+              if (update.apkUrl != null && update.apkUrl!.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                OutlinedButton(
+                  onPressed: () => launchUrl(
+                    Uri.parse(update.apkUrl!),
+                    mode: LaunchMode.externalApplication,
+                  ),
+                  child: const Text('直接下载安装包'),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
     );
   }
 }

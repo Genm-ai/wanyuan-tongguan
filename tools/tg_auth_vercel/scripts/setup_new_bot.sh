@@ -23,7 +23,7 @@ curl -fsS "$API/setWebhook" -H 'content-type: application/json' \
   -d "{\"url\":\"$AUTH_BASE_URL/bot2\",\"secret_token\":\"$SECRET\",\"allowed_updates\":[\"message\",\"callback_query\",\"my_chat_member\",\"chat_member\"]}"
 echo
 curl -fsS "$API/setChatMenuButton" -H 'content-type: application/json' \
-  -d "{\"menu_button\":{\"type\":\"web_app\",\"text\":\"鸿蒙视界面板\",\"web_app\":{\"url\":\"$PANEL_URL\"}}}"
+  -d "{\"menu_button\":{\"type\":\"web_app\",\"text\":\"万源同观面板\",\"web_app\":{\"url\":\"$PANEL_URL\"}}}"
 echo
 curl -fsS "$API/setMyCommands" -H 'content-type: application/json' \
   -d '{"commands":[{"command":"start","description":"直接注册"},{"command":"panel","description":"打开面板"},{"command":"mydev","description":"我的设备"},{"command":"status","description":"鉴权状态"},{"command":"download","description":"软件下载"},{"command":"help","description":"使用帮助"}]}'

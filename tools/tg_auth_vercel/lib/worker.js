@@ -46,6 +46,11 @@
 //                    只写一次，重复签到读缓存回执不重写不重发群。
 //   checkin:board  → {entries:{<tg_id>:{name,points,streak,day}}}
 //                    积分榜聚合（只在签到成功时写、留前 100 名）。
+//   profile:<tg_id> → {first_at}  首次开户（第一次打开面板落盘）
+//   visits         → {day, today, total, ids:[今日已记 tg_id]}
+//                    面板访问计数（2026-12-14 面板改版）：每人每天
+//                    只记一次、一次一写，重复打开零写不烧额度。
+//   notified:release → {tag, at}  新版群通知已发标记（防重复发同一版）
 
 const REG_TTL_SECONDS = 24 * 3600; // 未绑定 ID 有效期 24 小时（2026-12-13 用户令），过期作废；一号只领一个，换 ID 旧报废
 // KV 多留 1 小时：过期码能明示 expired、已用码能幂等回放/明示 used，
@@ -70,6 +75,7 @@ const GROUP_ID_CACHE_MS = 10 * 60 * 1000;
 const groupIdCache = new WeakMap();
 const memberCache = new WeakMap();
 const releaseMemCache = new WeakMap();
+const notifiedMemCache = new WeakMap();
 const INITDATA_MAX_AGE_SECONDS = 24 * 3600;
 // 面板直达 Vercel（2026-12-13 用户报面板 1027）：CF 额度满时
 // tgauth 面板页直接 1027 打不开，菜单/机器人按钮一律指 Vercel。
@@ -551,13 +557,25 @@ async function checkinStatus(env, tgId, now) {
   };
 }
 
-// 给 /check、claim 成功回执附今日签到状态（壳据此盖签到提示页）。
-async function withCheckin(env, unlock, tgId, now) {
+// 给 /check、claim 成功回执附今日签到状态（壳据此盖签到提示页）
+// + 最新版摘要（壳鉴权页/签到页有新版显「提示更新软件」入口），
+// 并顺带查发新版群通知（防重复标记，见 maybeNotifyRelease）。
+async function withCheckin(env, unlock, tgId, now, fetchImpl = fetch) {
+  let out = unlock;
   try {
-    return { ...unlock, checkin: await checkinStatus(env, tgId, now) };
+    out = { ...out, checkin: await checkinStatus(env, tgId, now) };
   } catch (_) {
-    return unlock; // 签到状态读不到不挡鉴权回执，壳字段缺失不盖页。
+    // 签到状态读不到不挡鉴权回执，壳字段缺失不盖页。
   }
+  try {
+    const release = await latestRelease(env, fetchImpl, now);
+    const latest = latestSummary(release);
+    if (latest) out = { ...out, latest };
+    await maybeNotifyRelease(env, fetchImpl, now, release);
+  } catch (_) {
+    // 最新版读不到壳不显更新提示，不挡鉴权。
+  }
+  return out;
 }
 
 async function checkinBoard(env) {
@@ -1108,6 +1126,114 @@ export async function verifyInitData(initData, botToken, nowSeconds) {
 // 以后每版发布面板自动最新，用户在面板软件下载页签找下载。
 // ---------------------------------------------------------------------------
 
+export function releaseNotesExcerpt(body) {
+  if (typeof body !== 'string') return '';
+  const lines = body.split(/\r?\n/)
+    .map((l) => l.replace(/^#+\s*/, '').replace(/^[-*]\s*/, '')
+      .replace(/\*\*/g, '').trim())
+    .filter((l) => l && !/^https?:\/\//.test(l));
+  return lines.slice(0, 6).join('\n').slice(0, 600);
+}
+
+/// 壳更新提示用的最新版摘要（/check、claim 回执带 latest）：
+/// 壳拿 tag 与本机版本比，有新版在鉴权页/签到页显「提示更新
+/// 软件」入口（2026-12-14 用户令）。拉不到回 null，壳不显不锁。
+function latestSummary(release) {
+  if (!release?.tag) return null;
+  return {
+    tag: release.tag,
+    page_url: release.page_url,
+    apk_url: release.apk?.url ?? null,
+    published_at: release.published_at ?? null,
+  };
+}
+
+/// 发新版自动群通知（2026-12-14 用户令「每次发新版本机器人群里
+/// 发通知」）：面板打开/软件 /check/机器人下载命令时顺带查最新
+/// Release（10 分钟缓存），tag 与已通知标记不同才发；先落标记
+/// 再发，标记写失败（额度满）就不发——宁可下次补发，不许同一
+/// 版在群里刷屏。文案明示老版本装最新版、面板自动注册（群里
+/// 鉴权进不去的是旧版本用户，截图还写频道鉴权，不查服务端）。
+async function maybeNotifyRelease(env, fetchImpl, now, release) {
+  try {
+    if (!release?.tag) return false;
+    const chatId = await groupChatId(env);
+    if (!chatId) return false;
+    if (notifiedMemCache.get(env.TG_AUTH) === release.tag) return false;
+    const raw = await safeGet(env, 'notified:release');
+    let notifiedTag = null;
+    try { notifiedTag = raw ? JSON.parse(raw).tag : null; } catch (_) {}
+    if (notifiedTag === release.tag) {
+      notifiedMemCache.set(env.TG_AUTH, release.tag);
+      return false;
+    }
+    const marked = await safePut(env, 'notified:release',
+      JSON.stringify({ tag: release.tag, at: now() }));
+    if (!marked) return false;
+    notifiedMemCache.set(env.TG_AUTH, release.tag);
+    const lines = [
+      `📦 万源同观新版本 ${release.tag} 已发布`,
+    ];
+    if (release.notes) lines.push('', '更新要点：', release.notes);
+    lines.push('',
+      '老版本鉴权进不去的：装最新版后打开机器人面板自动注册，' +
+      '不用再输旧注册 ID；已绑定的覆盖安装即可，数据不丢。',
+      '点下面「打开面板下载」进软件下载页签，或直接下载安装包。');
+    const rows = [[
+      { text: '打开面板下载', url: `https://t.me/${botUsernameOf(env)}?start=panel` },
+    ]];
+    if (release.apk?.url) {
+      rows[0].push({ text: '直接下载安装包', url: release.apk.url });
+    }
+    rows.push([{ text: '打开发布页', url: release.page_url }]);
+    await tgApi(env, 'sendMessage', {
+      chat_id: chatId,
+      text: lines.join('\n'),
+      reply_markup: { inline_keyboard: rows },
+    }, fetchImpl);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/// 面板访问计数+首次开户（面板改版个人中心）：每人每天只记
+/// 一次（visits.ids 今日名单判重），新访客才写一次 visits；
+/// 首次打开面板落 profile 一次。写失败不挡面板（计数显旧值）。
+async function panelVisitStats(env, tgId, now) {
+  const today = checkinDay(now());
+  let visits = { day: today, today: 0, total: 0, ids: [] };
+  const raw = await safeGet(env, 'visits');
+  if (raw) {
+    try {
+      const rec = JSON.parse(raw);
+      if (rec && typeof rec.total === 'number') visits = rec;
+    } catch (_) {}
+  }
+  if (visits.day !== today) {
+    visits = { day: today, today: 0, total: visits.total || 0, ids: [] };
+  }
+  const id = String(tgId);
+  if (!visits.ids.includes(id)) {
+    visits.ids.push(id);
+    if (visits.ids.length > 5000) visits.ids = visits.ids.slice(-5000);
+    visits.today += 1;
+    visits.total += 1;
+    await safePut(env, 'visits', JSON.stringify(visits));
+  }
+  let firstAt = null;
+  const profRaw = await safeGet(env, `profile:${tgId}`);
+  if (profRaw) {
+    try { firstAt = JSON.parse(profRaw).first_at ?? null; } catch (_) {}
+  }
+  if (!firstAt) {
+    firstAt = now();
+    await safePut(env, `profile:${tgId}`,
+      JSON.stringify({ first_at: firstAt }));
+  }
+  return { today: visits.today, total: visits.total, first_at: firstAt };
+}
+
 export async function latestRelease(env, fetchImpl, now) {
   const repo = env.RELEASE_REPO || DEFAULT_RELEASE_REPO;
   const fallback = {
@@ -1171,6 +1297,9 @@ export async function latestRelease(env, fetchImpl, now) {
           ? apk.digest.slice('sha256:'.length)
           : null,
       sha256_url: shaAsset?.browser_download_url ?? null,
+      // 更新要点摘录（发版群通知+面板下载页用）：发布说明前几行，
+      // 去 markdown 标记截断，不编造。
+      notes: releaseNotesExcerpt(rel.body),
       dynamic: true,
     };
     releaseMemCache.set(env.TG_AUTH, { at: now(), data });
@@ -1220,12 +1349,35 @@ function panelKeyboard(env) {
       { text: '📅 签到保活', callback_data: 'checkin' },
     ],
     [{ text: '查绑定状态', callback_data: 'status' }],
-    [{ text: '打开鸿蒙视界面板', web_app: { url: panelUrl } }],
+    [{ text: '打开万源同观面板', web_app: { url: panelUrl } }],
     [{ text: '使用说明', callback_data: 'help' }],
   ];
   rows[3].push({ text: '进鸿蒙群', url: env.CHANNEL_URL || DEFAULT_GROUP_URL });
   return { inline_keyboard: rows };
 }
+
+/// 群里菜单键盘：web_app 按钮 Telegram 只让私聊发，群里「打开
+/// 面板」走 t.me 深链进私聊再点 web_app 按钮（带身份）。
+function groupKeyboard(env) {
+  return { inline_keyboard: [
+    [
+      { text: '打开面板', url: `https://t.me/${botUsernameOf(env)}?start=panel` },
+      { text: '直接注册', callback_data: 'reg' },
+    ],
+    [
+      { text: '📅 签到保活', callback_data: 'checkin' },
+      { text: '软件下载', callback_data: 'download' },
+    ],
+    [{ text: '使用说明', callback_data: 'help' }],
+  ] };
+}
+
+const MENU_TEXT =
+  '万源同观 · 鸿蒙群菜单\n' +
+  '点「打开面板」自动注册/签到/下载最新版；' +
+  '点「直接注册」注册 ID 私发本人；每天签到保活鉴权 ID，' +
+  '没签到软件提示去群里签到。\n' +
+  '老版本鉴权进不去的装最新版，面板自动注册。';
 
 const HELP_TEXT =
   '使用说明：\n' +
@@ -1428,6 +1580,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
   }
   if (action === 'download') {
     const rel = await latestRelease(env, fetchImpl, now);
+    await maybeNotifyRelease(env, fetchImpl, now, rel);
     const lines = ['软件下载（最新版，面板里也能找）：'];
     if (rel.tag) lines.push(`版本：${rel.tag}`);
     if (rel.apk) lines.push(`安装包：${rel.apk.url}`);
@@ -1436,9 +1589,13 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
     await botReply(env, fetchImpl, chatId, lines.join('\n'));
     return true;
   }
+  if (action === 'menu') {
+    await botReply(env, fetchImpl, chatId, MENU_TEXT);
+    return true;
+  }
   if (action === 'panel') {
     await botReply(env, fetchImpl, chatId,
-      '点下面「打开鸿蒙视界面板」进面板：我的绑定 / 站点大厅 / 软件下载。');
+      '点下面「打开万源同观面板」进面板：订阅中心 / 站点大厅 / 软件下载 / 个人中心。');
     return true;
   }
   if (action === 'channel') {
@@ -1450,7 +1607,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
   await botReply(env, fetchImpl, chatId,
     '欢迎使用鸿蒙视界鉴权机器人（鸿蒙群鉴权）。\n' +
     '点「直接注册」：在鸿蒙群内直接发注册 ID，回软件填好验证即可；不在群先点「进鸿蒙群」；' +
-    '点「打开鸿蒙视界面板」看绑定状态、站点大厅和最新版下载。');
+    '点「打开万源同观面板」看绑定状态、站点大厅和最新版下载。');
   return true;
 }
 
@@ -1505,6 +1662,13 @@ async function handleRequestInner(request, env, deps = {}) {
       });
     }
     if (url.pathname === '/api/ping') return json({ ok: true, ts: now() });
+    if (url.pathname === '/api/latest') {
+      // 壳鉴权页/签到页查新版（未绑定老版本也要能提示更新）：
+      // 回最新版摘要，顺带触发发新版群通知（防重复）。
+      const release = await latestRelease(env, fetchImpl, now);
+      await maybeNotifyRelease(env, fetchImpl, now, release);
+      return json({ ok: true, latest: latestSummary(release) });
+    }
     return json({ ok: true, service: 'hongmeng-tg-auth' });
   }
   if (request.method === 'OPTIONS') return json({ ok: true });
@@ -1555,7 +1719,7 @@ async function handleRequestInner(request, env, deps = {}) {
           if (!wrote) return json({ in_group: false, reason: 'quota_exceeded' });
           return json(await withCheckin(env,
             await issueUnlock(env, body.device_id, done.tg_id, now, fetchImpl),
-            done.tg_id, now));
+            done.tg_id, now, fetchImpl));
         }
         return json({ in_group: false, reason: 'used_reg' });
       }
@@ -1565,7 +1729,7 @@ async function handleRequestInner(request, env, deps = {}) {
       if (preset?.ok) {
         return json(await withCheckin(env,
           await issueUnlock(env, body.device_id, preset.tgId, now, fetchImpl),
-          preset.tgId, now));
+          preset.tgId, now, fetchImpl));
       }
       if (preset?.error) {
         return json({ in_group: false, reason: preset.error, tg_id: preset.tg_id });
@@ -1597,7 +1761,7 @@ async function handleRequestInner(request, env, deps = {}) {
     await safeDelete(env, `regof:${rec.tg_id}`);
     return json(await withCheckin(env,
       await issueUnlock(env, body.device_id, rec.tg_id, now, fetchImpl),
-      rec.tg_id, now));
+      rec.tg_id, now, fetchImpl));
   }
 
   if (url.pathname === '/check') {
@@ -1651,7 +1815,7 @@ async function handleRequestInner(request, env, deps = {}) {
     } catch (_) {}
     return json(await withCheckin(env,
       await issueUnlock(env, body.device_id, tg_id, now, fetchImpl),
-      tg_id, now));
+      tg_id, now, fetchImpl));
   }
 
   if (url.pathname === '/api/panel' || url.pathname === '/api/reg' ||
@@ -1695,13 +1859,17 @@ async function handleRequestInner(request, env, deps = {}) {
       return json({ ok: true, reg_id: issued.regId,
         expires_in: issued.expiresIn, rebound: issued.rebound });
     }
-    const [member, resolved, release, checkin, boardView] = await Promise.all([
-      checkMember(env, user.id, fetchImpl),
-      resolveBound(env, user.id, body.device_id),
-      latestRelease(env, fetchImpl, now),
-      checkinStatus(env, user.id, now),
-      checkinBoardView(env, user.id),
-    ]);
+    const [member, resolved, release, checkin, boardView, visits] =
+      await Promise.all([
+        checkMember(env, user.id, fetchImpl),
+        resolveBound(env, user.id, body.device_id),
+        latestRelease(env, fetchImpl, now),
+        checkinStatus(env, user.id, now),
+        checkinBoardView(env, user.id),
+        panelVisitStats(env, user.id, now),
+      ]);
+    // 打开面板顺带查发新版群通知（同一版只发一次）。
+    await maybeNotifyRelease(env, fetchImpl, now, release);
     // 点开面板自动注册：自动检测在不在鸿蒙群，在群且未绑定自动
     // 分发注册 ID（不用点注册按钮）；不在群不发码提示进群；
     // 已绑定不发码显设备，换设备仍走按钮二次确认重绑。
@@ -1736,6 +1904,17 @@ async function handleRequestInner(request, env, deps = {}) {
         id: user.id,
         first_name: user.first_name ?? '',
         username: user.username ?? '',
+        photo_url: user.photo_url ?? '',
+      },
+      // 个人中心（面板改版）：首次开户/访问计数/今日签到人数，
+      // 全是服务端真实计数；拿不到的（TG 注册时间/数据中心/
+      // 风控）面板显「—」，不编造。
+      profile: {
+        first_at: visits.first_at,
+        visits_today: visits.today,
+        visits_total: visits.total,
+        checkins_today: Object.values(await checkinBoard(env))
+          .filter((e) => e.day === checkin.day).length,
       },
       channel: {
         known: member.ok,
@@ -1797,7 +1976,7 @@ async function handleRequestInner(request, env, deps = {}) {
     // 退群立即失效：chat_member 更新（须 webhook allowed_updates
     // 含 chat_member、机器人为群管理员）或群消息 left_chat_member，
     // 一旦确认退出鸿蒙群立即删绑定，凭证作废不能续期。
-    const knownChatId = await groupChatId(benv);
+    let knownChatId = await groupChatId(benv);
     const cm = body.chat_member;
     if (cm?.chat?.id && cm?.new_chat_member?.user?.id &&
         String(cm.chat.id) === String(knownChatId) &&
@@ -1842,14 +2021,62 @@ async function handleRequestInner(request, env, deps = {}) {
             { value: String(discovered), at: Date.now() });
         } catch (_) {}
       }
+      knownChatId = String(discovered);
       if (body.my_chat_member) return json({ ok: true, discovered });
     }
     const msg = body.message;
     const tgId = msg?.from?.id;
     const chatId = msg?.chat?.id;
-    if (!tgId || !chatId || msg.chat.type !== 'private') return json({ ok: true });
+    if (!tgId || !chatId) return json({ ok: true });
     const text = typeof msg.text === 'string' ? msg.text.trim() : '';
-    const command = text.split(/\s+/)[0].toLowerCase().replace(/@\w+$/, '');
+    const rawCommand = text.split(/\s+/)[0].toLowerCase();
+    const command = rawCommand.replace(/@\w+$/, '');
+    const commandTarget = (rawCommand.match(/@(\w+)$/) || [])[1] || '';
+    // 群内命令（2026-12-14 用户报「机器人在群里呼唤不出来」定根：
+    // 此前群消息在入口被整段丢弃、/menu 也不在命令表，群里发
+    // /menu@机器人 永远不回）。口径：只认鸿蒙群、只回命令
+    // （普通群聊不插话防刷屏）、带 @别的机器人 的命令不抢；
+    // 菜单不带个人信息，能在群里发话即在群，不再查成员
+    // （匿名管理员/查群抖动也不哑巴）；注册/签到等动作仍走
+    // handleBotAction 查在群、个人信息私发本人。别群一律不回
+    // （群外不回口径不变）。隐私模式下带 @机器人 的命令与
+    // 管理员身份都能收到，部署后群里发 /menu 真验。
+    if (msg.chat.type !== 'private') {
+      if (!knownChatId || String(chatId) !== String(knownChatId)) {
+        return json({ ok: true });
+      }
+      if (commandTarget &&
+          commandTarget !== botUsernameOf(benv).toLowerCase()) {
+        return json({ ok: true });
+      }
+      if (command === '/menu' || command === '/start' ||
+          command === '/panel' || text === '菜单') {
+        await tgApi(benv, 'sendMessage', {
+          chat_id: chatId,
+          text: MENU_TEXT,
+          reply_markup: groupKeyboard(benv),
+        }, fetchImpl);
+      } else if (command === '/checkin') {
+        await handleBotAction(benv, fetchImpl, now, 'checkin',
+          tgId, chatId, msg.from);
+      } else if (command === '/reg') {
+        await handleBotAction(benv, fetchImpl, now, 'reg',
+          tgId, chatId, msg.from);
+      } else if (command === '/status') {
+        await handleBotAction(benv, fetchImpl, now, 'status',
+          tgId, chatId, msg.from);
+      } else if (command === '/download') {
+        await handleBotAction(benv, fetchImpl, now, 'download',
+          tgId, chatId, msg.from);
+      } else if (command === '/help') {
+        await tgApi(benv, 'sendMessage', {
+          chat_id: chatId,
+          text: HELP_TEXT,
+          reply_markup: groupKeyboard(benv),
+        }, fetchImpl);
+      }
+      return json({ ok: true });
+    }
     // 命令菜单（setMyCommands 清单见 README）：
     // /start 主菜单·要注册ID /panel 打开面板 /mydev 我的设备
     // /status 鉴权状态 /download 软件下载 /help 使用帮助
@@ -1872,11 +2099,11 @@ async function handleRequestInner(request, env, deps = {}) {
         }
         await tgApi(benv, 'sendMessage', {
           chat_id: chatId,
-          text: reply.text + '\n\n点下面「打开鸿蒙视界面板」看绑定状态和下载'
+          text: reply.text + '\n\n点下面「打开万源同观面板」看绑定状态和下载'
             + '（也可以点聊天底部菜单按钮打开）。',
           reply_markup: {
             inline_keyboard: [[{
-              text: '打开鸿蒙视界面板',
+              text: '打开万源同观面板',
               web_app: { url: panelUrlOf(benv) },
             }]],
           },
@@ -1907,6 +2134,8 @@ async function handleRequestInner(request, env, deps = {}) {
       // /start 私聊直接发注册 ID（查鸿蒙群成员），不依赖面板身份；
       // 已绑定显设备+换设备确认，不在群提示进群，额度满明示。
       await handleBotAction(benv, fetchImpl, now, 'reg', tgId, chatId, msg.from);
+    } else if (command === '/menu' || text === '菜单') {
+      await handleBotAction(benv, fetchImpl, now, 'menu', tgId, chatId, msg.from);
     } else if (command === '/panel' || text === '面板') {
       await handleBotAction(benv, fetchImpl, now, 'panel', tgId, chatId, msg.from);
     } else if (command === '/mydev' || text.includes('设备')) {
@@ -1938,7 +2167,7 @@ export default {
 };
 
 // ---------------------------------------------------------------------------
-// Mini App 面板页（鸿蒙视界面板）：我的绑定 / 站点大厅 / 软件下载。
+// Mini App 面板页（鸿蒙视界面板）：订阅中心 / 站点大厅 / 软件下载 / 个人中心。
 // 版式参考同类机器人面板，名称内容用咱们自己的；签到保活卡
 // （等级/连签/签到分/成就/积分榜）照群签到形态自定文案。
 // ---------------------------------------------------------------------------
@@ -1948,7 +2177,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>鸿蒙视界面板</title>
+<title>万源同观 · 鉴权助手</title>
 <!-- 身份不依赖此 CDN：initData 先从 location.hash 自解析（见下方脚本），
      telegram.org 被墙/慢时异步加载不堵页面，tg 对象只作 ready/expand/
      openTelegramLink 等 UI 增强，加载成败记进诊断行显因。 -->
@@ -1958,45 +2187,74 @@ export const PANEL_HTML = `<!DOCTYPE html>
   :root { color-scheme: light dark; }
   * { box-sizing: border-box; }
   body { margin:0; font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
-    background:var(--tg-theme-bg-color,#fff); color:var(--tg-theme-text-color,#111); }
-  header { padding:16px; font-size:20px; font-weight:700; }
-  .tabs { display:flex; gap:8px; padding:0 16px 12px; }
-  .tabs button { flex:1; padding:10px 0; border:0; border-radius:10px; font-size:15px;
-    background:var(--tg-theme-secondary-bg-color,#f0f0f0); color:inherit; }
-  .tabs button.on { background:var(--tg-theme-button-color,#2481cc);
-    color:var(--tg-theme-button-text-color,#fff); font-weight:700; }
-  main { padding:0 16px 32px; }
-  .card { background:var(--tg-theme-secondary-bg-color,#f6f6f6); border-radius:14px;
-    padding:14px; margin-bottom:12px; }
+    background:var(--tg-theme-bg-color,#fdf7f8); color:var(--tg-theme-text-color,#111); }
+  header { padding:18px 16px 4px; }
+  header .title { font-size:22px; font-weight:800; }
+  header .hello { color:var(--tg-theme-hint-color,#888); font-size:14px; margin-top:4px; }
+  .notice { margin:12px 16px 4px; padding:12px 14px; border-radius:999px;
+    background:rgba(216,84,120,.14); font-size:14px; font-weight:600;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  main { padding:12px 16px 110px; }
+  .card { background:var(--tg-theme-secondary-bg-color,#fff); border-radius:20px;
+    padding:16px; margin-bottom:12px; box-shadow:0 2px 14px rgba(160,60,90,.08); }
   .row { display:flex; justify-content:space-between; padding:6px 0; font-size:15px; }
   .row b { font-weight:600; }
   .muted { color:var(--tg-theme-hint-color,#888); font-size:13px; line-height:1.6; }
   .big { font-size:26px; font-weight:800; letter-spacing:3px; text-align:center;
     padding:10px 0; user-select:all; }
-  .btn { display:block; width:100%; padding:13px 0; border:0; border-radius:12px;
+  .btn { display:block; width:100%; padding:13px 0; border:0; border-radius:14px;
     font-size:16px; font-weight:700; text-align:center; text-decoration:none;
-    background:var(--tg-theme-button-color,#2481cc);
+    background:var(--tg-theme-button-color,#d85478);
     color:var(--tg-theme-button-text-color,#fff); margin-top:10px; }
-  .btn.ghost { background:transparent; color:var(--tg-theme-link-color,#2481cc);
-    border:1px solid var(--tg-theme-link-color,#2481cc); }
+  .btn.ghost { background:transparent; color:var(--tg-theme-link-color,#d85478);
+    border:1px solid var(--tg-theme-link-color,#d85478); }
+  .btn[disabled] { opacity:.55; }
   .site { padding:10px 0; border-bottom:1px solid rgba(128,128,128,.18); }
   .site:last-child { border-bottom:0; }
   .sha { word-break:break-all; font-size:12px; }
-  .hide { display:none; }
+  .hide { display:none !important; }
+  .profile-head { display:flex; align-items:center; gap:14px; }
+  .avatar { width:64px; height:64px; border-radius:50%; flex:0 0 64px;
+    background:linear-gradient(135deg,#e56b8c,#b83a5e); color:#fff;
+    display:flex; align-items:center; justify-content:center;
+    font-size:28px; font-weight:800; overflow:hidden; }
+  .avatar img { width:100%; height:100%; object-fit:cover; }
+  .profile-name { font-size:19px; font-weight:800; }
+  .profile-id { color:var(--tg-theme-hint-color,#888); font-size:14px; margin-top:3px; }
+  .badge { margin-left:auto; padding:6px 12px; border-radius:999px; font-size:13px;
+    font-weight:700; background:rgba(46,160,90,.14); color:#2ea05a; white-space:nowrap; }
+  .badge.bad { background:rgba(216,60,60,.14); color:#d83c3c; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:14px; }
+  .cell { background:rgba(128,128,128,.07); border-radius:14px; padding:12px; }
+  .cell .k { color:var(--tg-theme-hint-color,#888); font-size:13px; }
+  .cell .v { font-size:17px; font-weight:800; margin-top:5px; word-break:break-all; }
+  .cell .v.ok { color:#2ea05a; }
+  .visits { text-align:center; font-size:15px; padding:14px 16px; }
+  .visits b { color:#d85478; font-size:19px; }
+  .level-head { display:flex; align-items:center; gap:12px; }
+  .level-icon { width:52px; height:52px; border-radius:50%; flex:0 0 52px;
+    background:rgba(216,84,120,.14); display:flex; align-items:center;
+    justify-content:center; font-size:26px; }
+  .level-name { font-size:20px; font-weight:800; }
+  nav.tabs { position:fixed; left:12px; right:12px; bottom:calc(10px + env(safe-area-inset-bottom));
+    display:flex; gap:4px; padding:8px; border-radius:999px;
+    background:var(--tg-theme-secondary-bg-color,#fff);
+    box-shadow:0 6px 24px rgba(160,60,90,.22); }
+  nav.tabs button { flex:1; padding:9px 0 7px; border:0; border-radius:999px;
+    background:transparent; color:inherit; font-size:13px; line-height:1.35; }
+  nav.tabs button .ic { display:block; font-size:21px; }
+  nav.tabs button.on { background:rgba(216,84,120,.16); font-weight:800; color:#c2436b; }
 </style>
 </head>
 <body>
-<header>鸿蒙视界面板</header>
-<nav class="tabs">
-  <button id="tab-bind" class="on" onclick="show('bind')">我的绑定</button>
-  <button id="tab-sites" onclick="show('sites')">站点大厅</button>
-  <button id="tab-dl" onclick="show('dl')">软件下载</button>
-</nav>
+<header>
+  <div class="title">万源同观 · 鉴权助手</div>
+  <div class="hello" id="hello">你好，欢迎使用万源同观鉴权中心</div>
+</header>
+<div class="notice">📣 在鸿蒙群内即可注册 · 每天签到保活 · 老版本装最新版面板自动注册</div>
 <main>
   <section id="page-bind">
     <div class="card">
-      <div class="row"><span>TG 账号</span><b id="u-name">读取中…</b></div>
-      <div class="row"><span>TG ID</span><b id="u-id">-</b></div>
       <div class="row"><span>鸿蒙群状态</span><b id="u-channel">-</b></div>
       <div class="row"><span>鉴权状态</span><b id="u-bound">-</b></div>
       <div class="row hide" id="dev-row"><span>绑定设备</span><b id="u-device">-</b></div>
@@ -2016,23 +2274,10 @@ export const PANEL_HTML = `<!DOCTYPE html>
         onclick="return openTgLink(this.href)">进鸿蒙群</a>
       <div class="muted" id="id-diag" style="margin-top:10px"></div>
     </div>
-    <div class="card" id="checkin-card">
-      <div class="row"><span>📅 每日签到保活</span><b id="ck-state">读取中…</b></div>
-      <div class="row"><span>🏅 等级</span><b id="ck-level">-</b></div>
-      <div class="row"><span>🔥 连续签到</span><b id="ck-streak">-</b></div>
-      <div class="row"><span>⭐ 签到积分</span><b id="ck-points">-</b></div>
-      <div class="row"><span>📆 累计签到</span><b id="ck-total">-</b></div>
-      <div class="row"><span>🏆 积分榜</span><b id="ck-rank">-</b></div>
-      <button class="btn" id="checkin-btn" onclick="doCheckin()">今日签到</button>
-      <div class="muted" id="ck-hint" style="margin-top:8px">
-        每天签到保活鉴权 ID：没签到软件会提示去鸿蒙群签到，
-        签完才能进界面；签到完成战绩卡发到鸿蒙群显示。
-      </div>
-      <div id="ck-board" style="margin-top:10px"></div>
-    </div>
     <div class="card muted">
       绑定说明：1 在鸿蒙群内即可，无需关注频道；2 打开本面板自动检测发注册 ID，
       面板没身份就私聊机器人发 /start 直接拿注册 ID；3 回软件填注册 ID 验证。之后启动自动查在鸿蒙群，退鸿蒙群锁死。
+      每天记得在「个人中心」签到保活，没签到软件会提示去群里签到。
     </div>
   </section>
   <section id="page-sites" class="hide">
@@ -2048,15 +2293,71 @@ export const PANEL_HTML = `<!DOCTYPE html>
       <div class="row"><span>最新版本</span><b id="dl-tag">读取中…</b></div>
       <div class="row"><span>发布时间</span><b id="dl-date">-</b></div>
       <div class="row"><span>安装包</span><b id="dl-apk">-</b></div>
+      <div class="muted" id="dl-notes" style="white-space:pre-line"></div>
       <div class="muted sha" id="dl-sha"></div>
       <a class="btn" id="dl-btn" href="#" target="_blank" rel="noopener">下载最新版</a>
       <a class="btn ghost" id="dl-page" href="#" target="_blank" rel="noopener">打开发布页</a>
       <div class="muted" style="margin-top:10px">
-        以后每版发布这里自动变最新版，找下载就来面板，不用翻聊天记录。
+        每版发布这里自动变最新版，群里也会发新版通知；
+        老版本鉴权进不去的装最新版，打开面板自动注册。
       </div>
     </div>
   </section>
+  <section id="page-me" class="hide">
+    <div class="card">
+      <div class="profile-head">
+        <div class="avatar" id="p-avatar">万</div>
+        <div>
+          <div class="profile-name" id="u-name">读取中…</div>
+          <div class="profile-id">TG ID <span id="u-id">-</span></div>
+        </div>
+        <div class="badge" id="p-badge">检测中</div>
+      </div>
+      <div class="grid">
+        <div class="cell"><div class="k">💬 交流群</div><div class="v" id="g-group">-</div></div>
+        <div class="cell"><div class="k">🛡 鉴权状态</div><div class="v" id="g-auth">-</div></div>
+        <div class="cell"><div class="k">⚙ 系统状态</div><div class="v" id="g-sys">-</div></div>
+        <div class="cell"><div class="k">📅 今日签到</div><div class="v" id="g-checkin">-</div></div>
+        <div class="cell"><div class="k">👥 今日签到人数</div><div class="v" id="g-today-checkins">—</div></div>
+        <div class="cell"><div class="k">🌐 活跃节点并发</div><div class="v">—</div></div>
+        <div class="cell"><div class="k">🔑 本系统首次开户</div><div class="v" id="g-first">—</div></div>
+        <div class="cell"><div class="k">🗓 TG 账号注册</div><div class="v">—</div></div>
+        <div class="cell"><div class="k">🗄 数据中心</div><div class="v">—</div></div>
+        <div class="cell"><div class="k">⚠ 风控风险</div><div class="v">—</div></div>
+      </div>
+    </div>
+    <div class="card visits" id="visits-bar">今日已有 <b>—</b> 人访问面板 · 累计 <b>—</b> 人</div>
+    <div class="card">
+      <div class="level-head">
+        <div class="level-icon" id="lv-icon">🌱</div>
+        <div>
+          <div class="level-name" id="lv-name">等级 · 积分读取中…</div>
+          <div class="muted" id="lv-sub">签到攒积分升级上榜</div>
+        </div>
+      </div>
+    </div>
+    <div class="card" id="checkin-card">
+      <div class="row"><span>📅 每日签到保活</span><b id="ck-state">读取中…</b></div>
+      <div class="row"><span>🏅 等级</span><b id="ck-level">-</b></div>
+      <div class="row"><span>🔥 连续签到</span><b id="ck-streak">-</b></div>
+      <div class="row"><span>⭐ 签到积分</span><b id="ck-points">-</b></div>
+      <div class="row"><span>📆 累计签到</span><b id="ck-total">-</b></div>
+      <div class="row"><span>🏆 积分榜</span><b id="ck-rank">-</b></div>
+      <button class="btn" id="checkin-btn" onclick="doCheckin()">今日签到</button>
+      <div class="muted" id="ck-hint" style="margin-top:8px">
+        每天签到保活鉴权 ID：没签到软件会提示去鸿蒙群签到，
+        签完才能进界面；签到完成战绩卡发到鸿蒙群显示。
+      </div>
+      <div id="ck-board" style="margin-top:10px"></div>
+    </div>
+  </section>
 </main>
+<nav class="tabs">
+  <button id="tab-bind" class="on" onclick="show('bind')"><span class="ic">📺</span>订阅中心</button>
+  <button id="tab-sites" onclick="show('sites')"><span class="ic">🏛</span>站点大厅</button>
+  <button id="tab-dl" onclick="show('dl')"><span class="ic">📦</span>软件下载</button>
+  <button id="tab-me" onclick="show('me')"><span class="ic">👤</span>个人中心</button>
+</nav>
 <script>
   // 身份诊断（只记参数名/长度，绝不记 initData 值）：截图即可定因——
   // 脚本没加载/hash 没参数=打开方式没带身份；initData 有长度但服务端
@@ -2137,7 +2438,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
     if (m) deviceId = m[1];
   })();
   function show(name) {
-    ['bind','sites','dl'].forEach(function (n) {
+    ['bind','sites','dl','me'].forEach(function (n) {
       document.getElementById('page-' + n).classList.toggle('hide', n !== name);
       document.getElementById('tab-' + n).classList.toggle('on', n === name);
     });
@@ -2263,6 +2564,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
       document.getElementById('claim-btn').classList.remove('hide');
     }
     renderCheckin(d.checkin, d.board);
+    renderProfile(d);
     document.getElementById('api-state').textContent = '正常';
     document.getElementById('site-list').innerHTML = d.sites.map(function (s) {
       return '<div class="site"><b>' + s.name + '</b>' +
@@ -2274,6 +2576,8 @@ export const PANEL_HTML = `<!DOCTYPE html>
       r.published_at ? r.published_at.slice(0, 10) : '-';
     document.getElementById('dl-apk').textContent =
       r.apk ? r.apk.name + '（' + fmtSize(r.apk.size) + '）' : '-';
+    document.getElementById('dl-notes').textContent =
+      r.notes ? '更新要点：\n' + r.notes : '';
     document.getElementById('dl-sha').textContent =
       r.sha256 ? 'SHA-256：' + r.sha256 : '';
     document.getElementById('dl-btn').href = r.apk ? r.apk.url : r.page_url;
@@ -2291,6 +2595,61 @@ export const PANEL_HTML = `<!DOCTYPE html>
     cb.onclick = function () { window.location.reload(); };
     cb.classList.remove('hide');
   });
+  function renderProfile(d) {
+    var name = d.user.first_name || d.user.username || '群友';
+    document.getElementById('hello').textContent =
+      '你好，' + name + ' · 欢迎使用万源同观鉴权中心';
+    var av = document.getElementById('p-avatar');
+    if (d.user.photo_url) {
+      av.innerHTML = '';
+      var img = document.createElement('img');
+      img.src = d.user.photo_url;
+      img.alt = '';
+      av.appendChild(img);
+    } else {
+      av.textContent = name.slice(0, 1);
+    }
+    var inGroup = d.channel.known && d.channel.in_channel;
+    var badge = document.getElementById('p-badge');
+    badge.textContent = !d.channel.known ? '状态查不到'
+      : inGroup ? (d.bound ? '● 已绑定' : '● 在群待绑定') : '● 不在鸿蒙群';
+    badge.classList.toggle('bad', d.channel.known && !inGroup);
+    var setCell = function (id, text, ok) {
+      var el = document.getElementById(id);
+      el.textContent = text;
+      el.classList.toggle('ok', !!ok);
+    };
+    setCell('g-group', !d.channel.known ? '查不到'
+      : inGroup ? '● 已在群' : '不在群', inGroup);
+    setCell('g-auth', d.bound ? '已绑定'
+      : (d.auto_reg && d.auto_reg.ok) ? '已发注册 ID' : '还没绑定', d.bound);
+    setCell('g-sys', '正常', true);
+    var ck = d.checkin || {};
+    setCell('g-checkin', ck.signed_today ? '● 已签到' : '还没签到',
+      ck.signed_today);
+    var prof = d.profile || {};
+    if (prof.checkins_today != null) {
+      setCell('g-today-checkins', prof.checkins_today + ' 人', false);
+    }
+    if (prof.first_at) {
+      setCell('g-first', new Date(prof.first_at * 1000)
+        .toLocaleString('zh-CN', { hour12: false }), false);
+    }
+    if (prof.visits_today != null) {
+      document.getElementById('visits-bar').innerHTML =
+        '今日已有 <b>' + prof.visits_today + '</b> 人访问面板 · 累计 <b>' +
+        prof.visits_total + '</b> 人';
+    }
+    var level = ck.level || '🌱 新客';
+    document.getElementById('lv-icon').textContent =
+      level.split(' ')[0] || '🌱';
+    document.getElementById('lv-name').textContent =
+      level.replace(/^\S+\s*/, '') + ' · ' + (ck.points || 0) + ' 分';
+    document.getElementById('lv-sub').textContent =
+      '连续签到 ' + (ck.streak || 0) + ' 天 · 累计签到 ' +
+      (ck.total_days || 0) + ' 天' +
+      (ck.rank ? ' · 积分榜第 ' + ck.rank + ' 名' : '');
+  }
   function renderCheckin(ck, board) {
     if (!ck) return;
     document.getElementById('ck-state').textContent =
@@ -2328,6 +2687,8 @@ export const PANEL_HTML = `<!DOCTYPE html>
       checkingIn = false;
       if (d.ok && d.checkin) {
         var c = d.checkin;
+        document.getElementById('g-checkin').textContent = '● 已签到';
+        document.getElementById('g-checkin').classList.add('ok');
         renderCheckin({ signed_today: true, streak: c.streak,
           points: c.points, total_days: c.total_days, level: c.level,
           rank: c.rank }, d.board);

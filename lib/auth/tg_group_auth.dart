@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:pointycastle/export.dart' as pc;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../services/app_update.dart';
 import '../services/platform_channel.dart';
 import '../services/shell_only.dart';
 import 'auth_gate.dart';
@@ -87,6 +88,60 @@ class TgGroupAuth {
   /// 每 10 秒轮询+回前台复查，签完自动撤。退群照常锁
   /// （state locked），哈希第四路无 TG 身份不适用签到门。
   final ValueNotifier<bool> checkinGate = ValueNotifier(false);
+
+  /// 有新版本提示（2026-12-14 用户令「每次发新版本鉴权弹窗要
+  /// 新增提示更新软件」）：服务端下发最新版 tag，壳与本机版本
+  /// 比，更新时鉴权页/签到页显「提示更新软件」入口跳面板下载。
+  /// 拉不到/已是最新恒 null，不显不锁。
+  final ValueNotifier<({String tag, String? apkUrl, String pageUrl})?>
+      latestUpdate = ValueNotifier(null);
+
+  /// tag（v2026.12.122）是否比本机版本（2026.12.121）新：
+  /// 只比主.次.修订，解析不出不提示。
+  static bool authTagNewerThan(String currentVersion, String? tag) {
+    final cur = AppVersion.tryParse(currentVersion);
+    final latest = AppVersion.tryParse(tag);
+    if (cur == null || latest == null) return false;
+    return AppVersion(latest.major, latest.minor, latest.patch) >
+        AppVersion(cur.major, cur.minor, cur.patch);
+  }
+
+  void _applyLatest(Map<String, dynamic> res) {
+    final latest = res['latest'];
+    if (latest is! Map) return;
+    final tag = latest['tag']?.toString();
+    if (tag == null || tag.isEmpty) return;
+    // 本机版本异步读（平台桥），读到再判新旧落 notifier。
+    AppUpdateBridge.instance.currentVersion().then((cur) {
+      if (authTagNewerThan(cur.toString(), tag)) {
+        latestUpdate.value = (
+          tag: tag,
+          apkUrl: latest['apk_url']?.toString(),
+          pageUrl: latest['page_url']?.toString() ??
+              'https://github.com/hoyittvggfh45/wanyuan-tongguan/releases/latest',
+        );
+      }
+    }).catchError((_) {});
+  }
+
+  /// 鉴权页/签到页打开时查一次新版（未绑定老版本也提示更新）：
+  /// GET /api/latest 三路兜底，失败静默不挡鉴权。
+  Future<void> fetchLatestUpdate() async {
+    if (debugPostOverride != null) return;
+    for (final base in kTgAuthServerUrls) {
+      try {
+        final res = await http
+            .get(Uri.parse('$base/api/latest'))
+            .timeout(const Duration(seconds: 15));
+        if (res.statusCode != 200) continue;
+        final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+        _applyLatest(decoded);
+        return;
+      } catch (_) {
+        // 切下一路。
+      }
+    }
+  }
 
   /// 启动时签到状态未知、正在联网确认：确认失败（连不上/额度
   /// 满）撤盖页放行，确认未签到保持盖页。
@@ -727,6 +782,7 @@ class TgGroupAuth {
       Duration(minutes: 20 + _rnd.nextInt(31)),
     );
     await _applyCheckinStatus(res);
+    _applyLatest(res);
     _setState(TgAuthState.unlocked);
     return true;
   }

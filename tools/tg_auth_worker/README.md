@@ -13,9 +13,9 @@
 ## 机器人面板（按钮面板 + Mini App 并存）
 
 - **按钮面板**：`/start` 欢迎语 + 内联按钮（要注册 ID / 查绑定
-  状态 / 打开鸿蒙视界面板 / 使用说明 / 进频道），callback_query
+  状态 / 打开万源同观面板 / 使用说明 / 进频道），callback_query
   走 webhook。私聊任意消息也直接发注册 ID（查在群后）。
-- **Mini App 面板**：Worker 托管 `GET /panel`（鸿蒙视界面板），
+- **Mini App 面板**：Worker 托管 `GET /panel`（万源同观面板），
   三页签——我的绑定（TG ID/在群状态/在群状态/鉴权状态/注册 ID/
   绑定说明）、站点大厅（分区清单/接口状态/线路测速）、软件下载
   （最新版动态读 GitHub Release，版本号与 SHA-256 同显）。
@@ -34,7 +34,9 @@
 curl "https://api.telegram.org/bot<TOKEN>/setMyCommands" \
   -H 'content-type: application/json' \
   -d '{"commands":[
+    {"command":"menu","description":"群菜单·打开面板/注册/签到"},
     {"command":"start","description":"主菜单·要注册ID"},
+    {"command":"checkin","description":"签到保活"},
     {"command":"panel","description":"打开面板"},
     {"command":"mydev","description":"我的设备"},
     {"command":"status","description":"鉴权状态"},
@@ -44,7 +46,7 @@ curl "https://api.telegram.org/bot<TOKEN>/setMyCommands" \
 # 2. 菜单按钮打开 Mini App 面板 setChatMenuButton
 curl "https://api.telegram.org/bot<TOKEN>/setChatMenuButton" \
   -H 'content-type: application/json' \
-  -d '{"menu_button":{"type":"web_app","text":"鸿蒙视界面板",
+  -d '{"menu_button":{"type":"web_app","text":"万源同观面板",
        "web_app":{"url":"https://tgauth.ystv.top/panel"}}}'
 
 # webhook 若未设（已设则跳过）：secret_token 与 WEBHOOK_SECRET 一致

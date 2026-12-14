@@ -99,6 +99,7 @@ class TestSigner {
 
 void main() {
   hashAuthTests();
+  updatePromptTests();
   TestWidgetsFlutterBinding.ensureInitialized();
   final auth = TgGroupAuth.instance;
   late TestSigner signer;
@@ -499,6 +500,16 @@ void main() {
       List.generate(32, (_) => rnd.nextInt(256)),
     );
     expect(TgGroupAuth.decryptBuiltinBlob(blob, wrong), isNull);
+  });
+}
+
+void updatePromptTests() {
+  test('新版提示：tag 比本机新才提示，解析不出不提示', () {
+    expect(TgGroupAuth.authTagNewerThan('2026.12.121', 'v2026.12.122'), isTrue);
+    expect(TgGroupAuth.authTagNewerThan('2026.12.121', 'v2026.12.121'), isFalse);
+    expect(TgGroupAuth.authTagNewerThan('2026.12.121', 'v2026.12.120'), isFalse);
+    expect(TgGroupAuth.authTagNewerThan('2026.12.121', null), isFalse);
+    expect(TgGroupAuth.authTagNewerThan('0.0.0', 'v2026.12.122'), isTrue);
   });
 }
 

@@ -262,13 +262,13 @@ test('旧发码接口下线', async () => {
     req('/bind/poll', { device_id: 'device-1234567890abcdef' }), env, deps)).status, 404);
 });
 
-test('Mini App：/panel 页面路由三页签', async () => {
+test('Mini App：/panel 页面路由四页签', async () => {
   const { env } = await makeEnv();
   const res = await handleRequest(get('/panel'), env, {});
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /text\/html/);
   const html = await res.text();
-  for (const tab of ['我的绑定', '站点大厅', '软件下载', '鸿蒙视界面板']) {
+  for (const tab of ['订阅中心', '站点大厅', '软件下载', '个人中心', '万源同观 · 鉴权助手']) {
     assert.ok(html.includes(tab), tab);
   }
   const ping = await (await handleRequest(get('/api/ping'), env,
@@ -596,6 +596,15 @@ test('省额度：群消息不写群号、check 不写 KV、写满不锁已绑�
     device_id: 'device-qqqqqqqqqqqqqqqq', device_name: 'HUAWEI X',
   }), env, deps)).json();
   assert.equal(chk.in_group, true);
+  // /check 带最新版摘要+发版群通知：首次至多两写（Release 缓存
+  // 10 分钟一写 + 发版标记每版一写），紧接着第二次零写。
+  assert.ok(puts <= 2);
+  assert.equal(chk.latest.tag, 'v2026.12.96');
+  puts = 0;
+  const chkAgain = await (await handleRequest(req('/check', {
+    device_id: 'device-qqqqqqqqqqqqqqqq', device_name: 'HUAWEI X',
+  }), env, deps)).json();
+  assert.equal(chkAgain.in_group, true);
   assert.equal(puts, 0);
   // KV 写额度满（put 抛错）：check 仍解锁不锁人；
   // claim 回 200 quota_exceeded 止壳重试风暴，不抛 500。
@@ -1081,4 +1090,120 @@ test('绑定状态对账：半写 device 在 tg 缺失，面板显已绑定并�
     req('/api/panel', { initData }), env2, deps)).json();
   assert.equal(panel2.bound, false);
   assert.equal(panel2.bound_source, null);
+});
+
+test('面板改版：四页签+个人中心要素，访问计数每人每天只记一次', async () => {
+  const { env } = await makeEnv();
+  const now = 1_700_000_000;
+  const sent = [];
+  const deps = { fetch: makeFetch({ sent }), now: () => now };
+  const html = await (await handleRequest(get('/panel'), env, deps)).text();
+  for (const t of ['订阅中心', '站点大厅', '软件下载', '个人中心',
+    '万源同观 · 鉴权助手', '交流群', '本系统首次开户', '今日已有',
+    '每日签到保活']) {
+    assert.ok(html.includes(t), t);
+  }
+  assert.ok(!html.includes('蝴蝶'));
+  const initData = await makeInitData('test-bot-token',
+    { id: 42, first_name: '小明' }, now);
+  const p1 = await (await handleRequest(
+    req('/api/panel', { initData }), env, deps)).json();
+  assert.equal(p1.profile.visits_today, 1);
+  assert.equal(p1.profile.visits_total, 1);
+  assert.equal(p1.profile.first_at, now);
+  // 同人同日重复打开：计数不涨、零新增写（visits/profile 已落盘）。
+  const p2 = await (await handleRequest(
+    req('/api/panel', { initData }), env, deps)).json();
+  assert.equal(p2.profile.visits_today, 1);
+  assert.equal(p2.profile.visits_total, 1);
+  // 另一人打开：今日/累计各 +1。
+  const initData2 = await makeInitData('test-bot-token',
+    { id: 43, first_name: '小红' }, now);
+  const p3 = await (await handleRequest(
+    req('/api/panel', { initData: initData2 }), env, deps)).json();
+  assert.equal(p3.profile.visits_today, 2);
+  assert.equal(p3.profile.visits_total, 2);
+});
+
+test('群里呼唤：鸿蒙群 /menu@机器人 回菜单，别群/@别机器人/普通消息不回', async () => {
+  const { env } = await makeEnv();
+  const sent = [];
+  const deps = { fetch: makeFetch({ sent }), now: () => 1_700_000_000 };
+  const group = { id: -1004456248152, type: 'supergroup' };
+  await handleRequest(hook({ message: {
+    text: '/menu@minsaav_bot', from: { id: 42 }, chat: group,
+  } }), env, deps);
+  assert.equal(sent.length, 1);
+  assert.equal(String(sent[0].payload.chat_id), '-1004456248152');
+  assert.match(sent[0].payload.text, /鸿蒙群菜单/);
+  const btns = JSON.stringify(sent[0].payload.reply_markup);
+  assert.match(btns, /打开面板/);
+  assert.match(btns, /直接注册/);
+  assert.match(btns, /签到保活/);
+  assert.ok(!btns.includes('web_app')); // 群里不许 web_app 按钮。
+  // 裸 /menu、菜单二字也回。
+  await handleRequest(hook({ message: {
+    text: '/menu', from: { id: 42 }, chat: group,
+  } }), env, deps);
+  await handleRequest(hook({ message: {
+    text: '菜单', from: { id: 42 }, chat: group,
+  } }), env, deps);
+  assert.equal(sent.length, 3);
+  // 普通群聊不插话、@别的机器人不抢、别群命令不回（群外不回）。
+  await handleRequest(hook({ message: {
+    text: '大家好', from: { id: 42 }, chat: group,
+  } }), env, deps);
+  await handleRequest(hook({ message: {
+    text: '/menu@other_bot', from: { id: 42 }, chat: group,
+  } }), env, deps);
+  await handleRequest(hook({ message: {
+    text: '/menu@minsaav_bot', from: { id: 42 },
+    chat: { id: -1009999999999, type: 'supergroup' },
+  } }), env, deps);
+  assert.equal(sent.length, 3);
+  // 群里 /checkin 走签到（战绩卡发群+私聊回执）。
+  await handleRequest(hook({ message: {
+    text: '/checkin@minsaav_bot', from: { id: 42, first_name: '小明' },
+    chat: group,
+  } }), env, deps);
+  assert.ok(sent.some((m) => /今日签到/.test(m.payload.text)));
+  // 私聊 /menu 回菜单。
+  const before = sent.length;
+  await handleRequest(hook({ message: {
+    text: '/menu', from: { id: 42 }, chat: { id: 42, type: 'private' },
+  } }), env, deps);
+  assert.ok(sent.length > before);
+  assert.match(sent.at(-1).payload.text, /鸿蒙群菜单/);
+});
+
+test('发新版群通知：新 tag 发一次防重复，文案明示老版本装最新版', async () => {
+  const { env } = await makeEnv();
+  const now = 1_700_000_000;
+  const sent = [];
+  const deps = { fetch: makeFetch({ sent }), now: () => now };
+  const initData = await makeInitData('test-bot-token',
+    { id: 42, first_name: '小明' }, now);
+  await handleRequest(req('/api/panel', { initData }), env, deps);
+  const notices = () => sent.filter(
+    (m) => /新版本 v2026\.12\.96/.test(m.payload.text || ''));
+  assert.equal(notices().length, 1);
+  assert.equal(String(notices()[0].payload.chat_id), '-1004456248152');
+  assert.match(notices()[0].payload.text, /老版本鉴权进不去的：装最新版/);
+  assert.match(notices()[0].payload.text, /面板自动注册/);
+  assert.match(JSON.stringify(notices()[0].payload.reply_markup),
+    /打开面板下载/);
+  // 同一版再打开面板//check 不重复发。
+  await handleRequest(req('/api/panel', { initData }), env, deps);
+  env.TG_AUTH.map.set('device:device-1234567890abcdef', JSON.stringify({
+    tg_id: 42, bound_at: now, last_seen: now, device_name: 'X',
+  }));
+  env.TG_AUTH.map.set('tg:42', JSON.stringify({
+    device_id: 'device-1234567890abcdef', bound_at: now,
+    last_seen: now, device_name: 'X',
+  }));
+  const chk = await (await handleRequest(req('/check', {
+    device_id: 'device-1234567890abcdef',
+  }), env, deps)).json();
+  assert.equal(chk.latest.tag, 'v2026.12.96');
+  assert.equal(notices().length, 1);
 });
