@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
+import '../../services/app_variant.dart';
 import 'home_design.dart';
 import '../series_detail/moyi_detail_theme.dart';
 
@@ -50,7 +51,7 @@ class HomeHero extends StatelessWidget {
   static const String categoryLabel = '分类';
 
   /// 修仙版自己的品牌名（App 标题「鸿蒙视界」），不用「魔蚁box」。
-  static const String brandName = '鸿蒙视界';
+  static const String brandName = kAppDisplayName;
 
   /// 右上角放大镜圆钮的回调：搜索入口常驻。
   final VoidCallback onSearch;

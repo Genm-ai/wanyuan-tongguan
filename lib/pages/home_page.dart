@@ -103,7 +103,17 @@ class HomePage extends ConsumerStatefulWidget {
     this.cacheStore,
     this.readerStore,
     this.scrollController,
+    this.lockedZoneLabel,
+    this.active = true,
   });
+
+  /// 鸿蒙影视实验版分区锁（用户 2026-12-14 定版）：底栏小说/影视/
+  /// 漫画/听书等页签各开一页锁本区，顶部只显本区站点分类，
+  /// 分区条不画、横滑不切区。正式版恒 null，零变化。
+  final String? lockedZoneLabel;
+
+  /// 本页是否当前底栏页签（锁区页切回时重新对位本区）。
+  final bool active;
 
   final ChapterCache? cacheStore;
   final ReaderStore? readerStore;
@@ -1022,9 +1032,30 @@ class _HomePageState extends ConsumerState<HomePage> {
   /// 进度换书，所以页面自己订阅盒子的变更。
   Listenable? _historyListenable;
 
+  /// 锁区对位：把共享 homeProvider 切到本区（底栏分区页切回时
+  /// didUpdateWidget 再对位，内容/顶部站点分类恒为本区）。
+  void _alignLockedZone() {
+    final label = widget.lockedZoneLabel;
+    if (label == null || !widget.active) return;
+    final index = homeCategories.indexWhere((c) => c.label == label);
+    if (index < 0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.active) {
+        ref.read(homeProvider.notifier).selectTab(index);
+      }
+    });
+  }
+
+  @override
+  void didUpdateWidget(HomePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) _alignLockedZone();
+  }
+
   @override
   void initState() {
     super.initState();
+    _alignLockedZone();
     _scroll.addListener(_onScroll);
     final store = LibraryStore.instance;
     if (store.isInitialized) {
@@ -1244,8 +1275,13 @@ class _HomePageState extends ConsumerState<HomePage> {
                       );
                       return TabSwipeArea(
                         index: state.tabIndex,
-                        count: categories.length,
-                        onSelect: _homeTabs.select,
+                        // 锁区页横滑不切区（实验版底栏分区独立）。
+                        count: widget.lockedZoneLabel == null
+                            ? categories.length
+                            : 1,
+                        onSelect: widget.lockedZoneLabel == null
+                            ? _homeTabs.select
+                            : (_) {},
                         // 拖动时把邻页真正画出来：缓存过的分类直接复用上次的
                         // sliver 树，没进过的铺骨架。没有它，移开的那一侧只能
                         // 露页面底色——深色主题下就是一块黑面板。
@@ -1275,18 +1311,22 @@ class _HomePageState extends ConsumerState<HomePage> {
                               )
                             else
                               _heroSliver(state.tabIndex),
-                            SliverPersistentHeader(
-                              pinned: true,
-                              delegate: HomeTabBarDelegate(
-                                selectedIndex: state.tabIndex,
-                                onSelect: _homeTabs.select,
-                                categories: categories,
-                                extent: HomeTabBarDelegate.extentFor(textScale),
-                                dark: true,
-                                eink: palette.eink,
-                                oled: palette.oled,
+                            // 锁区页不画顶部分区条：顶部只显本区
+                            // 站点分类（下方各区分类条）。
+                            if (widget.lockedZoneLabel == null)
+                              SliverPersistentHeader(
+                                pinned: true,
+                                delegate: HomeTabBarDelegate(
+                                  selectedIndex: state.tabIndex,
+                                  onSelect: _homeTabs.select,
+                                  categories: categories,
+                                  extent:
+                                      HomeTabBarDelegate.extentFor(textScale),
+                                  dark: true,
+                                  eink: palette.eink,
+                                  oled: palette.oled,
+                                ),
                               ),
-                            ),
                             // 短剧胶卷带只留短剧区（DramaPage）一条
                             // （12.72 集成去重）：首页短剧页签不再重复摆。
                             if (state.tabIndex >= 0 &&

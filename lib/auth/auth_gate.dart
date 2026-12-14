@@ -9,6 +9,7 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'package:pointycastle/export.dart' as pc;
 
 import '../services/platform_channel.dart';
+import '../services/app_variant.dart';
 import '../services/shell_only.dart';
 import 'auth_seed.dart';
 import 'tg_auth_config.dart';
@@ -114,6 +115,13 @@ class AuthGate {
     Future<Map<String, dynamic>?> Function()? probe,
     bool? android,
   }) async {
+    // 鸿蒙影视实验版先免鉴权（用户 2026-12-14 定版，测试完等通知
+    // 再加）：包名/签名自检休眠直接放行，内置源照常装载。
+    if (kHmysTest) {
+      final boot = AuthBoot(version: 1, seed: 'hmys-test-unlocked');
+      _boot = boot;
+      return AuthDecision.pass(boot, state: 'hmys-test');
+    }
     // 空壳版不鉴权（用户 2026-12-09 令）：直接放行，内置版不变。
     if (kShellOnly) {
       final boot = AuthBoot(version: 1, seed: 'shell-only-unlocked');

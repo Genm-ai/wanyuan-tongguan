@@ -74,6 +74,11 @@ env:
   # contain the expected release certificate".
   RELEASE_SIGNER_SHA256: '125853244920f7ae668c78858530c306cfc1e5e75dde9a69be60033da9ba8125'
   FQAPP_USE_MAVEN_MIRRORS: 'false'
+  # 鸿蒙影视实验版（2026-12-14 用户定版）：新仓 hongmeng-yingshi
+  # 自动出实验版（独立包名 com.hongmeng.yingshi、应用名鸿蒙影视、
+  # 先免鉴权）；也可在仓库 Variables 设 HMYS_TEST=1 手动开。
+  # 正式仓不设此变量，构建零变化。
+  HMYS_TEST_VAR: ${{ vars.HMYS_TEST }}
   # workers.max / CMAKE_BUILD_PARALLEL_LEVEL stay at 2. Raising them to 4 was
   # measured and made things WORSE on the 4-vCPU / 16 GB runner: the release APK
   # compile went 220s -> 342s and :app:testDebugUnitTest 66s -> 91s, i.e. the
@@ -491,7 +496,14 @@ jobs:
         # abiFilters list in android/app/build.gradle.kts.
         # Keep pub enabled to regenerate the release plugin registrant.
         run: |
-          flutter build apk --release --target-platform android-arm64
+          # 实验版判定：仓库名 hongmeng-yingshi 或 Variables HMYS_TEST=1。
+          if [ "${GITHUB_REPOSITORY##*/}" = "hongmeng-yingshi" ] || [ "$HMYS_TEST_VAR" = "1" ]; then
+            export HMYS_TEST=1
+            echo "鸿蒙影视实验版构建（免鉴权，独立包名）"
+            flutter build apk --release --target-platform android-arm64 --dart-define=HMYS_TEST=true
+          else
+            flutter build apk --release --target-platform android-arm64
+          fi
           # Normalize the output name: a single-ABI build normally yields
           # app-arm64-v8a-release.apk, but fall back to the fat name if
           # the Flutter tool ever emits app-release.apk instead.
@@ -636,7 +648,13 @@ jobs:
         run: |
           release_dir="$RUNNER_TEMP/release-assets"
           mkdir -p "$release_dir"
-          apk_name="hmfq-${GITHUB_REF_NAME}-arm64.apk"
+          if [ "${GITHUB_REPOSITORY##*/}" = "hongmeng-yingshi" ] || [ "$HMYS_TEST_VAR" = "1" ]; then
+            apk_name="hmys-test-${GITHUB_REF_NAME}-arm64.apk"
+            release_title="鸿蒙影视实验版 ${GITHUB_REF_NAME}"
+          else
+            apk_name="hmfq-${GITHUB_REF_NAME}-arm64.apk"
+            release_title="鸿蒙视界 ${GITHUB_REF_NAME}"
+          fi
           cp "build/ci-artifacts/app-arm64-v8a-release.apk" "$release_dir/$apk_name"
           cp build/ci-artifacts/build-info.txt "$release_dir/"
           (cd "$release_dir" && sha256sum "$apk_name" > "$apk_name.sha256")
@@ -650,7 +668,7 @@ jobs:
             notes_file="$RUNNER_TEMP/release-notes.md"
             if [ -f ./RELEASE_NOTES.md ]; then cp ./RELEASE_NOTES.md "$notes_file"; else printf 'App commit: %s. 与前轮同一签名，可覆盖安装。\n' "$GITHUB_SHA" > "$notes_file"; fi
             gh release create "$GITHUB_REF_NAME" \
-              --title "鸿蒙视界 ${GITHUB_REF_NAME}" \
+              --title "$release_title" \
               --notes-file "$notes_file" \
               "$release_dir/$apk_name" "$release_dir/$apk_name.sha256" \
               "$release_dir/build-info.txt"

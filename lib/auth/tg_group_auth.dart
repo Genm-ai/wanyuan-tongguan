@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/app_update.dart';
 import '../services/platform_channel.dart';
+import '../services/app_variant.dart';
 import '../services/shell_only.dart';
 import 'auth_gate.dart';
 import 'tg_auth_config.dart';
@@ -62,8 +63,11 @@ class TgGroupAuth {
   final ValueNotifier<int?> remainingSeconds = ValueNotifier(null);
 
   /// 只对内置版 Android 生效：空壳版不鉴权，桌面/测试无包签名概念。
+  /// 鸿蒙影视实验版先免鉴权休眠（用户 2026-12-14 定版）：TG 群
+  /// 鉴权/签到门/内置源装载门全不锁，等通知再加。
   bool get enforced =>
-      _debugEnforcedOverride ?? (!kShellOnly && Platform.isAndroid);
+      _debugEnforcedOverride ??
+      (!kShellOnly && !kHmysTest && Platform.isAndroid);
   bool? _debugEnforcedOverride;
 
   bool get configured =>

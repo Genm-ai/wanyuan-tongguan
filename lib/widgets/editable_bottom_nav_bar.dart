@@ -34,6 +34,26 @@ BottomNavTabDef bottomNavTabDef(
       icon: LucideIcons.house,
       label: '首页',
     ),
+    'novel' => const BottomNavTabDef(
+      id: 'novel',
+      icon: LucideIcons.book_open,
+      label: '小说',
+    ),
+    'film' => const BottomNavTabDef(
+      id: 'film',
+      icon: LucideIcons.film,
+      label: '影视',
+    ),
+    'comic' => const BottomNavTabDef(
+      id: 'comic',
+      icon: LucideIcons.images,
+      label: '漫画',
+    ),
+    'listen' => const BottomNavTabDef(
+      id: 'listen',
+      icon: LucideIcons.headphones,
+      label: '听书',
+    ),
     'drama' => const BottomNavTabDef(
       id: 'drama',
       icon: LucideIcons.clapperboard,

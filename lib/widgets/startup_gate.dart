@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../services/app_variant.dart';
+
 /// 启动兜底门（2026-12-12 12.95 白屏定根后新增）。
 ///
 /// 根因：旧版 main() 在 runApp 之前串行 await 鉴权拉取
@@ -67,7 +69,7 @@ class _StartupGateState extends State<StartupGate> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   const Text(
-                    '鸿蒙视界',
+                    kAppDisplayName,
                     style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
                   ),
                   const SizedBox(height: 20),

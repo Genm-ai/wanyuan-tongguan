@@ -1,3 +1,4 @@
+import 'services/app_variant.dart';
 import 'services/shell_only.dart';
 import 'auth/auth_gate.dart';
 import 'auth/tg_group_auth.dart';
@@ -639,7 +640,7 @@ class _FqAppState extends State<FqApp> {
                       ),
                     );
                   },
-                  title: '鸿蒙视界',
+                  title: kAppDisplayName,
                   debugShowCheckedModeBanner: false,
                   // OLED 纯黑只在深色下生效（浅色时 createTheme 直接忽略）。
                   theme: _theme(
@@ -949,9 +950,13 @@ class _RootShellState extends State<RootShell>
   /// 18 开关切换即时生效：关时若停在演员库页回首页，底栏入口随之显隐。
   void _onAdultToggleChanged() {
     if (!mounted) return;
-    if (!MidnightGate.activated.value && _index == 2) _index = 0;
-    // 开 18 演员库必显：清覆盖装残留的隐藏集。
-    if (MidnightGate.activated.value) {
+    if (!MidnightGate.activated.value &&
+        _pageTabIds[_index] == 'actress') {
+      _index = 0;
+    }
+    // 开 18 演员库必显：清覆盖装残留的隐藏集（实验版默认隐藏
+    // 演员库是用户定版底栏，不自动恢复）。
+    if (!kHmysTest && MidnightGate.activated.value) {
       unawaited(_bottomNavPrefs.restore('actress'));
     }
     setState(() {});
@@ -994,6 +999,36 @@ class _RootShellState extends State<RootShell>
     } finally {
       _backendStarting = false;
     }
+  }
+
+  /// 底栏页签 id → 页。实验版分区页（小说/影视/漫画/听书/首页）
+  /// 各开锁区首页：顶部只显本区站点分类；短剧/网盘等各显自己
+  /// 分类（2026-12-14 用户定版，各底部页签独立顶部分类）。
+  Widget _pageForTab(String id) {
+    final zoneLabel = kHmysTest ? kHmysZoneTabLabels[id] : null;
+    if (zoneLabel != null) {
+      return HomePage(
+        scrollController: id == 'home' ? _homeScroll : null,
+        lockedZoneLabel: zoneLabel,
+        active: _pageTabIds[_index] == id,
+      );
+    }
+    return switch (id) {
+      'home' => HomePage(scrollController: _homeScroll),
+      'drama' => DramaPage(active: _pageTabIds[_index] == 'drama'),
+      'actress' => _actressLibraryTab(),
+      'live' => const LivePage(),
+      // 空书架上的「去书城找书」切回首页 tab；收藏空态的「找短剧」
+      // 切到短剧 tab。
+      'library' => LibraryPage(
+        onBrowse: () => setState(() => _index = _pageTabIds.indexOf('home')),
+        onFindDrama: () =>
+            setState(() => _index = _pageTabIds.indexOf('drama')),
+      ),
+      // 网盘底部页签：顶部只显网盘分类（多媒体/自动化离线/账号管理）。
+      'cloud' => const CloudTabPage(),
+      _ => const MinePage(),
+    };
   }
 
   /// Degraded shell: the normal main UI with a banner on top saying the
@@ -1187,10 +1222,13 @@ class _RootShellState extends State<RootShell>
         },
       );
     } else {
-      AudioFloatingRouteScope.configure(context, hidden: _index == 1);
+      AudioFloatingRouteScope.configure(
+        context,
+        hidden: _pageTabIds[_index] == 'drama',
+      );
       final palette = HomePalette.of(context);
       final isDark = Theme.of(context).brightness == Brightness.dark;
-      final isDramaTab = _index == 1;
+      final isDramaTab = _pageTabIds[_index] == 'drama';
       // 短剧的推荐频道压在全屏视频流上，dock 用深色玻璃。
       final dramaOnVideo = isDramaTab && !dramaLightPageNotifier.value;
       // 墨水屏模式：本 build 由 Theme 变化触发重建（上面读了 Theme.of），
@@ -1405,23 +1443,9 @@ class _RootShellState extends State<RootShell>
           child: _flipWrap(
             LazyIndexedStack(
               index: _index,
-              children: [
-                HomePage(scrollController: _homeScroll),
-                DramaPage(active: _index == 1),
-                _actressLibraryTab(),
-                const LivePage(),
-                // 空书架上的「去书城找书」切回首页 tab；收藏空态的「找短剧」
-                // 切到短剧 tab。
-                LibraryPage(
-                  onBrowse: () => setState(() => _index = 0),
-                  onFindDrama: () => setState(() => _index = 1),
-                ),
-                // 网盘底部页签（2026-12-14 用户令）：顶部只显网盘
-                // 分类（多媒体/自动化离线/账号管理），其他区分类
-                // 不可见；各底部页签顶部独立分类同口径。
-                const CloudTabPage(),
-                const MinePage(),
-              ],
+              // 页栈按页签 id 建页：正式序与鸿蒙影视实验序（小说/
+              // 影视/漫画/听书进底栏）共用一份映射，下标恒对位。
+              children: [for (final id in _pageTabIds) _pageForTab(id)],
             ),
           ),
         ),

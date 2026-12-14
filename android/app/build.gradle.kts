@@ -100,8 +100,12 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "com.hongmeng.shijie"
+        // 鸿蒙影视实验版（2026-12-14 用户定版）：HMYS_TEST=1 时独立
+        // 包名 com.hongmeng.yingshi + 应用名「鸿蒙影视」，与正式版
+        // 鸿蒙视界共存；不带此环境变量正式版零变化。
+        val hmysTest = System.getenv("HMYS_TEST") == "1"
+        applicationId = if (hmysTest) "com.hongmeng.yingshi" else "com.hongmeng.shijie"
+        manifestPlaceholders["appLabel"] = if (hmysTest) "鸿蒙影视" else "鸿蒙视界"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion

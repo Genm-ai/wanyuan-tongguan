@@ -1,6 +1,8 @@
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'app_variant.dart';
+
 /// 底部导航页签偏好（顺序 + 隐藏集）：只管移动壳底栏 6 个页签的排列与显隐。
 /// 页索引语义在 main.dart 里由「页签 id ↔ 页索引」映射承担，本服务只认 id。
 
@@ -9,7 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// 网盘 2026-12-14 用户令从首页顶部分类移到底部导航栏。
 /// 「游戏」页签已于 12.87 随游戏/修仙/升级门禁一起去掉；
 /// 存量顺序里的「游戏」由规整逻辑按未知 id 丢弃。
-const List<String> kBottomNavDefaultOrder = <String>[
+const List<String> kBottomNavFormalOrder = <String>[
   'home',
   'drama',
   'actress',
@@ -18,6 +20,31 @@ const List<String> kBottomNavDefaultOrder = <String>[
   'cloud',
   'mine',
 ];
+
+/// 鸿蒙影视实验版底栏（用户 2026-12-14 定版）：小说/短剧/影视/
+/// 漫画/听书进底部导航，打开哪个顶部只显哪个区的站点分类；
+/// 演员库/直播/书架默认隐藏（长按编辑/管理页可恢复），网盘/
+/// 我的保留。正式版不用此序，零变化。
+const List<String> kBottomNavHmysOrder = <String>[
+  'home',
+  'novel',
+  'drama',
+  'film',
+  'comic',
+  'listen',
+  'actress',
+  'live',
+  'library',
+  'cloud',
+  'mine',
+];
+
+const List<String> kBottomNavDefaultOrder =
+    kHmysTest ? kBottomNavHmysOrder : kBottomNavFormalOrder;
+
+/// 实验版默认隐藏集（正式版为空）。
+const Set<String> kBottomNavDefaultHidden =
+    kHmysTest ? <String>{'actress', 'live', 'library'} : <String>{};
 
 const String kBottomNavOrderKey = 'bottom_nav_order_v1';
 const String kBottomNavHiddenKey = 'bottom_nav_hidden_v1';
@@ -33,7 +60,7 @@ class BottomNavState {
 
   static const BottomNavState defaults = BottomNavState(
     order: kBottomNavDefaultOrder,
-    hidden: <String>{},
+    hidden: kBottomNavDefaultHidden,
   );
 
   @override
@@ -90,7 +117,18 @@ List<String> visibleBottomNavIds(BottomNavState state) => <String>[
 List<String> bottomNavVisibleIdsFor(
   BottomNavState state, {
   required bool adultEnabled,
+  bool hmysTest = kHmysTest,
 }) {
+  // 实验版独立包名无覆盖装残留，隐藏集照单全收（演员库/直播
+  // 默认隐藏靠它）；正式版守卫不变：直播常驻、18 开演员库必显。
+  if (hmysTest) {
+    return [
+      for (final id in state.order)
+        if (!state.hidden.contains(id) &&
+            (id != 'actress' || adultEnabled))
+          id,
+    ];
+  }
   return [
     for (final id in state.order)
       if (id == 'live' ||
