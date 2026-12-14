@@ -205,6 +205,8 @@ dependencies {
 
     // Jsoup powers the JS spider host selectors (pdfa/pdfh/pd).
     implementation("org.jsoup:jsoup:1.18.1")
+    // 离线 OCR：ML Kit 中文文本识别，模型随包打包不依赖 Play 服务。
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
 
     // Gson powers the catvod Java support code (Json helper used by the
     // jar spider bridge); without it compileReleaseJavaWithJavac fails

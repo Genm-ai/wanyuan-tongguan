@@ -91,6 +91,8 @@ class MainActivity : FlutterActivity() {
         JarBridge.register(flutterEngine.dartExecutor.binaryMessenger, this)
         PyBridge(this).register(flutterEngine.dartExecutor.binaryMessenger)
         QuickJSBridge().register(flutterEngine.dartExecutor.binaryMessenger)
+        // 离线 OCR（juhe/ocr）：图形字幕转文字、验证码识别，ML Kit 中文模型随包。
+        OcrBridge().register(flutterEngine.dartExecutor.binaryMessenger)
 
         // 音量键翻页通道：Dart -> 原生 setEnabled 控制是否拦截；原生 -> Dart
         // volumeKey 回调翻页方向（+1 下一页 / -1 上一页）。
