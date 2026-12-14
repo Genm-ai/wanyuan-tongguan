@@ -2359,6 +2359,19 @@ export const PANEL_HTML = `<!DOCTYPE html>
   <button id="tab-me" onclick="show('me')"><span class="ic">👤</span>个人中心</button>
 </nav>
 <script>
+  // 页签切换独立小脚本先行：主脚本万一报错/被慢网络拖住，底部
+  // 四页签照样能切（2026-12-14 主脚本一处转义语法错误整段没跑，
+  // 页签点不动+自动检测卡死，教训）。
+  function show(name) {
+    ['bind','sites','dl','me'].forEach(function (n) {
+      var p = document.getElementById('page-' + n);
+      var t = document.getElementById('tab-' + n);
+      if (p) p.classList.toggle('hide', n !== name);
+      if (t) t.classList.toggle('on', n === name);
+    });
+  }
+</script>
+<script>
   // 身份诊断（只记参数名/长度，绝不记 initData 值）：截图即可定因——
   // 脚本没加载/hash 没参数=打开方式没带身份；initData 有长度但服务端
   // 回 bad_signature=验签问题；expired=打开太久。
@@ -2484,7 +2497,24 @@ export const PANEL_HTML = `<!DOCTYPE html>
     return (n / 1048576).toFixed(1) + ' MB';
   }
   renderDiag();
+  // 自动检测看门狗：三路各 25 秒串行最坏 75 秒，40 秒还没回就先
+  // 明示超时+重试入口，不许一直「自动检测中…」转圈；迟到的回包
+  // 照常回填覆盖超时提示。
+  var panelDone = false;
+  setTimeout(function () {
+    if (panelDone) return;
+    document.getElementById('reg-id').textContent = '自动检测超时';
+    document.getElementById('reg-hint').textContent =
+      '检测等太久了（网络慢/线路限流）：点「重新检测」再来一次，'
+      + '或私聊机器人发 /start 直接拿注册 ID。其他页签照常能点。';
+    document.getElementById('bot-btn').classList.remove('hide');
+    var cb = document.getElementById('claim-btn');
+    cb.textContent = '重新检测';
+    cb.onclick = function () { window.location.reload(); };
+    cb.classList.remove('hide');
+  }, 40000);
   post('/api/panel', { initData: initData, device_id: deviceId }).then(function (d) {
+    panelDone = true;
     if (!d.ok) {
       diag.serverReason = d.reason || d.error || '';
       renderDiag();
@@ -2577,13 +2607,14 @@ export const PANEL_HTML = `<!DOCTYPE html>
     document.getElementById('dl-apk').textContent =
       r.apk ? r.apk.name + '（' + fmtSize(r.apk.size) + '）' : '-';
     document.getElementById('dl-notes').textContent =
-      r.notes ? '更新要点：\n' + r.notes : '';
+      r.notes ? '更新要点：\\n' + r.notes : '';
     document.getElementById('dl-sha').textContent =
       r.sha256 ? 'SHA-256：' + r.sha256 : '';
     document.getElementById('dl-btn').href = r.apk ? r.apk.url : r.page_url;
     document.getElementById('dl-page').href = r.page_url;
     ping();
   }).catch(function () {
+    panelDone = true;
     diag.serverReason = 'network'; renderDiag();
     document.getElementById('api-state').textContent = '连不上';
     document.getElementById('u-name').textContent = '检测超时';

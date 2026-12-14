@@ -276,6 +276,18 @@ test('Mini App：/panel 页面路由四页签', async () => {
   assert.deepEqual(ping, { ok: true, ts: 123 });
 });
 
+test('面板内联脚本必须能解析（转义语法错误曾整段没跑：页签点不动+检测卡死）', async () => {
+  const { env } = await makeEnv();
+  const html = await (await handleRequest(get('/panel'), env, {})).text();
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+    .map((m) => m[1]);
+  assert.ok(scripts.length >= 2, '页签小脚本+主脚本');
+  for (const s of scripts) assert.doesNotThrow(() => new Function(s));
+  // 页签切换在独立小脚本先行定义，主脚本报错也不堵页签。
+  assert.match(scripts[0], /function show\(/);
+  assert.match(html, /自动检测超时/);
+});
+
 test('initData 验签：真签名过、伪造/过期拒', async () => {
   const now = 1_700_000_000;
   const user = { id: 42, first_name: '测', username: 'tester' };
