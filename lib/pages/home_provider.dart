@@ -446,6 +446,7 @@ class HomeNotifier extends Notifier<HomeState> {
   final CategorySearchLoader _mangaSearchLoader;
   final CategorySearchLoader _manjuSearchLoader;
   final Future<List<MediaItem>> Function()? _adultRecommendationsLoader;
+  final Future<List<MediaItem>> Function()? _coreComicLoader;
 
   /// 拉一页首页流，带上顶栏选中下标——上游按 `tab_index` 决定回哪个分类
   /// 的区块。测试注入的加载器在构造期已适配成同一形状（多余参数被忽略）。
@@ -556,6 +557,7 @@ class HomeNotifier extends Notifier<HomeState> {
     // 参数名刻意与私有字段名不同（公开名供测试传参），故不用
     // initializing formal，prefer_initializing_formals 提示忽略。
     Future<List<MediaItem>> Function()? adultRecommendationsLoader,
+    Future<List<MediaItem>> Function()? coreComicLoader,
     this.initialTabIndex = 0,
     this.usesLocalTabs = false,
     this.panTabEnabled = false,
@@ -568,6 +570,7 @@ class HomeNotifier extends Notifier<HomeState> {
        _sectionGate = sectionGate ?? SectionRefreshGate.instance,
        _shuffleSeedSource = shuffleSeedSource, // ignore: prefer_initializing_formals
        _adultRecommendationsLoader = adultRecommendationsLoader, // ignore: prefer_initializing_formals
+       _coreComicLoader = coreComicLoader, // ignore: prefer_initializing_formals
        // 注入的 loader 只认 `tabType`；生产路径要额外带上顶栏下标，所以
        // 缺省时直接用带下标的那个（见 [HomepageLoaderWithIndex]）；注入的
        // 测试加载器只认 `tabType`，这里补一层适配，多余的下标参数丢弃。
@@ -1121,8 +1124,25 @@ class HomeNotifier extends Notifier<HomeState> {
     String kind,
     Object? loaderFailure,
   ) async {
-    final search = await _searchByType(searchName);
+    List<SearchTab> search;
+    try {
+      search = await _searchByType(searchName);
+    } catch (error) {
+      // 漫画自带源兜底（2026-12-14 用户报障「漫画自带的打不开」）：
+      // 漫画区合并流只有番茄搜索一条路，搜索一挂整区只剩成人轨道
+      // +「网络异常」错误面。搜索失败时回落自带核心漫画站目录，
+      // 漫画区照样能打开；核心站也拿不到才透传原错误。
+      if (searchName == '漫画') {
+        final core = await _coreComicItems();
+        if (core.isNotEmpty) return _coreComicFeed(core);
+      }
+      rethrow;
+    }
     final items = _searchItems(search, searchName, kind);
+    if (items.isEmpty && searchName == '漫画') {
+      final core = await _coreComicItems();
+      if (core.isNotEmpty) return _coreComicFeed(core);
+    }
     if (items.isEmpty && loaderFailure != null) {
       throw loaderFailure;
     }
@@ -1139,6 +1159,60 @@ class HomeNotifier extends Notifier<HomeState> {
       recommendExhausted: true,
       hasMore: progress.hasMore,
     );
+  }
+
+  _FetchedFeed _coreComicFeed(List<MediaItem> items) => _FetchedFeed(
+    items: items,
+    nextOffset: null,
+    sessionId: null,
+    searchPage: 1,
+    recommendExhausted: true,
+    hasMore: false,
+  );
+
+  /// 自带核心漫画站目录（非成人站，成人站走成人轨道）：每站首分类
+  /// 第一页前 10 条混排，单站失败只跳过该站，整体 10 秒封顶。
+  Future<List<MediaItem>> _coreComicItems() async {
+    if (_coreComicLoader != null) {
+      try {
+        return await _coreComicLoader();
+      } catch (_) {
+        return const [];
+      }
+    }
+    try {
+      final siteIds = [
+        for (final id in coreReadingSiteIds)
+          if (coreReadingKinds[id] == 'comic' &&
+              !coreAdultReadingSiteIds.contains(id))
+            id,
+      ];
+      Future<List<MediaItem>> fetch(String siteId) async {
+        try {
+          final client = readingSiteContentClient(siteId);
+          if (client == null) return const [];
+          final categories = await client.categories();
+          if (categories.isEmpty) return const [];
+          final page = await client.catalog(categories.first.id, 1);
+          return [
+            for (final item in page.items.take(10))
+              coreReadingRecommendItem(item, siteId, ContentType.comic),
+          ];
+        } catch (_) {
+          return const [];
+        }
+      }
+
+      final groups = await Future.wait(
+        siteIds.map(fetch),
+      ).timeout(
+        const Duration(seconds: 10),
+        onTimeout: () => const <List<MediaItem>>[],
+      );
+      return [for (final group in groups) ...group];
+    } catch (_) {
+      return const [];
+    }
   }
 
   /// 推荐 tab 的成人推荐：门禁未开返回空；门禁已开时从成人小说 / 漫画源

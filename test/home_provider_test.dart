@@ -1087,6 +1087,37 @@ void main() {
       ));
     });
   });
+
+  // 2026-12-14 用户报障「漫画自带的打不开」：漫画搜索挂 / 空时
+  // 回落自带核心漫画站，漫画区不整区报错。
+  for (final searchFails in [true, false]) {
+    test(
+      'comic tab falls back to core comic sites when search '
+      '${searchFails ? 'throws' : 'is empty'}',
+      () async {
+        final provider = NotifierProvider<HomeNotifier, HomeState>(
+          () => HomeNotifier(
+            usesLocalTabs: true,
+            mangaSearchLoader: ({int offset = 0}) async {
+              if (searchFails) throw StateError('网络异常请稍后重试');
+              return const [];
+            },
+            coreComicLoader: () async => [
+              _item('core1', kind: 'manga'),
+              _item('core2', kind: 'manga'),
+            ],
+          ),
+        );
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final notifier = container.read(provider.notifier);
+        await _loadTab(notifier, HomeNotifier.tabs.indexOf('漫画'));
+        final state = container.read(provider);
+        expect(state.error, isNull);
+        expect(state.items.map((item) => item.id), ['core1', 'core2']);
+      },
+    );
+  }
 }
 
 Future<void> _loadTab(HomeNotifier notifier, int tabIndex) async {
