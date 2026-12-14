@@ -17,8 +17,15 @@ import 'source_registry.dart';
 /// （那些各调用点按既有形态保留）。
 ///
 /// 1. [shouldOpenZoneSourcePicker]——某区要不要弹切换列表：
-///    可切换的源数为 0、或只有当前在用这一个时不弹（点按无反应、
-///    不弹空列表）；≥2 才有「切」可言。
+///    可切换的源数为 0、或只有当前在用这一个时不弹空列表，
+///    但必须明示原因（[zoneSourcePickerUnavailableHint]），不许
+///    点了没反应（2026-12-14 鸿蒙群反馈：影视区恒停默认站、
+///    点切换无反应，用户无从知道是没站可切还是坏了）；
+///    ≥2 才有「切」可言。计数口径必须是弹窗实际要列的整张
+///    站表（含海阔插件区站），只数登记表那部分会在空壳模式
+///    （内置影视站摘除、只剩海阔站）误判「没站可切」把弹窗
+///    吞掉——首页影视入口曾漏数海阔站，影视页同弹窗数的是
+///    整表，两处口径不许再分叉。
 /// 2. [homeAvatarSiteActionForTabLabel]——首页头像点按按当前分类
 ///    分流到哪个区的切换面：影视 / 短剧 / 小说 / 听书 / 漫画五区
 ///    各有自己的切换面（站表在组表处按本文件的区判据过滤好）；
@@ -37,6 +44,26 @@ import 'source_registry.dart';
 /// 听书 / 漫画走 `readingZoneSiteEntries`，阅读区站表含「多源合并」
 /// 默认项、算一个可选项），这里只做计数决策，不猜站名、不查登记表。
 bool shouldOpenZoneSourcePicker(int switchableCount) => switchableCount > 1;
+
+/// 切换列表弹不了时给用户看的原因（纯函数）：站数为 0 与只有
+/// 当前一站分开说清，并指路去插件市场装站 / 导入站源。调用点
+/// 在 [shouldOpenZoneSourcePicker] 为假时必须把这句亮出来
+/// （SnackBar 即可），不许静默返回。
+String zoneSourcePickerUnavailableHint({
+  required String zoneLabel,
+  required int switchableCount,
+  String? currentSiteName,
+}) {
+  const guide = '去「我的」插件市场安装站点（或内置核心），或导入站源后再切换';
+  if (switchableCount <= 0) {
+    return '$zoneLabel区还没有可切换的站点，$guide';
+  }
+  final name = currentSiteName?.trim();
+  if (name != null && name.isNotEmpty) {
+    return '$zoneLabel区现在只有「$name」一个站点，没有其他站可切，$guide';
+  }
+  return '$zoneLabel区现在只有一个站点，没有其他站可切，$guide';
+}
 
 /// 首页头像点按的去向：切影视站 / 切短剧站 / 切小说源 / 切听书源 /
 /// 切漫画源 / 网盘离线面板 / 不弹（无切换面）。

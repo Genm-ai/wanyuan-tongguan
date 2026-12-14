@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:fqapp/services/source_registry.dart';
@@ -31,6 +33,70 @@ void main() {
 
     test('负数按无源处理不弹', () {
       expect(shouldOpenZoneSourcePicker(-1), isFalse);
+    });
+
+    // 2026-12-14 鸿蒙群反馈定根：空壳模式下登记表影视站≈0、
+    // 海阔插件区站十几个，首页影视入口曾只数登记表误判没站
+    // 可切、点头像静默无反应恒停默认海阔站。闸门必须数弹窗
+    // 整表（登记表＋海阔站），数整表时该场景必须弹。
+    test('空壳场景：登记表 0 站＋海阔 18 站，数整表必须弹', () {
+      const registryFilmCount = 0;
+      const hikerCount = 18;
+      expect(
+        shouldOpenZoneSourcePicker(registryFilmCount + hikerCount),
+        isTrue,
+      );
+      // 只数登记表正是旧 bug 的误判形态，钉住对照。
+      expect(shouldOpenZoneSourcePicker(registryFilmCount), isFalse);
+    });
+
+    test('首页影视入口闸门数整表 entriesWithHiker，不许回退只数登记表', () {
+      final home = File('lib/pages/home_page.dart').readAsStringSync();
+      final filmOpener = home.substring(
+        home.indexOf('_openFilmSiteListInner'),
+        home.indexOf('弹窗里删/藏了当前影视站'),
+      );
+      expect(
+        filmOpener,
+        contains('shouldOpenZoneSourcePicker(entriesWithHiker.length)'),
+      );
+      expect(
+        filmOpener,
+        isNot(contains('shouldOpenZoneSourcePicker(entries.length)')),
+      );
+      // 初始区也按整表找当前站（当前站是海阔站时落扩展区）。
+      expect(filmOpener, contains('entriesWithHiker\n              .where'));
+    });
+  });
+
+  group('zoneSourcePickerUnavailableHint', () {
+    test('0 站：明示还没有可切换站点并指路装站', () {
+      final hint = zoneSourcePickerUnavailableHint(
+        zoneLabel: '影视',
+        switchableCount: 0,
+      );
+      expect(hint, contains('影视区还没有可切换的站点'));
+      expect(hint, contains('插件市场'));
+    });
+
+    test('只剩当前一站：点名当前站并指路装站', () {
+      final hint = zoneSourcePickerUnavailableHint(
+        zoneLabel: '影视',
+        switchableCount: 1,
+        currentSiteName: '51黑料网',
+      );
+      expect(hint, contains('只有「51黑料网」一个站点'));
+      expect(hint, contains('没有其他站可切'));
+      expect(hint, contains('插件市场'));
+    });
+
+    test('只剩一站但站名未知：不编名，仍明示', () {
+      final hint = zoneSourcePickerUnavailableHint(
+        zoneLabel: '短剧',
+        switchableCount: 1,
+      );
+      expect(hint, contains('短剧区现在只有一个站点'));
+      expect(hint, contains('插件市场'));
     });
   });
 

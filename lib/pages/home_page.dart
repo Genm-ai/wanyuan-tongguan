@@ -543,10 +543,17 @@ class _HomePageState extends ConsumerState<HomePage> {
       if (landing != null) break;
     }
     // 源分区定版：可选项只有「多源合并」一个（本区一个真源都
-    // 没有）时不弹。阅读区核心站常驻、真源恒 ≥1，此闸主要防站表
-    // 异常全空时弹个只有默认项的空弹窗。
+    // 没有）时不弹空列表，但明示原因不许点了没反应。阅读区
+    // 核心站常驻、真源恒 ≥1，此闸主要防站表异常全空。
     if (!shouldOpenZoneSourcePicker(entries.length)) {
       await _fallBackReadingSiteIfHidden(zone);
+      _showZonePickerHint(
+        zoneSourcePickerUnavailableHint(
+          zoneLabel: zone.label,
+          // entries 含「多源合并」伪项，真源数要扣掉它。
+          switchableCount: entries.length - 1,
+        ),
+      );
       return;
     }
     final currentId = _readingSiteIdOf(zone);
@@ -755,11 +762,31 @@ class _HomePageState extends ConsumerState<HomePage> {
     await dialog;
   }
 
+  /// 切换列表弹不了 / 打开失败时亮明原因（不许点了没反应）。
+  void _showZonePickerHint(String hint) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(hint), duration: const Duration(seconds: 4)),
+    );
+  }
+
+  /// 影视站切换入口：组表/弹窗任一步抛错都要明示，不许异步
+  /// 异常被吞成「点了没反应」（2026-12-14 鸿蒙群反馈）。
+  Future<void> _openFilmSiteList({
+    List<String> landOnSiteIds = const [],
+  }) async {
+    try {
+      await _openFilmSiteListInner(landOnSiteIds: landOnSiteIds);
+    } catch (_) {
+      _showZonePickerHint('影视站点列表打开失败，请稍后重试；仍不行可重启软件再试');
+    }
+  }
+
   /// 影视站切换：点头像弹居中弹窗，站点四列网格，点一项即切换并持久化
   /// （与影视区共用同一把选择，两边互相记得）。
   /// [landOnSiteIds] 是刚导入的新站 id（导入流重开时传）：表里
   /// 第一个命中的新站决定打开的区与滚动定位；平时不传。
-  Future<void> _openFilmSiteList({
+  Future<void> _openFilmSiteListInner({
     List<String> landOnSiteIds = const [],
   }) async {
     // 算计数前先走装载就绪口＋对账（2026-11-29 复盘）：冷启
@@ -795,10 +822,20 @@ class _HomePageState extends ConsumerState<HomePage> {
       if (landing != null) break;
     }
     // 源分区定版（2026-12-01）：可切换的影视站为 0、或只有当前
-    // 在用这一个时不弹列表——只做一次当前站回落校正（刚导入唯一
-    // 新站时它在这里成为当前站）就返回，点按不弹空列表。
-    if (!shouldOpenZoneSourcePicker(entries.length)) {
+    // 在用这一个时不弹空列表，但明示原因（2026-12-14 反馈定根：
+    // 这里曾只数登记表 entries、漏数海阔插件区站——空壳模式下
+    // 内置影视站摘除、登记表影视站≈0，海阔站明明有十几个却被
+    // 误判没站可切，点头像静默无反应、恒停默认海阔站；影视页
+    // 同弹窗数的整表 entriesWithHiker 是对的，两处统一数整表）。
+    if (!shouldOpenZoneSourcePicker(entriesWithHiker.length)) {
       await _fallBackFilmSiteIfHidden();
+      _showZonePickerHint(
+        zoneSourcePickerUnavailableHint(
+          zoneLabel: '影视',
+          switchableCount: entriesWithHiker.length,
+          currentSiteName: entriesWithHiker.firstOrNull?.name ?? _filmSiteName,
+        ),
+      );
       return;
     }
     final picked = await showSiteGridDialog(
@@ -807,9 +844,14 @@ class _HomePageState extends ConsumerState<HomePage> {
       sites: entriesWithHiker,
       selectedId: _filmSiteId,
       builtinEmptyHint: loadFailureHint,
+      // 初始区也按整表找当前站：当前站是海阔站时落在扩展区，
+      // 不再误落空着的内置区（同上定根批）。
       initialZone:
           landing?.zone ??
-          entries.where((entry) => entry.id == _filmSiteId).firstOrNull?.zone ??
+          entriesWithHiker
+              .where((entry) => entry.id == _filmSiteId)
+              .firstOrNull
+              ?.zone ??
           SiteGridZone.builtin,
       focusSiteId: landing?.id,
       enablePluginZone: true,
@@ -1490,9 +1532,16 @@ class _HomePageState extends ConsumerState<HomePage> {
       if (landing != null) break;
     }
     // 源分区定版（2026-12-01）：可切换的短剧站为 0、或只有当前
-    // 在用这一个时不弹列表——只做一次当前站回落校正就返回。
+    // 在用这一个时不弹空列表，但明示原因不许点了没反应。
     if (!shouldOpenZoneSourcePicker(entries.length)) {
       await _fallBackDramaSiteIfHidden();
+      _showZonePickerHint(
+        zoneSourcePickerUnavailableHint(
+          zoneLabel: '短剧',
+          switchableCount: entries.length,
+          currentSiteName: entries.firstOrNull?.name,
+        ),
+      );
       return;
     }
     final picked = await showSiteGridDialog(

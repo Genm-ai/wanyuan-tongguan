@@ -487,8 +487,25 @@ class _VideoPageState extends State<VideoPage> with WidgetsBindingObserver {
   /// 这一排，分类弹窗已废弃）。
   /// [landOnSiteIds] 是刚导入的新站 id（导入流重开时传）：表里
   /// 第一个命中的新站决定打开的区与滚动定位，优先于默认区
-  /// 解析；平时不传。
+  /// 解析；平时不传。组表/弹窗任一步抛错都要明示，不许异步
+  /// 异常被吞成「点了没反应」（2026-12-14 鸿蒙群反馈）。
   Future<void> _openVideoZoneSiteSwitcher({
+    List<String> landOnSiteIds = const [],
+  }) async {
+    try {
+      await _openVideoZoneSiteSwitcherInner(landOnSiteIds: landOnSiteIds);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('影视站点列表打开失败，请稍后重试；仍不行可重启软件再试'),
+          duration: Duration(seconds: 4),
+        ),
+      );
+    }
+  }
+
+  Future<void> _openVideoZoneSiteSwitcherInner({
     List<String> landOnSiteIds = const [],
   }) async {
     // 算计数前先走装载就绪口＋对账（2026-11-29 复盘）：冷启
@@ -515,12 +532,24 @@ class _VideoPageState extends State<VideoPage> with WidgetsBindingObserver {
     final entriesWithHiker = [...entries, ...await hikerPluginZoneEntries()];
     if (!mounted) return;
     // 源分区定版（2026-12-01）：可切换的影视站为 0、或只有当前
-    // 在用这一个时不弹列表——只做一次当前站回落校正就返回。
-    // 这取代 2026-11-29「站全空时也开弹窗（靠弹窗右上角导入
-    // 入口）」的旧行为：导入入口仍在「站源管理」，且影视站 ≥2
-    // 时弹窗与导入钮照旧。
+    // 在用这一个时不弹空列表，但明示原因并指路装站（2026-12-14
+    // 反馈：静默返回让用户以为切换坏了）。计数数整表（含海阔
+    // 插件区站），与首页影视入口统一口径。
     if (!shouldOpenZoneSourcePicker(entriesWithHiker.length)) {
       await _fallBackVideoZoneSiteIfHidden();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            zoneSourcePickerUnavailableHint(
+              zoneLabel: '影视',
+              switchableCount: entriesWithHiker.length,
+              currentSiteName: entriesWithHiker.firstOrNull?.name,
+            ),
+          ),
+          duration: const Duration(seconds: 4),
+        ),
+      );
       return;
     }
     SiteGridEntry? landing;
