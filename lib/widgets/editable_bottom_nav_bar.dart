@@ -55,6 +55,11 @@ BottomNavTabDef bottomNavTabDef(
       icon: LucideIcons.library_big,
       label: '书架',
     ),
+    'cloud' => const BottomNavTabDef(
+      id: 'cloud',
+      icon: LucideIcons.cloud,
+      label: '网盘',
+    ),
     'mine' => const BottomNavTabDef(
       id: 'mine',
       icon: LucideIcons.circle_user_round,

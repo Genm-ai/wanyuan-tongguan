@@ -44,6 +44,7 @@ import 'actress/actress_adapter_store.dart';
 import 'actress/actress_mytv_bind.dart';
 import 'actress/import_job_service.dart';
 import 'cloud_drive/pan_scrape_auto_queue.dart';
+import 'cloud_drive/cloud_tab_page.dart';
 import 'widgets/xp/import_progress_mini_bar.dart';
 import 'widgets/xp/minimized_windows.dart';
 import 'widgets/startup_gate.dart';
@@ -1415,6 +1416,10 @@ class _RootShellState extends State<RootShell>
                   onBrowse: () => setState(() => _index = 0),
                   onFindDrama: () => setState(() => _index = 1),
                 ),
+                // 网盘底部页签（2026-12-14 用户令）：顶部只显网盘
+                // 分类（多媒体/自动化离线/账号管理），其他区分类
+                // 不可见；各底部页签顶部独立分类同口径。
+                const CloudTabPage(),
                 const MinePage(),
               ],
             ),

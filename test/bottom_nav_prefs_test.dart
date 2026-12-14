@@ -42,6 +42,7 @@ void main() {
       'actress',
       'live',
       'library',
+      'cloud',
       'mine',
     ]);
     await prefs.restore('drama');
@@ -65,14 +66,14 @@ void main() {
   test('hide 最后一个可见页签被守卫拦住且不落盘', () async {
     final prefs = BottomNavPrefs();
     await prefs.load();
-    for (final id in ['home', 'drama', 'actress', 'live', 'library']) {
+    for (final id in ['home', 'drama', 'actress', 'live', 'library', 'cloud']) {
       expect(await prefs.hide(id), isTrue);
     }
     expect(prefs.visibleIds, ['mine']);
     expect(await prefs.hide('mine'), isFalse);
     expect(prefs.visibleIds, ['mine']);
     final raw = await SharedPreferences.getInstance();
-    expect(raw.getStringList(kBottomNavHiddenKey), hasLength(5));
+    expect(raw.getStringList(kBottomNavHiddenKey), hasLength(6));
   });
 
   test('resolve 合并：缺失 id 补末尾、未知 id 丢弃', () async {
@@ -88,6 +89,7 @@ void main() {
       'actress',
       'live',
       'library',
+      'cloud',
       'mine',
     ]);
     expect(state.hidden, {'live'});
@@ -96,6 +98,7 @@ void main() {
       'drama',
       'actress',
       'library',
+      'cloud',
       'mine',
     ]);
   });
@@ -114,6 +117,7 @@ void main() {
       'actress',
       'live',
       'library',
+      'cloud',
     ]);
     expect(prefs.state.order.indexOf('drama'), 1);
     expect(prefs.visibleIds, [
@@ -122,7 +126,20 @@ void main() {
       'actress',
       'live',
       'library',
+      'cloud',
     ]);
+  });
+
+  test('网盘在底部导航：默认序含 cloud 且存量顺序补到默认槽位', () async {
+    expect(kBottomNavDefaultOrder, contains('cloud'));
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      kBottomNavOrderKey: ['home', 'drama', 'actress', 'live', 'library', 'mine'],
+    });
+    final prefs = BottomNavPrefs();
+    final state = await prefs.load();
+    expect(state.order.indexOf('cloud'),
+        kBottomNavDefaultOrder.indexOf('cloud'));
+    expect(prefs.visibleIds, contains('cloud'));
   });
 
   test('move 到末尾与越界下标夹紧', () async {

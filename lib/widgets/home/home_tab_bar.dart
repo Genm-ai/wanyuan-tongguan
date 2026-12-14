@@ -27,9 +27,8 @@ const homeCategories = [
   HomeCategory('漫剧', Icons.circle),
   HomeCategory('漫画', Icons.circle),
   HomeCategory('听书', Icons.circle),
-  // 网盘档：其余七项都用 Icons.circle 占位，这项给贴切的云盘图标
-  // Icons.cloud_outlined（条带实际只画文字，图标是分类元数据）。
-  HomeCategory(panHomeCategoryLabel, Icons.cloud_outlined),
+  // 网盘已于 2026-12-14 用户令移到底部导航栏独立页签，首页
+  // 顶部只显首页自己的分类，不再挂网盘档。
 ];
 
 /// 书城顶部 tab 条。官方对照（`res/layout/alx.xml` 的 `SlidingTabLayout

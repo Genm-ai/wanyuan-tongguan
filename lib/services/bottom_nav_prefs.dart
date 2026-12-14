@@ -5,7 +5,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// 页索引语义在 main.dart 里由「页签 id ↔ 页索引」映射承担，本服务只认 id。
 
 /// 页签 id 全集与默认顺序，下标与 LazyIndexedStack 子页一一对应：
-/// 0 首页、1 短剧、2 演员库、3 直播、4 书架、5 我的。
+/// 0 首页、1 短剧、2 演员库、3 直播、4 书架、5 网盘、6 我的。
+/// 网盘 2026-12-14 用户令从首页顶部分类移到底部导航栏。
 /// 「游戏」页签已于 12.87 随游戏/修仙/升级门禁一起去掉；
 /// 存量顺序里的「游戏」由规整逻辑按未知 id 丢弃。
 const List<String> kBottomNavDefaultOrder = <String>[
@@ -14,6 +15,7 @@ const List<String> kBottomNavDefaultOrder = <String>[
   'actress',
   'live',
   'library',
+  'cloud',
   'mine',
 ];
 
@@ -58,8 +60,13 @@ BottomNavState resolveBottomNavState(
   for (final id in storedOrder ?? const <String>[]) {
     if (known.contains(id) && !order.contains(id)) order.add(id);
   }
-  for (final id in kBottomNavDefaultOrder) {
-    if (!order.contains(id)) order.add(id);
+  // 缺失 id 按默认相对位置插入（新页签如网盘进存量顺序时落到
+  // 默认槽位，不被甩到末尾）；用户已排的相对顺序不动。
+  for (var i = 0; i < kBottomNavDefaultOrder.length; i++) {
+    final id = kBottomNavDefaultOrder[i];
+    if (!order.contains(id)) {
+      order.insert(i.clamp(0, order.length), id);
+    }
   }
   final hidden = <String>{
     for (final id in storedHidden ?? const <String>[])
