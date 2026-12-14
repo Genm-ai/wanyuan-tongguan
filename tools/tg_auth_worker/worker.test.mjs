@@ -1396,3 +1396,163 @@ test('签到卡自动消失兜底：无 waitUntil 靠后续请求顺带清，删
   await handleRequest(get('/api/ping'), env, deps);
   assert.equal(sent.filter((m) => m.url.endsWith('/deleteMessage')).length, 1);
 });
+
+test('面板全量对齐：接口状态/测速/大厅占位/任务答题徽章邀请要素', async () => {
+  const { env } = await makeEnv();
+  const html = await (await handleRequest(get('/panel'), env, {})).text();
+  for (const s of ['接口状态', '线路测速', '开始测速', '推荐软件',
+    '搜索站点', '今日推荐', '热门 TOP 1', '站点动态', '重要声明',
+    '站点列表更新中', '今日任务', '每日答题', '买补签卡', '成就徽章墙',
+    '我的关注', '新站上架提醒', '邀请好友', '添加到桌面', '玫瑰瓷',
+    '万源小猫', '全完成额外 +20']) {
+    assert.ok(html.includes(s), s);
+  }
+  // 内联脚本仍可解析（防模板字面量断行回归）。
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+    .map((m) => m[1]);
+  for (const s of scripts) assert.doesNotThrow(() => new Function(s));
+});
+
+test('面板数据：探活四线/等级进度/任务/答题/徽章/邀请链接', async () => {
+  const { env } = await makeEnv();
+  const now = 1_700_000_000;
+  const deps = { fetch: makeFetch(), now: () => now };
+  const initData = await makeInitData('test-bot-token',
+    { id: 42, first_name: '测' }, now);
+  const d = await (await handleRequest(
+    req('/api/panel', { initData }), env, deps)).json();
+  assert.equal(d.ok, true);
+  assert.equal(d.lines.lines.length, 4);
+  assert.ok(d.lines.lines.every((l) => 'availability' in l));
+  assert.equal(d.sites_pending, true);
+  assert.equal(d.level.points, 0);
+  assert.equal(d.tasks.tasks.length, 4);
+  assert.equal(d.quiz.questions.length, 3);
+  assert.equal(d.quiz.answered, false);
+  assert.equal(d.badges.length, 10);
+  assert.match(d.invite.link, /start=inv_/);
+  assert.equal(d.stats.join_days, 1);
+});
+
+test('今日任务+答题：积分真实落账、重复不重奖、全完成额外+20', async () => {
+  const { env } = await makeEnv();
+  const now = 1_700_000_000;
+  const deps = { fetch: makeFetch(), now: () => now };
+  const initData = await makeInitData('test-bot-token',
+    { id: 42, first_name: '测' }, now);
+  const act = async (body) => (await handleRequest(
+    req('/api/task', { initData, ...body }), env, deps)).json();
+  // 没签到领签到任务拒。
+  assert.equal((await act({ action: 'task', key: 'signin' })).reason,
+    'not_done');
+  await handleRequest(req('/api/checkin', { initData }), env, deps);
+  let r = await act({ action: 'task', key: 'signin' });
+  assert.equal(r.gained, 5);
+  assert.equal(r.points, 12 + 5);
+  r = await act({ action: 'task', key: 'signin' });
+  assert.equal(r.gained, 0, '重复领不重奖');
+  r = await act({ action: 'task', key: 'hall' });
+  assert.equal(r.gained, 5);
+  r = await act({ action: 'task', key: 'fetch' });
+  assert.equal(r.gained, 10);
+  // 答题全对：3*5 + 任务 5 + 全完成 20。
+  // 题目答案不外泄（面板数据无 right），断言结算区间。
+  const q = await (await handleRequest(req('/api/quiz',
+    { initData, answers: [0, 0, 0] }), env, deps)).json();
+  assert.equal(q.ok, true);
+  assert.ok(q.gained >= 5 + 20, '答题任务+全完成结算');
+  assert.equal(q.tasks.all_claimed, true);
+  const again = await (await handleRequest(req('/api/quiz',
+    { initData, answers: [1, 1, 1] }), env, deps)).json();
+  assert.equal(again.already, true, '当天答过不重答不重奖');
+});
+
+test('补签卡：100 分买、漏签一天补上连签不断、积分不够拒', async () => {
+  const { env } = await makeEnv();
+  let now = 1_700_000_000;
+  const deps = { fetch: makeFetch(), now: () => now };
+  const initData = await makeInitData('test-bot-token',
+    { id: 42, first_name: '测' }, now);
+  const act = async (body, id = initData) => (await handleRequest(
+    req('/api/task', { initData: id, ...body }), env, deps)).json();
+  assert.equal((await act({ action: 'buy_makeup' })).reason, 'points_low');
+  // 预置积分与两天前签到记录。
+  const day = new Date((now + 8 * 3600) * 1000).toISOString().slice(0, 10);
+  const prev2 = new Date(Date.parse(day + 'T00:00:00Z') - 2 * 86400000)
+    .toISOString().slice(0, 10);
+  env.TG_AUTH.map.set('checkin:42', JSON.stringify({
+    day: prev2, streak: 5, points: 150, total_days: 5, name: '测' }));
+  let r = await act({ action: 'buy_makeup' });
+  assert.equal(r.gained, -100);
+  assert.equal(r.makeup_cards, 1);
+  r = await act({ action: 'use_makeup' });
+  assert.equal(r.makeup_cards, 0);
+  const rec = JSON.parse(env.TG_AUTH.map.get('checkin:42'));
+  assert.equal(rec.total_days, 6);
+  assert.equal(rec.streak, 5, '补签保连签');
+  // 今天签到连签接着算 6。
+  const ck = await (await handleRequest(
+    req('/api/checkin', { initData }), env, deps)).json();
+  assert.equal(ck.checkin.streak, 6);
+  void now;
+});
+
+test('邀请好友：好友进群开户双方各+50，只奖一次', async () => {
+  const { env } = await makeEnv();
+  const now = 1_700_000_000;
+  const sent = [];
+  const deps = { fetch: makeFetch({ sent }), now: () => now };
+  const inviterData = await makeInitData('test-bot-token',
+    { id: 7, first_name: '邀' }, now);
+  const d0 = await (await handleRequest(
+    req('/api/panel', { initData: inviterData }), env, deps)).json();
+  const code = d0.invite.code;
+  const friendData = await makeInitData('test-bot-token',
+    { id: 42, first_name: '友' }, now);
+  const d1 = await (await handleRequest(req('/api/panel',
+    { initData: friendData, invite: code }), env, deps)).json();
+  assert.equal(d1.ok, true);
+  assert.ok(d1.level.points >= 50, '好友得 50');
+  const d2 = await (await handleRequest(
+    req('/api/panel', { initData: inviterData }), env, deps)).json();
+  assert.equal(d2.invite.count, 1);
+  assert.equal(d2.invite.points, 50);
+  // 重开面板不重复奖。
+  const before = d2.level.points;
+  const d3 = await (await handleRequest(req('/api/panel',
+    { initData: friendData, invite: code }), env, deps)).json();
+  const d4 = await (await handleRequest(
+    req('/api/panel', { initData: inviterData }), env, deps)).json();
+  assert.equal(d4.level.points, before);
+  void d3;
+});
+
+test('关注/提醒/桌面/主题：落账且桌面奖励只领一次', async () => {
+  const { env } = await makeEnv();
+  const now = 1_700_000_000;
+  const deps = { fetch: makeFetch(), now: () => now };
+  const initData = await makeInitData('test-bot-token',
+    { id: 42, first_name: '测' }, now);
+  const act = async (body) => (await handleRequest(
+    req('/api/task', { initData, ...body }), env, deps)).json();
+  let r = await act({ action: 'follow', site: '影视区' });
+  assert.deepEqual(r.follow, ['影视区']);
+  r = await act({ action: 'follow', site: '影视区' });
+  assert.deepEqual(r.follow, []);
+  r = await act({ action: 'notify_new', on: true });
+  assert.equal(r.notify_new, true);
+  r = await act({ action: 'desktop' });
+  assert.equal(r.gained, 20);
+  r = await act({ action: 'desktop' });
+  assert.equal(r.gained, 0);
+  r = await act({ action: 'theme', theme: 'blue' });
+  assert.equal(r.theme, 'blue');
+  assert.equal((await act({ action: 'theme', theme: 'pink' })).reason,
+    'bad_action');
+  // 群外动作不收。
+  const outDeps = { fetch: makeFetch({ memberStatus: 'left' }),
+    now: () => now };
+  const out = await (await handleRequest(req('/api/task',
+    { initData, action: 'desktop' }), env, outDeps)).json();
+  assert.equal(out.reason, 'not_member');
+});

@@ -27,6 +27,8 @@
 //   POST /api/reg    {initData}          → 面板内要注册 ID
 //   POST /api/checkin {initData}         → 面板签到保活（连签/积分/等级/榜）
 //   POST /api/feedback {initData,text,version?} → 面板个人中心反馈
+//   POST /api/task     {initData,action,...}   → 今日任务/补签/关注/主题
+//   POST /api/quiz     {initData,answers}      → 每日答题（3 题）
 //   GET  /api/ping                       → 线路测速探针
 // 旧 /bind/start 发码 + /bind/poll 轮询已下线（壳侧同步改注册 ID）。
 //
@@ -1370,15 +1372,12 @@ async function panelVisitStats(env, tgId, now) {
     visits.total += 1;
     await safePut(env, 'visits', JSON.stringify(visits));
   }
-  let firstAt = null;
-  const profRaw = await safeGet(env, `profile:${tgId}`);
-  if (profRaw) {
-    try { firstAt = JSON.parse(profRaw).first_at ?? null; } catch (_) {}
-  }
+  const prof = await profileRecord(env, tgId);
+  let firstAt = prof.first_at ?? null;
   if (!firstAt) {
     firstAt = now();
-    await safePut(env, `profile:${tgId}`,
-      JSON.stringify({ first_at: firstAt }));
+    prof.first_at = firstAt;
+    await saveProfile(env, tgId, prof);
   }
   return { today: visits.today, total: visits.total, first_at: firstAt };
 }
@@ -1487,6 +1486,403 @@ function siteHall(env) {
 }
 
 // ---------------------------------------------------------------------------
+// 面板全量对齐（2026-12-14 用户发 8 张同类面板截图令「机器人面板」
+// 「改成一样的」）：版式/卡片/页签/配色形态照截图，名称文案内容
+// 用咱们自己的。接口状态/线路测速/站点大厅/下载列表/等级进度/
+// 今日任务/每日答题/补签卡/成就徽章/我的关注/邀请好友/添加到
+// 桌面/主题色，数据全走真实存储，拿不到显 — 不编造。站点列表
+// 用户令「等我更新」：大厅留搜索/分类/推荐/动态接口与占位，
+// 站点数据等用户更新再填，不自行编站点列表。
+// 存储（profile:<tg_id> 扩展，写只在状态变化时，每人每天限写）：
+//   {first_at, tasks:{day,claimed:{}}, quiz:{day,answers,correct},
+//    quiz_correct_total, makeup_cards, badges:[], follow:[],
+//    notify_new, invite_count, invite_points, invited_by,
+//    invite_awarded, desktop_claimed, fetched, reports, theme}
+//   probe:log → {items:[{at,ok:{vercel,cf,panel,download}}]}
+//    接口探活记录（5 分钟节流一写，算近 24 小时可用率）
+// 积分总账在 checkin:<tg_id>.points（签到+任务+答题+徽章+邀请
+// 同账，等级/积分榜同口径），addPoints 是唯一加分入口。
+// ---------------------------------------------------------------------------
+
+async function profileRecord(env, tgId) {
+  const raw = await safeGet(env, `profile:${tgId}`);
+  try {
+    const p = raw ? JSON.parse(raw) : null;
+    return p && typeof p === 'object' ? p : {};
+  } catch (_) { return {}; }
+}
+
+async function saveProfile(env, tgId, prof) {
+  return safePut(env, `profile:${tgId}`, JSON.stringify(prof));
+}
+
+function userNameOf(user, fallback = '') {
+  return String(user?.first_name || user?.username || fallback || '')
+    .slice(0, 40);
+}
+
+/// 积分加减唯一入口：落 checkin 记录 points + 同步积分榜。
+/// 没签过到的人先建空记录（day 空不算签到），任务/答题分照记。
+async function addPoints(env, tgId, name, amount) {
+  const prev = await checkinRecord(env, tgId);
+  const rec = {
+    day: prev?.day ?? '',
+    streak: prev?.streak ?? 0,
+    gained: prev?.gained ?? 0,
+    points: Math.max(0, (prev?.points ?? 0) + amount),
+    total_days: prev?.total_days ?? 0,
+    makeup: prev?.makeup ?? false,
+    last_at: prev?.last_at ?? 0,
+    name: name || prev?.name || '',
+  };
+  await safePut(env, `checkin:${tgId}`, JSON.stringify(rec));
+  await updateCheckinBoard(env, tgId, rec.name, rec);
+  return rec.points;
+}
+
+function levelProgress(points) {
+  const sorted = [...CHECKIN_LEVELS].sort((a, b) => a[0] - b[0]);
+  let cur = sorted[0];
+  let next = null;
+  for (const lv of sorted) {
+    if (points >= lv[0]) cur = lv;
+    else { next = lv; break; }
+  }
+  return {
+    level: cur[1],
+    points,
+    next_level: next ? next[1] : null,
+    next_at: next ? next[0] : null,
+    remain: next ? next[0] - points : 0,
+    percent: next
+      ? Math.min(100, Math.round(
+        (points - cur[0]) / (next[0] - cur[0]) * 100))
+      : 100,
+  };
+}
+
+// 每日答题题库（自有题目，讲咱们软件用法；按天轮换 3 题）。
+const QUIZ_POOL = [
+  { q: '万源同观注册要在哪个群里？', options: ['鸿蒙群', '任意群', '不用进群', '频道评论区'], answer: 0 },
+  { q: '每天签到保活在哪里签？', options: ['软件设置', '机器人面板个人中心', '插件市场', '直播页'], answer: 1 },
+  { q: '没签到打开软件会怎样？', options: ['直接进界面', '提示去群里签到', '自动卸载', '锁死账号'], answer: 1 },
+  { q: '换手机重新绑定后旧设备凭证会怎样？', options: ['继续能用', '作废', '自动同步', '变成注册 ID'], answer: 1 },
+  { q: '注册 ID 有效期多久？', options: ['10 分钟', '1 小时', '24 小时', '永久'], answer: 2 },
+  { q: '反馈问题找哪个机器人？', options: ['@wodepachon_bot 段德', '任意机器人', '群管理员私聊', '不用反馈'], answer: 0 },
+  { q: '直播内置源装插件后没了怎么办？', options: ['删插件市场直播源', '升级最新版进直播页自动恢复', '重装软件', '换账号'], answer: 1 },
+  { q: '磁力点开在哪里播放？', options: ['直播区', '外部浏览器', '软件播放器点播', '不能播'], answer: 2 },
+  { q: '老版本鉴权进不去先做什么？', options: ['反复换注册 ID', '装最新版打开面板自动注册', '退群重进', '清数据'], answer: 1 },
+];
+
+export function quizForDay(day) {
+  let seed = 0;
+  for (const ch of String(day)) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
+  const picked = [];
+  for (let i = 0; picked.length < 3 && i < QUIZ_POOL.length * 2; i++) {
+    const idx = (seed + i * 4) % QUIZ_POOL.length;
+    if (!picked.includes(idx)) picked.push(idx);
+  }
+  return picked;
+}
+
+function quizView(prof, today) {
+  const idxs = quizForDay(today);
+  const done = prof.quiz?.day === today;
+  return {
+    questions: idxs.map((i) => ({
+      q: QUIZ_POOL[i].q, options: QUIZ_POOL[i].options,
+    })),
+    answered: done,
+    correct: done ? (prof.quiz.correct ?? 0) : null,
+    answers: done ? (prof.quiz.answers ?? []) : null,
+    right: done ? idxs.map((i) => QUIZ_POOL[i].answer) : null,
+  };
+}
+
+const TASK_DEFS = [
+  ['signin', '完成今日签到', 5],
+  ['quiz', '完成每日答题（3 题）', 5],
+  ['hall', '打开站点大厅', 5],
+  ['fetch', '取一个源文件', 10],
+];
+
+function tasksView(prof, today, signedToday) {
+  const claimed = prof.tasks?.day === today
+    ? (prof.tasks.claimed ?? {}) : {};
+  const doneMap = {
+    signin: signedToday,
+    quiz: prof.quiz?.day === today,
+    hall: !!claimed.hall,
+    fetch: !!claimed.fetch,
+  };
+  const tasks = TASK_DEFS.map(([key, name, points]) => ({
+    key, name, points,
+    done: !!doneMap[key],
+    claimed: !!claimed[key],
+  }));
+  const allClaimed = tasks.every((t) => t.claimed);
+  return {
+    tasks,
+    all_done: tasks.every((t) => t.done),
+    all_claimed: !!claimed.all,
+    all_points: 20,
+    can_claim_all: allClaimed && !claimed.all,
+  };
+}
+
+function badgeDefs(stats) {
+  return [
+    ['report', '🛠 报障达人', '反馈被收录 10 次', stats.reports, 10],
+    ['fetch', '📥 取源大户', '累计取源文件 100 个', stats.fetched, 100],
+    ['streak7', '📅 连签一周', '连签达到 7 天', stats.streak, 7],
+    ['streak30', '🗓 连签一月', '连签达到 30 天', stats.streak, 30],
+    ['streak100', '💯 百日连签', '连签达到 100 天', stats.streak, 100],
+    ['quiz30', '🧠 答题全对王', '每日答题累计答对 30 题', stats.quiz_correct, 30],
+    ['invite5', '🎁 邀请达人', '成功邀请 5 人开户', stats.invite_count, 5],
+    ['lv50', '🍃 常客纪念', '积分达到 50 分', stats.points, 50],
+    ['lv200', '🌿 熟客纪念', '积分达到 200 分', stats.points, 200],
+    ['lv500', '⭐ 老友纪念', '积分达到 500 分', stats.points, 500],
+  ];
+}
+
+/// 成就徽章墙：达成自动结算 +20 分（每枚只奖一次，落 profile）。
+async function badgesView(env, user, prof, stats) {
+  const claimed = new Set(prof.badges ?? []);
+  let gained = 0;
+  const badges = badgeDefs(stats).map(([key, name, desc, progress, target]) => {
+    const done = progress >= target;
+    if (done && !claimed.has(key)) {
+      claimed.add(key);
+      gained += 20;
+    }
+    return {
+      key, name, desc, target,
+      progress: Math.min(progress, target),
+      percent: Math.min(100, Math.round(progress / target * 100)),
+      done,
+    };
+  });
+  if (gained > 0) {
+    prof.badges = [...claimed];
+    await saveProfile(env, user.id, prof);
+    stats.points = await addPoints(env, user.id, userNameOf(user), gained);
+  }
+  return { badges, gained, claimed_count: claimed.size };
+}
+
+function inviteCodeOf(tgId) {
+  return 'inv_' + Number(tgId).toString(36);
+}
+
+function inviteeOfCode(code) {
+  const m = /^inv_([0-9a-z]+)$/.exec(String(code ?? ''));
+  if (!m) return null;
+  const id = parseInt(m[1], 36);
+  return Number.isFinite(id) && id > 0 ? id : null;
+}
+
+/// 邀请好友：好友进鸿蒙群并开户（绑定/拿到注册 ID）双方各 +50。
+/// 只奖一次；邀请人计数/积分落其 profile 并私发通知。
+async function maybeAwardInvite(env, fetchImpl, now, user, code,
+  member, opened) {
+  try {
+    const inviterId = inviteeOfCode(code);
+    const prof = await profileRecord(env, user.id);
+    if (inviterId && inviterId !== Number(user.id) && !prof.invited_by) {
+      prof.invited_by = inviterId;
+      await saveProfile(env, user.id, prof);
+    }
+    if (!prof.invited_by || prof.invite_awarded) return false;
+    if (!member?.ok || !member.inGroup || !opened) return false;
+    prof.invite_awarded = true;
+    await saveProfile(env, user.id, prof);
+    await addPoints(env, user.id, userNameOf(user), 50);
+    const inviterProf = await profileRecord(env, prof.invited_by);
+    inviterProf.invite_count = (inviterProf.invite_count ?? 0) + 1;
+    inviterProf.invite_points = (inviterProf.invite_points ?? 0) + 50;
+    await saveProfile(env, prof.invited_by, inviterProf);
+    await addPoints(env, prof.invited_by, inviterProf.name || '', 50);
+    try {
+      await tgApi(env, 'sendMessage', {
+        chat_id: prof.invited_by,
+        text: '🎁 你邀请的好友已进鸿蒙群开户，双方各 +50 积分。',
+      }, fetchImpl);
+    } catch (_) {}
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// 接口状态探活：Vercel 主路/CF 兜底/面板/下载四线真实探活，
+// 5 分钟节流落一条记录算近 24 小时可用率（截图形态）。
+const lineProbeCache = new WeakMap();
+async function probeLines(env, fetchImpl, now, release) {
+  const mem = lineProbeCache.get(env.TG_AUTH);
+  if (mem && now() - mem.at < 300) return mem.data;
+  const targets = [
+    ['vercel', 'Vercel 主路',
+      env.LINE_VERCEL_URL || 'https://hongmeng-tg-auth.vercel.app/api/ping'],
+    ['cf', 'CF 兜底路',
+      env.LINE_CF_URL || 'https://tgauth.ystv.top/api/ping'],
+    ['panel', '万源面板', panelUrlOf(env)],
+    ['download', '下载分发',
+      env.LINE_DOWNLOAD_URL || release?.page_url ||
+      'https://github.com/hoyittvggfh45/wanyuan-tongguan/releases/latest'],
+  ];
+  const lines = await Promise.all(targets.map(async ([key, name, url]) => {
+    const t0 = Date.now();
+    try {
+      const res = await fetchImpl(url, { method: 'GET' });
+      const ok = res && (res.status == null || res.status < 400);
+      return { key, name, ok: !!ok, ms: ok ? Date.now() - t0 : null };
+    } catch (_) {
+      return { key, name, ok: false, ms: null };
+    }
+  }));
+  let items = [];
+  const raw = await safeGet(env, 'probe:log');
+  try { items = raw ? (JSON.parse(raw).items ?? []) : []; } catch (_) {}
+  if (!Array.isArray(items)) items = [];
+  const last = items[items.length - 1];
+  if (!last || now() - last.at >= 300) {
+    const okMap = {};
+    for (const l of lines) okMap[l.key] = l.ok ? 1 : 0;
+    items.push({ at: now(), ok: okMap });
+    items = items.filter((it) => now() - it.at < 24 * 3600).slice(-288);
+    await safePut(env, 'probe:log', JSON.stringify({ items }));
+  }
+  const recent = items.filter((it) => now() - it.at < 24 * 3600);
+  for (const l of lines) {
+    const samples = recent.filter((it) => it.ok && l.key in it.ok);
+    l.availability = samples.length
+      ? Math.round(samples.reduce((s, it) => s + it.ok[l.key], 0) /
+        samples.length * 1000) / 10
+      : null;
+  }
+  const data = { at: now(), lines };
+  lineProbeCache.set(env.TG_AUTH, { at: now(), data });
+  return data;
+}
+
+/// 面板动作接口（任务/答题/补签/关注/邀请桌面/主题）：initData
+/// 验签在入口做，这里只认已验 user；群外不回口径同反馈。
+async function panelAction(env, fetchImpl, now, user, body) {
+  const today = checkinDay(now());
+  const prof = await profileRecord(env, user.id);
+  const name = userNameOf(user);
+  const action = String(body.action ?? '');
+  const member = await checkMember(env, user.id, fetchImpl,
+    {});
+  if (!member.ok) return { error: 'lookup_failed' };
+  if (!member.inGroup) return { error: 'not_member' };
+  if (!prof.tasks || prof.tasks.day !== today) {
+    prof.tasks = { day: today, claimed: {} };
+  }
+  const claimed = prof.tasks.claimed;
+  let gained = 0;
+  const claim = async (key, points) => {
+    if (claimed[key]) return false;
+    claimed[key] = true;
+    gained += points;
+    return true;
+  };
+  if (action === 'quiz') {
+    if (prof.quiz?.day === today) {
+      return { ok: true, already: true, quiz: quizView(prof, today) };
+    }
+    const idxs = quizForDay(today);
+    const answers = Array.isArray(body.answers)
+      ? body.answers.slice(0, 3).map((a) => Number(a)) : [];
+    if (answers.length < 3) return { error: 'incomplete' };
+    const correct = idxs.filter(
+      (qi, i) => answers[i] === QUIZ_POOL[qi].answer).length;
+    prof.quiz = { day: today, answers, correct };
+    prof.quiz_correct_total = (prof.quiz_correct_total ?? 0) + correct;
+    gained += correct * 5;
+    await claim('quiz', 5);
+  } else if (action === 'task') {
+    const key = String(body.key ?? '');
+    const ck = await checkinStatus(env, user.id, now);
+    if (key === 'signin') {
+      if (!ck.signed_today) return { error: 'not_done' };
+      await claim('signin', 5);
+    } else if (key === 'hall') {
+      await claim('hall', 5);
+    } else if (key === 'fetch') {
+      prof.fetched = (prof.fetched ?? 0) + 1;
+      await claim('fetch', 10);
+    } else if (key === 'quiz') {
+      if (prof.quiz?.day !== today) return { error: 'not_done' };
+      await claim('quiz', 5);
+    } else {
+      return { error: 'bad_action' };
+    }
+  } else if (action === 'buy_makeup') {
+    const rec = await checkinRecord(env, user.id);
+    if ((rec?.points ?? 0) < 100) return { error: 'points_low' };
+    gained -= 100;
+    prof.makeup_cards = (prof.makeup_cards ?? 0) + 1;
+  } else if (action === 'use_makeup') {
+    if (!(prof.makeup_cards > 0)) return { error: 'no_card' };
+    const rec = await checkinRecord(env, user.id);
+    if (!rec || rec.day === today) return { error: 'not_needed' };
+    if (rec.day > checkinPrevDay(today, 2)) return { error: 'not_needed' };
+    // 补昨天：连签不断，今天签到接着算；补签不补发积分。
+    rec.day = checkinPrevDay(today);
+    rec.total_days = (rec.total_days ?? 0) + 1;
+    rec.makeup = true;
+    await safePut(env, `checkin:${user.id}`, JSON.stringify(rec));
+    prof.makeup_cards -= 1;
+  } else if (action === 'follow') {
+    const site = String(body.site ?? '').trim().slice(0, 64);
+    if (!site) return { error: 'bad_action' };
+    const follow = new Set(prof.follow ?? []);
+    if (follow.has(site)) follow.delete(site);
+    else follow.add(site);
+    prof.follow = [...follow].slice(0, 100);
+  } else if (action === 'notify_new') {
+    prof.notify_new = body.on === true;
+  } else if (action === 'desktop') {
+    if (!prof.desktop_claimed) {
+      prof.desktop_claimed = true;
+      gained += 20;
+    }
+  } else if (action === 'theme') {
+    const theme = String(body.theme ?? '');
+    if (!['rose', 'green', 'blue', 'purple', 'black'].includes(theme)) {
+      return { error: 'bad_action' };
+    }
+    prof.theme = theme;
+  } else {
+    return { error: 'bad_action' };
+  }
+  // 今日任务全完成额外 +20（四项都领过自动结算，只奖一次）。
+  if (TASK_DEFS.every(([k]) => claimed[k]) && !claimed.all) {
+    claimed.all = true;
+    gained += 20;
+  }
+  await saveProfile(env, user.id, prof);
+  const points = gained !== 0
+    ? await addPoints(env, user.id, name, gained)
+    : (await checkinRecord(env, user.id))?.points ?? 0;
+  const ck = await checkinStatus(env, user.id, now);
+  return {
+    ok: true,
+    gained,
+    points,
+    level: levelProgress(points),
+    tasks: tasksView(prof, today, ck.signed_today),
+    quiz: quizView(prof, today),
+    makeup_cards: prof.makeup_cards ?? 0,
+    follow: prof.follow ?? [],
+    notify_new: !!prof.notify_new,
+    desktop_claimed: !!prof.desktop_claimed,
+    theme: prof.theme || 'rose',
+  };
+}
+
+// ---------------------------------------------------------------------------
 // 机器人按钮面板
 // ---------------------------------------------------------------------------
 
@@ -1556,6 +1952,12 @@ async function submitFeedback(env, fetchImpl, now, user,
   }
   await safePut(env, rateKey, String(used + 1),
     { expirationTtl: 2 * 24 * 3600 });
+  // 报障贡献计数（成就徽章墙）：写失败不挡反馈已收录。
+  try {
+    const prof = await profileRecord(env, user.id);
+    prof.reports = (prof.reports ?? 0) + 1;
+    await saveProfile(env, user.id, prof);
+  } catch (_) {}
   // 私发管理员一份（收集出口）：发不到不影响已落存储。
   if (String(user.id) !== FEEDBACK_ADMIN_ID) {
     try {
@@ -1912,8 +2314,7 @@ export async function handleRequest(request, env, deps = {}) {
   } catch (_) {
     const url = new URL(request.url);
     if (url.pathname === '/bot' || url.pathname === '/bot2') return json({ ok: true });
-    if (url.pathname === '/api/panel' || url.pathname === '/api/reg' ||
-        url.pathname === '/api/checkin' || url.pathname === '/api/feedback') {
+    if (url.pathname.startsWith('/api/')) {
       return json({ ok: false, reason: 'quota_exceeded' });
     }
     return json({ in_group: false, reason: 'quota_exceeded' });
@@ -2120,7 +2521,8 @@ async function handleRequestInner(request, env, deps = {}) {
   }
 
   if (url.pathname === '/api/panel' || url.pathname === '/api/reg' ||
-      url.pathname === '/api/checkin' || url.pathname === '/api/feedback') {
+      url.pathname === '/api/checkin' || url.pathname === '/api/feedback' ||
+      url.pathname === '/api/task' || url.pathname === '/api/quiz') {
     // 双机器人验签：面板从哪个机器人打开就按哪个 token 签，
     // 旧/新 token 逐个试，任一验通即认（伪造全路拒）。
     let user = null;
@@ -2148,6 +2550,13 @@ async function handleRequestInner(request, env, deps = {}) {
       });
       if (r.error) return json({ ok: false, reason: r.error });
       return json({ ok: true, left: r.left });
+    }
+    if (url.pathname === '/api/task' || url.pathname === '/api/quiz') {
+      const r = await panelAction(env, fetchImpl, now, user,
+        url.pathname === '/api/quiz'
+          ? { ...body, action: 'quiz' } : body);
+      if (r.error) return json({ ok: false, reason: r.error });
+      return json(r);
     }
     if (url.pathname === '/api/reg') {
       // 2026-12-13「一键自动注册」：面板带着本机 device_id 来，直接
@@ -2207,6 +2616,24 @@ async function handleRequestInner(request, env, deps = {}) {
           : { ok: true, reg_id: issued.regId, expires_in: issued.expiresIn };
       }
     }
+    // 面板全量对齐数据：等级进度/任务/答题/徽章/关注/邀请/探活。
+    // 邀请开户奖励先结算（好友进群+开户双方 +50，只奖一次）。
+    await maybeAwardInvite(env, fetchImpl, now, user,
+      body.invite || '', member, nowBound || autoReg?.ok === true);
+    const prof = await profileRecord(env, user.id);
+    const ckNow = await checkinStatus(env, user.id, now);
+    const stats = {
+      points: ckNow.points,
+      streak: ckNow.streak,
+      total_days: ckNow.total_days,
+      fetched: prof.fetched ?? 0,
+      reports: prof.reports ?? 0,
+      quiz_correct: prof.quiz_correct_total ?? 0,
+      invite_count: prof.invite_count ?? 0,
+    };
+    const badgeRes = await badgesView(env, user, prof, stats);
+    const lines = await probeLines(env, fetchImpl, now, release);
+    const today = checkinDay(now());
     return json({
       ok: true,
       user: {
@@ -2247,10 +2674,36 @@ async function handleRequestInner(request, env, deps = {}) {
         last_seen: now(),
       } : null),
       auto_reg: autoReg,
-      checkin: { ...checkin, rank: boardView.rank },
+      checkin: { ...ckNow, rank: boardView.rank },
       board: boardView.top,
       sites: siteHall(env),
+      // 站点列表用户令等更新：大厅先留接口/占位，不编站点数据。
+      sites_pending: true,
       release,
+      lines,
+      level: levelProgress(stats.points),
+      tasks: tasksView(prof, today, ckNow.signed_today),
+      quiz: quizView(prof, today),
+      badges: badgeRes.badges,
+      badges_claimed: badgeRes.claimed_count,
+      makeup_cards: prof.makeup_cards ?? 0,
+      follow: prof.follow ?? [],
+      notify_new: !!prof.notify_new,
+      invite: {
+        code: inviteCodeOf(user.id),
+        link: `https://t.me/${botUsernameOf(env)}?start=${inviteCodeOf(user.id)}`,
+        count: prof.invite_count ?? 0,
+        points: prof.invite_points ?? 0,
+      },
+      desktop_claimed: !!prof.desktop_claimed,
+      theme: prof.theme || 'rose',
+      stats: {
+        join_days: visits.first_at
+          ? Math.max(1, Math.floor((now() - visits.first_at) / 86400) + 1)
+          : null,
+        fetched: stats.fetched,
+        reports: stats.reports,
+      },
     });
   }
 
@@ -2484,6 +2937,12 @@ async function handleRequestInner(request, env, deps = {}) {
         }, fetchImpl);
         return json({ ok: true });
       }
+      if (/^inv_[0-9a-z]+$/.test(payloadArg)) {
+        // 邀请深链：先记邀请人，正常注册流程照走；开户后双方 +50
+        // 在面板打开时结算（maybeAwardInvite）。
+        await maybeAwardInvite(benv, fetchImpl, now, msg.from,
+          payloadArg, { ok: false, inGroup: false }, false);
+      }
       const autoDevice = /^dev_([A-Za-z0-9_-]{16,128})$/.exec(payloadArg);
       if (autoDevice) {
         const reply = await directRegReply(benv, fetchImpl, now, tgId);
@@ -2560,76 +3019,271 @@ export const PANEL_HTML = `<!DOCTYPE html>
 <script async src="https://telegram.org/js/telegram-web-app.js"
   onload="window.__tgScript='loaded'" onerror="window.__tgScript='failed'"></script>
 <style>
-  :root { color-scheme: light dark; }
-  * { box-sizing: border-box; }
+  :root { color-scheme: light; --accent:#c2184f; --accent2:#e56b8c;
+    --accent-soft:rgba(216,84,120,.13); --bg:#fdf3f5; --card:#fff;
+    --text:#1a1a1a; --hint:#8a7f84; --line:rgba(160,60,90,.10); }
+  body[data-theme="green"] { --accent:#1e8e5a; --accent2:#3cb371;
+    --accent-soft:rgba(46,160,90,.13); --bg:#f2f8f4; }
+  body[data-theme="blue"] { --accent:#1565c0; --accent2:#42a5f5;
+    --accent-soft:rgba(21,101,192,.12); --bg:#f0f5fb; }
+  body[data-theme="purple"] { --accent:#6a3ec9; --accent2:#9b7ede;
+    --accent-soft:rgba(106,62,201,.12); --bg:#f5f1fc; }
+  body[data-theme="black"] { --accent:#222; --accent2:#555;
+    --accent-soft:rgba(0,0,0,.08); --bg:#f4f4f4; }
+  body.dark { --bg:#171114; --card:#241a1f; --text:#f5ecef;
+    --hint:#b8a6ad; --line:rgba(255,255,255,.09); color-scheme:dark; }
+  * { box-sizing:border-box; }
   body { margin:0; font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
-    background:var(--tg-theme-bg-color,#fdf7f8); color:var(--tg-theme-text-color,#111); }
-  header { padding:18px 16px 4px; }
-  header .title { font-size:22px; font-weight:800; }
-  header .hello { color:var(--tg-theme-hint-color,#888); font-size:14px; margin-top:4px; }
-  .notice { margin:12px 16px 4px; padding:12px 14px; border-radius:999px;
-    background:rgba(216,84,120,.14); font-size:14px; font-weight:600;
-    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  main { padding:12px 16px 110px; }
-  .card { background:var(--tg-theme-secondary-bg-color,#fff); border-radius:20px;
-    padding:16px; margin-bottom:12px; box-shadow:0 2px 14px rgba(160,60,90,.08); }
-  .row { display:flex; justify-content:space-between; padding:6px 0; font-size:15px; }
-  .row b { font-weight:600; }
-  .muted { color:var(--tg-theme-hint-color,#888); font-size:13px; line-height:1.6; }
-  .big { font-size:26px; font-weight:800; letter-spacing:3px; text-align:center;
-    padding:10px 0; user-select:all; }
-  .btn { display:block; width:100%; padding:13px 0; border:0; border-radius:14px;
-    font-size:16px; font-weight:700; text-align:center; text-decoration:none;
-    background:var(--tg-theme-button-color,#d85478);
-    color:var(--tg-theme-button-text-color,#fff); margin-top:10px; }
-  .btn.ghost { background:transparent; color:var(--tg-theme-link-color,#d85478);
-    border:1px solid var(--tg-theme-link-color,#d85478); }
-  .btn[disabled] { opacity:.55; }
-  .site { padding:10px 0; border-bottom:1px solid rgba(128,128,128,.18); }
-  .site:last-child { border-bottom:0; }
-  .sha { word-break:break-all; font-size:12px; }
+    background:var(--bg); color:var(--text); }
+  header { padding:16px 16px 2px; display:flex; align-items:center; gap:10px; }
+  .brand-dot { width:34px; height:34px; border-radius:50%; flex:0 0 34px;
+    background:linear-gradient(135deg,var(--accent2),var(--accent));
+    color:#fff; display:flex; align-items:center; justify-content:center;
+    font-weight:800; font-size:16px; }
+  header .title { font-size:19px; font-weight:800; }
+  header .hello { color:var(--hint); font-size:13px; margin-top:2px; }
+  .head-tools { margin-left:auto; display:flex; align-items:center; gap:8px; }
+  .music { width:40px; height:40px; border-radius:50%; border:0;
+    background:var(--card); font-size:18px; box-shadow:0 2px 10px var(--line); }
+  .mode-pill { width:74px; height:38px; border-radius:999px; border:0;
+    background:linear-gradient(90deg,#2b2135,#8e5a7a,#e8a37c);
+    color:#fff; font-size:17px; text-align:right; padding-right:9px; }
+  .notice { margin:12px 16px 4px; padding:12px 16px; border-radius:999px;
+    background:var(--accent-soft); font-size:14px; font-weight:600;
+    overflow:hidden; white-space:nowrap; }
+  .notice span { display:inline-block; animation:marquee 18s linear infinite; }
+  @keyframes marquee { 0% { transform:translateX(0); }
+    100% { transform:translateX(-55%); } }
+  main { padding:12px 16px 116px; }
+  .card { background:var(--card); border-radius:24px; padding:18px;
+    margin-bottom:14px; box-shadow:0 3px 16px var(--line); }
+  .card-title { font-size:17px; font-weight:800; display:flex;
+    align-items:center; gap:8px; }
+  .card-title .right { margin-left:auto; font-size:13px; color:var(--hint);
+    background:var(--accent-soft); padding:4px 12px; border-radius:999px;
+    font-weight:600; }
+  .row { display:flex; justify-content:space-between; align-items:center;
+    padding:8px 0; font-size:15px; gap:10px; }
+  .row b { font-weight:600; text-align:right; }
+  .muted { color:var(--hint); font-size:13px; line-height:1.65; }
+  .big { font-size:26px; font-weight:800; letter-spacing:3px;
+    text-align:center; padding:10px 0; user-select:all; }
+  .btn { display:block; width:100%; padding:14px 0; border:0;
+    border-radius:16px; font-size:16px; font-weight:700; text-align:center;
+    text-decoration:none; background:var(--accent); color:#fff;
+    margin-top:10px; cursor:pointer; }
+  .btn.soft { background:var(--accent-soft); color:var(--accent); }
+  .btn.ghost { background:transparent; color:var(--accent);
+    border:1px solid var(--accent); }
+  .btn[disabled] { opacity:.5; }
+  .btn.small { width:auto; padding:10px 22px; border-radius:999px;
+    font-size:15px; margin-top:0; flex:0 0 auto; }
   .hide { display:none !important; }
+  .dot { width:11px; height:11px; border-radius:50%; display:inline-block;
+    margin-right:9px; background:#2ea05a; box-shadow:0 0 0 4px rgba(46,160,90,.16); }
+  .dot.bad { background:#d83c3c; box-shadow:0 0 0 4px rgba(216,60,60,.14); }
+  .line-row { display:flex; align-items:center; padding:11px 0;
+    border-bottom:1px dashed var(--line); font-size:16px; }
+  .line-row:last-of-type { border-bottom:0; }
+  .line-row .ms { margin-left:auto; color:var(--hint); font-size:15px; }
+  .line-row .pct { color:var(--accent); font-weight:800; margin-left:16px;
+    min-width:58px; text-align:right; }
+  .app-row { display:flex; align-items:center; gap:14px; padding:13px 0;
+    border-bottom:1px solid var(--line); }
+  .app-row:last-child { border-bottom:0; padding-bottom:2px; }
+  .app-ic { width:56px; height:56px; border-radius:16px; flex:0 0 56px;
+    background:var(--accent-soft); display:flex; align-items:center;
+    justify-content:center; font-size:27px; }
+  .app-name { font-size:17px; font-weight:800; }
+  .tag { font-size:12px; color:var(--hint); background:var(--accent-soft);
+    padding:2px 9px; border-radius:999px; margin-left:7px; font-weight:600; }
+  .app-desc { color:var(--hint); font-size:13px; margin-top:3px; line-height:1.5; }
+  .search { display:flex; align-items:center; gap:10px; background:var(--card);
+    border-radius:999px; padding:6px 8px 6px 18px; margin-bottom:12px;
+    box-shadow:0 3px 16px var(--line); }
+  .search input { flex:1; border:0; outline:0; background:transparent;
+    font:inherit; font-size:16px; color:var(--text); min-width:0; }
+  .search .count { background:var(--accent-soft); color:var(--accent);
+    border-radius:999px; padding:8px 14px; font-weight:800; font-size:14px;
+    text-align:center; line-height:1.25; }
+  .capsules { display:flex; gap:9px; overflow-x:auto; padding:2px 0 12px;
+    scrollbar-width:none; }
+  .capsules::-webkit-scrollbar { display:none; }
+  .capsule { flex:0 0 auto; border:1px solid var(--line); background:var(--card);
+    color:var(--text); border-radius:999px; padding:10px 20px;
+    font-size:15px; font-weight:600; cursor:pointer; }
+  .capsule.on { color:var(--accent); border-color:var(--accent);
+    background:var(--accent-soft); font-weight:800; }
+  .hero-grid { display:grid; grid-template-columns:1.35fr 1fr; gap:12px;
+    margin-bottom:14px; }
+  .hero { border-radius:24px; padding:18px; color:#fff; min-height:168px;
+    background:linear-gradient(140deg,#8e44ad,#e56b8c); }
+  .hero.hot { background:linear-gradient(140deg,#f39c12,#e74c3c); }
+  .hero .h-k { font-size:14px; font-weight:700; opacity:.92; }
+  .hero .h-name { font-size:23px; font-weight:800; margin:16px 0 5px; }
+  .hero .h-sub { font-size:13px; opacity:.9; }
+  .hero .h-btns { display:flex; gap:9px; margin-top:18px; }
+  .hero .h-btns button { flex:1; border:0; border-radius:13px;
+    padding:11px 0; background:rgba(255,255,255,.28); color:#fff;
+    font-size:15px; font-weight:700; cursor:pointer; }
+  .dyn-row { display:flex; align-items:center; gap:10px; padding:10px 0;
+    border-bottom:1px dashed var(--line); font-size:15px; }
+  .dyn-row:last-child { border-bottom:0; }
+  .dyn-tag { font-size:12px; font-weight:700; padding:3px 9px;
+    border-radius:7px; background:rgba(46,160,90,.15); color:#2ea05a; }
+  .dyn-tag.up { background:var(--accent-soft); color:var(--accent); }
+  .dyn-tag.off { background:rgba(128,128,128,.15); color:var(--hint); }
+  .dyn-row .when { margin-left:auto; color:var(--hint); font-size:13px; }
+  .site { padding:12px 0; border-bottom:1px solid var(--line); }
+  .site:last-child { border-bottom:0; }
+  .site .s-btns { display:flex; gap:9px; margin-top:9px; }
+  .site .s-btns button { flex:1; border:0; border-radius:12px;
+    padding:10px 0; font-size:15px; font-weight:700; cursor:pointer;
+    background:var(--accent-soft); color:var(--accent); }
+  .sha { word-break:break-all; font-size:12px; }
   .profile-head { display:flex; align-items:center; gap:14px; }
-  .avatar { width:64px; height:64px; border-radius:50%; flex:0 0 64px;
-    background:linear-gradient(135deg,#e56b8c,#b83a5e); color:#fff;
-    display:flex; align-items:center; justify-content:center;
+  .avatar { width:66px; height:66px; border-radius:50%; flex:0 0 66px;
+    background:linear-gradient(135deg,var(--accent2),var(--accent));
+    color:#fff; display:flex; align-items:center; justify-content:center;
     font-size:28px; font-weight:800; overflow:hidden; }
   .avatar img { width:100%; height:100%; object-fit:cover; }
   .profile-name { font-size:19px; font-weight:800; }
-  .profile-id { color:var(--tg-theme-hint-color,#888); font-size:14px; margin-top:3px; }
-  .badge { margin-left:auto; padding:6px 12px; border-radius:999px; font-size:13px;
-    font-weight:700; background:rgba(46,160,90,.14); color:#2ea05a; white-space:nowrap; }
+  .profile-id { color:var(--hint); font-size:14px; margin-top:3px; }
+  .badge { margin-left:auto; padding:7px 13px; border-radius:999px;
+    font-size:13px; font-weight:700; background:rgba(46,160,90,.14);
+    color:#2ea05a; white-space:nowrap; }
   .badge.bad { background:rgba(216,60,60,.14); color:#d83c3c; }
   .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:14px; }
-  .cell { background:rgba(128,128,128,.07); border-radius:14px; padding:12px; }
-  .cell .k { color:var(--tg-theme-hint-color,#888); font-size:13px; }
+  .cell { background:rgba(128,128,128,.06); border-radius:15px; padding:13px; }
+  .cell .k { color:var(--hint); font-size:13px; }
   .cell .v { font-size:17px; font-weight:800; margin-top:5px; word-break:break-all; }
   .cell .v.ok { color:#2ea05a; }
-  .visits { text-align:center; font-size:15px; padding:14px 16px; }
-  .visits b { color:#d85478; font-size:19px; }
-  .level-head { display:flex; align-items:center; gap:12px; }
-  .level-icon { width:52px; height:52px; border-radius:50%; flex:0 0 52px;
-    background:rgba(216,84,120,.14); display:flex; align-items:center;
-    justify-content:center; font-size:26px; }
-  .level-name { font-size:20px; font-weight:800; }
-  nav.tabs { position:fixed; left:12px; right:12px; bottom:calc(10px + env(safe-area-inset-bottom));
-    display:flex; gap:4px; padding:8px; border-radius:999px;
-    background:var(--tg-theme-secondary-bg-color,#fff);
-    box-shadow:0 6px 24px rgba(160,60,90,.22); }
+  .visits { text-align:center; font-size:15px; padding:16px; }
+  .visits b { color:var(--accent); font-size:19px; }
+  .level-head { display:flex; align-items:center; gap:13px; }
+  .level-icon { width:58px; height:58px; border-radius:50%; flex:0 0 58px;
+    background:linear-gradient(135deg,var(--accent2),var(--accent));
+    display:flex; align-items:center; justify-content:center; font-size:28px; }
+  .level-name { font-size:21px; font-weight:800; }
+  .progress { height:11px; border-radius:999px; background:var(--accent-soft);
+    margin:15px 0 4px; overflow:hidden; }
+  .progress i { display:block; height:100%; border-radius:999px;
+    background:linear-gradient(90deg,var(--accent2),var(--accent)); width:0; }
+  .stat-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:9px;
+    margin-top:14px; }
+  .stat { border:1px solid var(--line); border-radius:15px; padding:11px 4px;
+    text-align:center; }
+  .stat b { font-size:19px; display:block; }
+  .stat span { color:var(--hint); font-size:12px; }
+  .task-row { display:flex; align-items:center; gap:10px; padding:12px 0;
+    border-bottom:1px solid var(--line); }
+  .task-row:last-child { border-bottom:0; }
+  .task-name { font-size:16px; font-weight:700; }
+  .task-sub { color:var(--hint); font-size:13px; margin-top:3px; }
+  .task-state { margin-left:auto; flex:0 0 auto; border:0; cursor:pointer;
+    background:rgba(243,156,18,.16); color:#d68910; font-weight:700;
+    padding:8px 15px; border-radius:999px; font-size:14px; }
+  .task-state.done { background:rgba(46,160,90,.15); color:#2ea05a; }
+  .quiz-q { font-size:15px; font-weight:600; margin:15px 0 9px; line-height:1.55; }
+  .quiz-opts { display:flex; gap:8px; flex-wrap:wrap; }
+  .quiz-opts button { border:1px solid var(--line); background:var(--card);
+    color:var(--text); border-radius:999px; padding:10px 17px;
+    font-size:15px; cursor:pointer; }
+  .quiz-opts button.pick { border-color:var(--accent); color:var(--accent);
+    background:var(--accent-soft); font-weight:800; }
+  .quiz-opts button.right { border-color:#2ea05a; color:#2ea05a;
+    background:rgba(46,160,90,.13); font-weight:800; }
+  .quiz-opts button.wrong { border-color:#d83c3c; color:#d83c3c;
+    background:rgba(216,60,60,.1); }
+  .two-btns { display:grid; grid-template-columns:1fr 1fr; gap:11px; }
+  .two-btns .btn { margin-top:0; }
+  .badge-grid { display:grid; grid-template-columns:1fr 1fr; gap:16px 12px;
+    margin-top:15px; }
+  .badge-item .b-name { font-size:16px; font-weight:800; }
+  .badge-item .b-desc, .badge-item .b-prog { color:var(--hint);
+    font-size:13px; margin-top:3px; line-height:1.5; }
+  .badge-item.off { opacity:.48; }
+  .theme-dots { display:flex; align-items:center; gap:13px; padding:4px 2px 14px; }
+  .theme-dots button { width:38px; height:38px; border-radius:50%;
+    border:3px solid transparent; cursor:pointer; padding:0; }
+  .theme-dots button.on { border-color:var(--text); }
+  .pet { border-radius:24px; padding:16px; min-height:118px; color:#fff;
+    background:linear-gradient(180deg,#8ec9e8,#cfeaf7); position:relative;
+    overflow:hidden; }
+  .pet .pet-tag { background:rgba(0,0,0,.28); padding:5px 13px;
+    border-radius:999px; font-size:13px; font-weight:700; }
+  .pet .sun { position:absolute; right:26px; top:16px; width:44px; height:44px;
+    border-radius:50%; background:#ffd94d; }
+  .pet .cat { position:absolute; left:50%; bottom:8px; transform:translateX(-50%);
+    font-size:46px; }
+  textarea, .text-in { width:100%; box-sizing:border-box; border-radius:13px;
+    padding:11px; border:1px solid var(--line); font:inherit;
+    background:var(--card); color:var(--text); }
+  .modal { position:fixed; inset:0; background:rgba(0,0,0,.45); z-index:50;
+    display:flex; align-items:center; justify-content:center; padding:22px; }
+  .modal-box { background:var(--card); border-radius:24px; padding:24px;
+    max-width:430px; width:100%; }
+  .modal-box h3 { margin:0 0 13px; font-size:20px; }
+  .modal-box .warn { color:#d83c3c; font-weight:700; line-height:1.75;
+    font-size:16px; }
+  nav.tabs { position:fixed; left:12px; right:12px;
+    bottom:calc(10px + env(safe-area-inset-bottom)); display:flex; gap:4px;
+    padding:8px; border-radius:999px; z-index:40;
+    background:linear-gradient(90deg,var(--accent-soft),var(--card),var(--accent-soft));
+    box-shadow:0 8px 28px rgba(160,60,90,.25); }
   nav.tabs button { flex:1; padding:9px 0 7px; border:0; border-radius:999px;
-    background:transparent; color:inherit; font-size:13px; line-height:1.35; }
+    background:transparent; color:var(--text); font-size:13px; line-height:1.35;
+    cursor:pointer; }
   nav.tabs button .ic { display:block; font-size:21px; }
-  nav.tabs button.on { background:rgba(216,84,120,.16); font-weight:800; color:#c2436b; }
+  nav.tabs button.on { background:var(--card); font-weight:800;
+    color:var(--accent); box-shadow:0 3px 14px var(--line); }
 </style>
 </head>
-<body>
+<body data-theme="rose">
 <header>
-  <div class="title">万源同观 · 鉴权助手</div>
-  <div class="hello" id="hello">你好，欢迎使用万源同观鉴权中心</div>
+  <div class="brand-dot">万</div>
+  <div>
+    <div class="title">万源同观</div>
+    <div class="hello" id="hello">你好，欢迎使用万源同观鉴权中心</div>
+  </div>
+  <div class="head-tools">
+    <button class="music" onclick="show('me')" title="个人中心">🎵</button>
+    <button class="mode-pill" id="mode-btn" onclick="toggleDark()">☀️</button>
+  </div>
 </header>
-<div class="notice">📣 在鸿蒙群内即可注册 · 每天签到保活 · 老版本装最新版面板自动注册</div>
+<div class="notice">📣 <span>欢迎使用万源同观鉴权中心！在鸿蒙群内即可注册 · 每天签到保活 · 老版本装最新版面板自动注册 · 祝您观影愉快！</span></div>
 <main>
   <section id="page-bind">
+    <div class="card">
+      <div class="card-title">🔗 接口状态<span class="right" id="lines-at">检测中…</span></div>
+      <div id="lines-list"><div class="muted" style="padding:10px 0">探活中…</div></div>
+      <div class="muted">右侧为近 24 小时可用率，每 5 分钟自动探活。</div>
+    </div>
+    <div class="card">
+      <div class="card-title">🚀 线路测速</div>
+      <div class="muted" style="margin:7px 0 4px">测一下当前网络到各线路的延迟，注册/签到慢时先看这里。</div>
+      <div id="speed-list"></div>
+      <button class="btn soft" id="speed-btn" onclick="speedTest()">开始测速</button>
+    </div>
+    <div class="card">
+      <div class="card-title">🎬 推荐软件<span class="right">推广</span></div>
+      <div class="app-row">
+        <div class="app-ic">📺</div>
+        <div style="flex:1;min-width:0">
+          <div class="app-name">万源同观<span class="tag">安卓</span></div>
+          <div class="app-desc">影视 · 短剧 · 直播 · 演员库，点击下载最新版</div>
+        </div>
+        <button class="btn small" onclick="show('dl')">获取</button>
+      </div>
+      <div class="app-row">
+        <div class="app-ic">🧩</div>
+        <div style="flex:1;min-width:0">
+          <div class="app-name">插件市场<span class="tag">软件内</span></div>
+          <div class="app-desc">站点合集与插件在软件「我的」里一键安装</div>
+        </div>
+        <button class="btn small" onclick="show('sites')">打开</button>
+      </div>
+    </div>
     <div class="card">
       <div class="row"><span>鸿蒙群状态</span><b id="u-channel">-</b></div>
       <div class="row"><span>鉴权状态</span><b id="u-bound">-</b></div>
@@ -2657,22 +3311,86 @@ export const PANEL_HTML = `<!DOCTYPE html>
     </div>
   </section>
   <section id="page-sites" class="hide">
+    <div class="search">
+      <span>🔍</span>
+      <input id="site-q" placeholder="搜索站点…" oninput="renderSites()">
+      <div class="count" id="site-count">—<br>站</div>
+    </div>
+    <div class="muted" id="hall-state" style="margin-bottom:9px">站点列表更新中，敬请期待。</div>
+    <div class="capsules" id="site-caps"></div>
+    <div class="hero-grid">
+      <div class="hero">
+        <div class="h-k">✨ 今日推荐</div>
+        <div class="h-name" id="hero-name">站点列表更新中</div>
+        <div class="h-sub" id="hero-sub">更新后这里显示推荐站点</div>
+        <div class="h-btns">
+          <button onclick="fetchSource('今日推荐')">取源</button>
+          <button onclick="reportSite('今日推荐')">报障</button>
+        </div>
+      </div>
+      <div class="hero hot">
+        <div class="h-k">🔥 热门 TOP 1</div>
+        <div class="h-name" id="hot-name">敬请期待</div>
+        <div class="h-sub">近 7 天热门站点</div>
+        <div class="h-btns">
+          <button onclick="fetchSource('热门站点')">取源</button>
+          <button onclick="reportSite('热门站点')">报障</button>
+        </div>
+      </div>
+    </div>
     <div class="card">
-      <div class="row"><span>鉴权接口状态</span><b id="api-state">检测中…</b></div>
-      <div class="row"><span>线路测速</span><b id="api-ping">-</b></div>
-      <button class="btn ghost" onclick="ping()">重新测速</button>
+      <div class="card-title">🆕 站点动态</div>
+      <div id="site-dyn" style="margin-top:6px">
+        <div class="dyn-row"><span class="dyn-tag up">更新</span>
+          <span>站点列表等更新，新增/更新/下架将显示在这里</span>
+          <span class="when">—</span></div>
+      </div>
     </div>
     <div class="card" id="site-list"><div class="muted">读取中…</div></div>
   </section>
   <section id="page-dl" class="hide">
+    <div class="card">
+      <div class="card-title">🎬 推荐播放器<span class="right">推广</span></div>
+      <div class="app-row">
+        <div class="app-ic">📺</div>
+        <div style="flex:1;min-width:0">
+          <div class="app-name">万源同观<span class="tag">安卓</span></div>
+          <div class="app-desc" id="dl-apk-desc">最新版安装包，点击下载安装</div>
+        </div>
+        <a class="btn small" id="dl-btn" href="#" target="_blank" rel="noopener">下载</a>
+      </div>
+      <div class="app-row">
+        <div class="app-ic">🏛</div>
+        <div style="flex:1;min-width:0">
+          <div class="app-name">站点一览<span class="tag">通用</span></div>
+          <div class="app-desc">查站 · 报障</div>
+        </div>
+        <button class="btn small" onclick="show('sites')">打开</button>
+      </div>
+      <div class="app-row">
+        <div class="app-ic">🧩</div>
+        <div style="flex:1;min-width:0">
+          <div class="app-name">模块下载<span class="tag">通用</span></div>
+          <div class="app-desc">Python / QuickJS / Node.js 片源、OCR、磁力点播等模块已内置，
+            插件在软件市场内安装</div>
+        </div>
+        <button class="btn small" onclick="show('sites')">打开</button>
+      </div>
+      <div class="app-row">
+        <div class="app-ic">📦</div>
+        <div style="flex:1;min-width:0">
+          <div class="app-name">发布页<span class="tag">通用</span></div>
+          <div class="app-desc">历史版本与更新说明</div>
+        </div>
+        <a class="btn small" id="dl-page" href="#" target="_blank" rel="noopener">打开</a>
+      </div>
+    </div>
     <div class="card">
       <div class="row"><span>最新版本</span><b id="dl-tag">读取中…</b></div>
       <div class="row"><span>发布时间</span><b id="dl-date">-</b></div>
       <div class="row"><span>安装包</span><b id="dl-apk">-</b></div>
       <div class="muted" id="dl-notes" style="white-space:pre-line"></div>
       <div class="muted sha" id="dl-sha"></div>
-      <a class="btn" id="dl-btn" href="#" target="_blank" rel="noopener">下载最新版</a>
-      <a class="btn ghost" id="dl-page" href="#" target="_blank" rel="noopener">打开发布页</a>
       <div class="muted" style="margin-top:10px">
         每版发布这里自动变最新版，群里也会发新版通知；
         老版本鉴权进不去的装最新版，打开面板自动注册。
@@ -2711,6 +3429,69 @@ export const PANEL_HTML = `<!DOCTYPE html>
           <div class="muted" id="lv-sub">签到攒积分升级上榜</div>
         </div>
       </div>
+      <div class="progress"><i id="lv-bar"></i></div>
+      <div class="stat-grid">
+        <div class="stat"><b id="st-join">—</b><span>加入天数</span></div>
+        <div class="stat"><b id="st-fetch">—</b><span>累计取源</span></div>
+        <div class="stat"><b id="st-days">—</b><span>累计签到</span></div>
+        <div class="stat"><b id="st-report">—</b><span>报障贡献</span></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">🎯 今日任务<span class="right">全完成额外 +20</span></div>
+      <div id="task-list" style="margin-top:4px"><div class="muted">读取中…</div></div>
+      <div class="quiz-q" style="font-weight:800">🧠 每日答题（答对每题 +5 分）</div>
+      <div id="quiz-box"><div class="muted">读取中…</div></div>
+      <button class="btn soft" id="quiz-btn" onclick="submitQuiz()">提交答题</button>
+      <div class="muted" id="quiz-hint" style="margin-top:8px"></div>
+    </div>
+    <div class="card">
+      <div class="two-btns">
+        <button class="btn soft" onclick="panelAct('buy_makeup')">买补签卡（100 积分）</button>
+        <button class="btn soft" id="makeup-use" onclick="panelAct('use_makeup')">使用补签卡</button>
+      </div>
+      <div class="muted" id="makeup-hint" style="margin-top:9px">补签卡：漏签一天可用一张补上，连签不断。</div>
+    </div>
+    <div class="card">
+      <div class="card-title">🎖 成就徽章墙<span class="right" id="badge-count">—</span></div>
+      <div class="badge-grid" id="badge-grid"><div class="muted">读取中…</div></div>
+      <div class="muted" style="margin-top:13px">每枚徽章达成奖励 +20 积分，打开个人中心自动结算。</div>
+    </div>
+    <div class="card">
+      <div class="card-title">⭐ 我的关注</div>
+      <div class="muted" id="follow-list" style="margin:8px 0">还没关注站点，去站点大厅点 ☆ 关注，状态变化会私聊提醒你。</div>
+      <div class="app-row" style="border:0;padding-bottom:0">
+        <div style="flex:1;min-width:0">
+          <div class="app-name" style="font-size:16px">🆕 新站上架提醒</div>
+          <div class="app-desc">有新站加入时私聊通知</div>
+        </div>
+        <button class="btn small soft" id="notify-btn" onclick="toggleNotify()">开启</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">🎁 邀请好友</div>
+      <div class="muted" id="invite-desc" style="margin:8px 0">
+        好友通过你的链接进鸿蒙群并开户成功，双方各得 50 积分。</div>
+      <button class="btn" onclick="copyInvite()">复制邀请链接</button>
+    </div>
+    <div class="card">
+      <div class="card-title">📌 添加到桌面</div>
+      <div class="muted" style="margin:8px 0">
+        🍎 iOS：用 Safari 打开机器人面板链接 → 点分享 → 添加到主屏幕。<br>
+        🤖 安卓：在 Telegram 里长按机器人 → 添加快捷方式到桌面。</div>
+      <button class="btn" id="desktop-btn" onclick="panelAct('desktop')">我已添加，领取 +20 积分</button>
+    </div>
+    <div class="theme-dots" id="theme-dots">
+      <button data-theme="rose" style="background:#c2184f" onclick="setTheme('rose')"></button>
+      <button data-theme="green" style="background:#1e8e5a" onclick="setTheme('green')"></button>
+      <button data-theme="blue" style="background:#1565c0" onclick="setTheme('blue')"></button>
+      <button data-theme="purple" style="background:#6a3ec9" onclick="setTheme('purple')"></button>
+      <button data-theme="black" style="background:#222" onclick="setTheme('black')"></button>
+      <span class="muted" id="theme-name">玫瑰瓷</span>
+    </div>
+    <div class="pet" style="margin-bottom:14px">
+      <span class="pet-tag">🐱 万源小猫 · 晒太阳</span>
+      <div class="sun"></div><div class="cat">🐱</div>
     </div>
     <div class="card" id="checkin-card">
       <div class="row"><span>📅 每日签到保活</span><b id="ck-state">读取中…</b></div>
@@ -2722,7 +3503,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
       <button class="btn" id="checkin-btn" onclick="doCheckin()">今日签到</button>
       <div class="muted" id="ck-hint" style="margin-top:8px">
         每天签到保活鉴权 ID：没签到软件会提示去鸿蒙群签到，
-        签完才能进界面；签到完成战绩卡发到鸿蒙群显示。
+        签完才能进界面；签到完成战绩卡发到鸿蒙群显示，60 秒自动消失。
       </div>
       <div id="ck-board" style="margin-top:10px"></div>
     </div>
@@ -2733,14 +3514,23 @@ export const PANEL_HTML = `<!DOCTYPE html>
         /feedback 加截图。反馈进 bug 清单排队改善，每天最多 5 条。
       </div>
       <textarea id="fb-text" rows="3" maxlength="2000"
-        placeholder="例如：直播页黄按钮字体看不见，12.122"
-        style="width:100%;box-sizing:border-box;border-radius:10px;padding:10px;border:1px solid #ddd;font:inherit"></textarea>
-      <input id="fb-version" maxlength="32" placeholder="软件版本号（选填，如 12.122）"
-        style="width:100%;box-sizing:border-box;border-radius:10px;padding:10px;border:1px solid #ddd;font:inherit;margin-top:8px">
+        placeholder="例如：直播页黄按钮字体看不见，12.122"></textarea>
+      <input id="fb-version" class="text-in" maxlength="32"
+        placeholder="软件版本号（选填，如 12.122）" style="margin-top:8px">
       <button class="btn" id="feedback-btn" onclick="doFeedback()">提交反馈</button>
     </div>
   </section>
 </main>
+<div class="modal hide" id="declare-modal">
+  <div class="modal-box">
+    <h3>⚠ 重要声明</h3>
+    <div class="warn">本站点大厅所提供的源文件仅供学习交流使用。
+      请遵守当地法律法规，取用源文件产生的任何后果由使用者自行承担，
+      与本项目无关。</div>
+    <button class="btn" onclick="ackDeclare()">我已了解，继续</button>
+    <button class="btn soft" onclick="exitDeclare()">退出</button>
+  </div>
+</div>
 <nav class="tabs">
   <button id="tab-bind" class="on" onclick="show('bind')"><span class="ic">📺</span>订阅中心</button>
   <button id="tab-sites" onclick="show('sites')"><span class="ic">🏛</span>站点大厅</button>
@@ -2758,6 +3548,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
       if (p) p.classList.toggle('hide', n !== name);
       if (t) t.classList.toggle('on', n === name);
     });
+    if (name === 'sites' && window.__onShowSites) window.__onShowSites();
   }
 </script>
 <script>
@@ -2782,7 +3573,6 @@ export const PANEL_HTML = `<!DOCTYPE html>
     if (initData) diag.source = 'hash';
   } catch (e) { initData = ''; }
   if (!initData) {
-    // 个别客户端/直达链接把 tgWebAppData 放 query 里。
     try {
       var sp = new URLSearchParams(window.location.search || '');
       diag.searchKeys = Array.from(sp.keys());
@@ -2791,8 +3581,6 @@ export const PANEL_HTML = `<!DOCTYPE html>
     } catch (e) { initData = ''; }
   }
   if (tg && tg.initData) {
-    // 官方对象给的 initData 是规范形态，优先于 hash 自解析
-    // （hash 多一层编码正是 bad_signature 来源之一）。
     initData = tg.initData;
     diag.source = 'webapp';
   }
@@ -2805,7 +3593,6 @@ export const PANEL_HTML = `<!DOCTYPE html>
       + ' · hash参数[' + diag.hashKeys.join(',') + ']'
       + (diag.serverReason ? ' · 服务端' + diag.serverReason : '');
   }
-  // CDN 异步加载：tg 对象晚到也补 ready/expand，并刷新诊断行。
   (function waitTg(n) {
     tg = getTg();
     if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} renderDiag(); return; }
@@ -2813,43 +3600,35 @@ export const PANEL_HTML = `<!DOCTYPE html>
     else renderDiag();
   })(0);
   function openTgLink(url) {
-    // Mini App WebView 里 target=_blank 的 t.me 链接常打不开/不触发
-    // 深链；优先 openTelegramLink，兜底同页跳转。
     var t = getTg();
     if (t && t.openTelegramLink) { t.openTelegramLink(url); return false; }
     window.location.href = url;
     return false;
   }
+  function esc(x) {
+    return String(x == null ? '' : x).replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
   var regId = '';
-  // 软件「一键自动注册」用 ?startapp=dev_<deviceId> 打开本面板，这里
-  // 解析出来随请求一起发：Worker 直接绑 device <-> tg，用户不用复制
-  // 注册 ID、不用回软件粘贴，壳子轮 /check 就自动解锁。
   var startParam =
     tg && tg.initDataUnsafe ? String(tg.initDataUnsafe.start_param || '') : '';
   if (!startParam) {
-    // 兜底：inline web_app 按钮/直接带 query 打开时 start_param 可能没注进
-    // initData，从地址栏再捞一遍。
     try {
       var qs = new URLSearchParams(window.location.search);
       startParam = qs.get('tgWebAppStartParam') || qs.get('startapp') || '';
     } catch (e) { startParam = ''; }
   }
   var deviceId = '';
+  var inviteCode = '';
   (function () {
     var m = /^dev_([A-Za-z0-9_-]{16,128})$/.exec(startParam);
     if (m) deviceId = m[1];
+    if (/^inv_[0-9a-z]+$/.test(startParam)) inviteCode = startParam;
   })();
-  function show(name) {
-    ['bind','sites','dl','me'].forEach(function (n) {
-      document.getElementById('page-' + n).classList.toggle('hide', n !== name);
-      document.getElementById('tab-' + n).classList.toggle('on', n === name);
-    });
-  }
   function post(path, body) {
-    // 面板智能切换鉴权线路（2026-12-13 用户令）：本路 → Vercel 主
-    // → CF 备，任一通即用；断网/超时/非 JSON/额度满/查群失败自动
-    // 切下一路。预设池只在 Vercel（TG 版池），机器人只抽池发码，
-    // CF 只作代理兜底不发旧池。接口约 9 秒才回：单路 25 秒超时。
+    // 面板智能切换鉴权线路：本路 → Vercel 主 → CF 备，任一通即用；
+    // 断网/超时/非 JSON/额度满/查群失败自动切下一路。单路 25 秒超时。
     var bases = ['', 'https://hongmeng-tg-auth.vercel.app',
       'https://tgauth.ystv.top'];
     var seen = {};
@@ -2885,10 +3664,31 @@ export const PANEL_HTML = `<!DOCTYPE html>
     if (!n) return '-';
     return (n / 1048576).toFixed(1) + ' MB';
   }
+  // 主题色（个人中心色点，本地先行+服务端落账）与深色切换。
+  var THEME_NAMES = { rose:'玫瑰瓷', green:'翡翠绿', blue:'海蓝',
+    purple:'葡萄紫', black:'曜石黑' };
+  function applyTheme(theme) {
+    if (!THEME_NAMES[theme]) theme = 'rose';
+    document.body.setAttribute('data-theme', theme);
+    document.getElementById('theme-name').textContent = THEME_NAMES[theme];
+    var dots = document.querySelectorAll('#theme-dots button');
+    dots.forEach(function (b) {
+      b.classList.toggle('on', b.getAttribute('data-theme') === theme);
+    });
+    try { localStorage.setItem('panel-theme', theme); } catch (e) {}
+  }
+  function setTheme(theme) {
+    applyTheme(theme);
+    if (initData) post('/api/task', { initData: initData,
+      action: 'theme', theme: theme }).catch(function () {});
+  }
+  try { applyTheme(localStorage.getItem('panel-theme') || 'rose'); }
+  catch (e) { applyTheme('rose'); }
+  function toggleDark() {
+    var dark = document.body.classList.toggle('dark');
+    document.getElementById('mode-btn').textContent = dark ? '🌙' : '☀️';
+  }
   renderDiag();
-  // 自动检测看门狗：三路各 25 秒串行最坏 75 秒，40 秒还没回就先
-  // 明示超时+重试入口，不许一直「自动检测中…」转圈；迟到的回包
-  // 照常回填覆盖超时提示。
   var panelDone = false;
   setTimeout(function () {
     if (panelDone) return;
@@ -2902,7 +3702,9 @@ export const PANEL_HTML = `<!DOCTYPE html>
     cb.onclick = function () { window.location.reload(); };
     cb.classList.remove('hide');
   }, 40000);
-  post('/api/panel', { initData: initData, device_id: deviceId }).then(function (d) {
+  var panelData = null;
+  post('/api/panel', { initData: initData, device_id: deviceId,
+    invite: inviteCode }).then(function (d) {
     panelDone = true;
     if (!d.ok) {
       diag.serverReason = d.reason || d.error || '';
@@ -2920,6 +3722,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
       cb.classList.remove('hide');
       return;
     }
+    panelData = d;
     diag.serverReason = 'ok'; renderDiag();
     document.getElementById('u-name').textContent =
       (d.user.first_name || '') + (d.user.username ? ' @' + d.user.username : '');
@@ -2932,7 +3735,6 @@ export const PANEL_HTML = `<!DOCTYPE html>
         ? '已发注册 ID，填回软件即绑定'
         : '还没绑定';
     if (d.auto_bound) {
-      // 一键自动注册：面板已经把本机绑好，回软件即可（软件 3 秒内自动解锁）。
       document.getElementById('reg-id').textContent = '已自动绑定本机';
       document.getElementById('reg-hint').textContent =
         '不用复制注册 ID：本机已绑定成功，正在回软件自动解锁…';
@@ -2952,17 +3754,12 @@ export const PANEL_HTML = `<!DOCTYPE html>
       ['dev-row','bound-row','seen-row'].forEach(function (id) {
         document.getElementById(id).classList.remove('hide');
       });
-      // 一次性注册：已绑定不再常驻「要注册 ID」，只留换设备重绑。
       document.getElementById('claim-btn').classList.add('hide');
       document.getElementById('rebind-btn').classList.remove('hide');
       document.getElementById('reg-hint').textContent =
         '注册是一次性的，已绑定不用重复注册。换手机/重装点「换设备重新绑定」，旧设备凭证作废。';
       document.getElementById('reg-id').textContent = '已绑定';
     } else if (d.auto_reg && d.auto_reg.ok) {
-      // 软件已能进但面板显未绑定：多半是注册 ID 本机验证（哈希路）
-      // 或凭证缓存放行，服务端没有绑定记录。明示口径不让人懵，
-      // 想让面板也显已绑定走一键自动注册绑本机。
-      // 在群未绑定：已自动分发注册 ID，显示+自动复制（不弹窗）。
       regId = d.auto_reg.reg_id;
       document.getElementById('reg-id').textContent = regId;
       document.getElementById('reg-hint').textContent =
@@ -2984,28 +3781,31 @@ export const PANEL_HTML = `<!DOCTYPE html>
     }
     renderCheckin(d.checkin, d.board);
     renderProfile(d);
-    document.getElementById('api-state').textContent = '正常';
-    document.getElementById('site-list').innerHTML = d.sites.map(function (s) {
-      return '<div class="site"><b>' + s.name + '</b>' +
-        '<div class="muted">' + (s.desc || '') + '</div></div>';
-    }).join('');
+    renderLines(d.lines);
+    renderSites();
+    renderTasks(d.tasks);
+    renderQuiz(d.quiz);
+    renderBadges(d);
+    renderFollow(d);
+    if (d.theme) applyTheme(d.theme);
     var r = d.release;
     document.getElementById('dl-tag').textContent = r.tag || '动态读取失败，看发布页';
     document.getElementById('dl-date').textContent =
       r.published_at ? r.published_at.slice(0, 10) : '-';
     document.getElementById('dl-apk').textContent =
       r.apk ? r.apk.name + '（' + fmtSize(r.apk.size) + '）' : '-';
+    document.getElementById('dl-apk-desc').textContent =
+      '最新版 ' + (r.tag || '') + '，点击下载安装';
     document.getElementById('dl-notes').textContent =
       r.notes ? '更新要点：\\n' + r.notes : '';
     document.getElementById('dl-sha').textContent =
       r.sha256 ? 'SHA-256：' + r.sha256 : '';
     document.getElementById('dl-btn').href = r.apk ? r.apk.url : r.page_url;
     document.getElementById('dl-page').href = r.page_url;
-    ping();
   }).catch(function () {
     panelDone = true;
     diag.serverReason = 'network'; renderDiag();
-    document.getElementById('api-state').textContent = '连不上';
+    document.getElementById('lines-at').textContent = '连不上';
     document.getElementById('u-name').textContent = '检测超时';
     document.getElementById('reg-id').textContent = '自动检测超时';
     document.getElementById('reg-hint').textContent =
@@ -3015,6 +3815,314 @@ export const PANEL_HTML = `<!DOCTYPE html>
     cb.onclick = function () { window.location.reload(); };
     cb.classList.remove('hide');
   });
+  function renderLines(lines) {
+    if (!lines || !lines.lines) return;
+    document.getElementById('lines-at').textContent =
+      new Date(lines.at * 1000).toLocaleString('zh-CN',
+        { month: 'numeric', day: 'numeric', hour: '2-digit',
+          minute: '2-digit', hour12: false });
+    document.getElementById('lines-list').innerHTML =
+      lines.lines.map(function (l) {
+        return '<div class="line-row"><span class="dot' +
+          (l.ok ? '' : ' bad') + '"></span>' + esc(l.name) +
+          '<span class="ms">' + (l.ms == null ? '超时' : l.ms + ' ms') +
+          '</span><span class="pct">' +
+          (l.availability == null ? '—' : l.availability + '%') +
+          '</span></div>';
+      }).join('');
+  }
+  var SPEED_LINES = [
+    ['Vercel 主路', 'https://hongmeng-tg-auth.vercel.app/api/ping'],
+    ['CF 兜底路', 'https://tgauth.ystv.top/api/ping'],
+    ['万源面板', 'https://hongmeng-tg-auth.vercel.app/panel'],
+  ];
+  function speedTest() {
+    var btn = document.getElementById('speed-btn');
+    btn.disabled = true;
+    btn.textContent = '测速中…';
+    var box = document.getElementById('speed-list');
+    box.innerHTML = SPEED_LINES.map(function (l, i) {
+      return '<div class="line-row"><span class="dot"></span>' + esc(l[0]) +
+        '<span class="ms" id="sp-' + i + '">测速中…</span></div>';
+    }).join('');
+    var left = SPEED_LINES.length;
+    SPEED_LINES.forEach(function (l, i) {
+      var t0 = Date.now();
+      fetch(l[1], { cache: 'no-store' }).then(function () {
+        document.getElementById('sp-' + i).textContent =
+          (Date.now() - t0) + ' ms';
+      }).catch(function () {
+        document.getElementById('sp-' + i).textContent = '超时';
+      }).then(function () {
+        if (--left === 0) {
+          btn.disabled = false;
+          btn.textContent = '重新测速';
+        }
+      });
+    });
+  }
+  // 站点大厅：站点列表等用户更新，先留搜索/分类/推荐/动态接口与
+  // 占位；分区卡是软件内真实分区，取源/报障/关注照常可用。
+  var siteCat = '全部';
+  var SITE_CATS = ['全部', '影视', '短剧', '直播', '演员库', '插件'];
+  function renderCaps() {
+    document.getElementById('site-caps').innerHTML =
+      SITE_CATS.map(function (c) {
+        return '<button class="capsule' + (c === siteCat ? ' on' : '') +
+          '" onclick="pickCat(\\'' + c + '\\')">' +
+          (c === '全部' ? c : '✨ ' + c) + '</button>';
+      }).join('');
+  }
+  function pickCat(c) { siteCat = c; renderCaps(); renderSites(); }
+  renderCaps();
+  function renderSites() {
+    var d = panelData;
+    if (!d || !d.sites) return;
+    var q = (document.getElementById('site-q').value || '').trim();
+    var follow = d.follow || [];
+    var list = d.sites.filter(function (s) {
+      if (siteCat !== '全部' && s.name.indexOf(siteCat) < 0 &&
+          (s.desc || '').indexOf(siteCat) < 0) return false;
+      if (q && s.name.indexOf(q) < 0 && (s.desc || '').indexOf(q) < 0) {
+        return false;
+      }
+      return true;
+    });
+    document.getElementById('site-count').innerHTML =
+      (d.sites_pending ? '—' : list.length) + '<br>站';
+    document.getElementById('hall-state').textContent = d.sites_pending
+      ? '站点列表更新中，敬请期待。下方为软件内分区，取源/报障照常可用。'
+      : '共 ' + list.length + ' 个站点';
+    document.getElementById('site-list').innerHTML = list.length
+      ? list.map(function (s) {
+          var fav = follow.indexOf(s.name) >= 0;
+          return '<div class="site"><b>' + esc(s.name) + '</b>' +
+            '<div class="muted">' + esc(s.desc || '') + '</div>' +
+            '<div class="s-btns">' +
+            '<button onclick="fetchSource(\\'' + esc(s.name) + '\\')">取源</button>' +
+            '<button onclick="toggleFollow(\\'' + esc(s.name) + '\\')">' +
+            (fav ? '★ 已关注' : '☆ 关注') + '</button>' +
+            '<button onclick="reportSite(\\'' + esc(s.name) + '\\')">报障</button>' +
+            '</div></div>';
+        }).join('')
+      : '<div class="muted">没有符合的站点。</div>';
+  }
+  var hallClaimed = false;
+  window.__onShowSites = function () {
+    try {
+      if (!localStorage.getItem('hall-declare-ack')) {
+        document.getElementById('declare-modal').classList.remove('hide');
+      }
+    } catch (e) {}
+    if (!hallClaimed && initData) {
+      hallClaimed = true;
+      panelAct('task', { key: 'hall' }, true);
+    }
+  };
+  function ackDeclare() {
+    try { localStorage.setItem('hall-declare-ack', '1'); } catch (e) {}
+    document.getElementById('declare-modal').classList.add('hide');
+  }
+  function exitDeclare() {
+    document.getElementById('declare-modal').classList.add('hide');
+    show('bind');
+  }
+  function fetchSource(name) {
+    panelAct('task', { key: 'fetch' }, true);
+    if (tg && tg.showAlert) {
+      tg.showAlert('「' + name + '」源文件在软件插件市场内安装，'
+        + '打开软件「我的」一键安装即可。');
+    }
+  }
+  function reportSite(name) {
+    show('me');
+    var ta = document.getElementById('fb-text');
+    if (ta && !ta.value) ta.value = '站点报障：' + name + ' ';
+    document.getElementById('feedback-card')
+      .scrollIntoView({ behavior: 'smooth' });
+  }
+  function toggleFollow(name) {
+    panelAct('follow', { site: name }).then(function () { renderSites(); });
+  }
+  function toggleNotify() {
+    var on = !(panelData && panelData.notify_new);
+    panelAct('notify_new', { on: on });
+  }
+  function renderFollow(d) {
+    var follow = d.follow || [];
+    document.getElementById('follow-list').textContent = follow.length
+      ? '已关注：' + follow.join('、') + '。状态变化会私聊提醒你。'
+      : '还没关注站点，去站点大厅点 ☆ 关注，状态变化会私聊提醒你。';
+    document.getElementById('notify-btn').textContent =
+      d.notify_new ? '已开启' : '开启';
+    if (d.invite) {
+      document.getElementById('invite-desc').textContent =
+        '好友通过你的链接进鸿蒙群并开户成功，双方各得 50 积分。'
+        + '已邀请 ' + d.invite.count + ' 人，累计奖励 ' +
+        d.invite.points + ' 积分。';
+    }
+    var db = document.getElementById('desktop-btn');
+    if (d.desktop_claimed) {
+      db.disabled = true;
+      db.textContent = '已领取桌面奖励';
+    }
+    document.getElementById('makeup-use').textContent =
+      '使用补签卡（' + (d.makeup_cards || 0) + ' 张）';
+  }
+  function copyInvite() {
+    var link = panelData && panelData.invite ? panelData.invite.link : '';
+    if (!link) return;
+    var done = function () {
+      if (tg && tg.showAlert) tg.showAlert('邀请链接已复制：' + link);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(link).then(done, done);
+    } else if (tg && tg.showAlert) {
+      tg.showAlert('邀请链接：' + link);
+    }
+  }
+  function renderTasks(tv) {
+    if (!tv || !tv.tasks) return;
+    var icons = { signin: '📅', quiz: '🧠', hall: '🏛', fetch: '📥' };
+    document.getElementById('task-list').innerHTML =
+      tv.tasks.map(function (t) {
+        var state = t.claimed ? '已完成'
+          : t.done ? '领取 +' + t.points : '未完成';
+        var go = t.key === 'signin' ? "show('me')"
+          : t.key === 'hall' || t.key === 'fetch' ? "show('sites')"
+          : "document.getElementById('quiz-box').scrollIntoView()";
+        var click = t.claimed ? ''
+          : t.done ? "claimTask('" + t.key + "')" : go;
+        return '<div class="task-row"><div><div class="task-name">' +
+          icons[t.key] + ' ' + esc(t.name) + '</div>' +
+          '<div class="task-sub">+' + t.points + ' 积分 · ' +
+          (t.claimed ? '已领取' : '点此前往 ›') + '</div></div>' +
+          '<button class="task-state' + (t.claimed ? ' done' : '') +
+          '" onclick="' + click + '">' + state + '</button></div>';
+      }).join('') +
+      (tv.can_claim_all
+        ? '<button class="btn soft" onclick="panelAct(\\'task\\',{key:\\'hall\\'})">'
+          + '领取全完成额外 +20</button>'
+        : tv.all_claimed
+          ? '<div class="muted" style="padding-top:9px">全完成额外 +20 已领取。</div>'
+          : '');
+  }
+  function claimTask(key) { panelAct('task', { key: key }); }
+  var quizPicks = [null, null, null];
+  function renderQuiz(qv) {
+    if (!qv || !qv.questions) return;
+    if (qv.answered) quizPicks = (qv.answers || []).slice();
+    document.getElementById('quiz-box').innerHTML =
+      qv.questions.map(function (q, qi) {
+        return '<div class="quiz-q">' + (qi + 1) + '. ' + esc(q.q) + '</div>' +
+          '<div class="quiz-opts">' + q.options.map(function (o, oi) {
+            var cls = '';
+            if (qv.answered && qv.right) {
+              if (oi === qv.right[qi]) cls = ' right';
+              else if (oi === quizPicks[qi]) cls = ' wrong';
+            } else if (oi === quizPicks[qi]) cls = ' pick';
+            return '<button class="' + cls.trim() + '" onclick="pickQuiz(' +
+              qi + ',' + oi + ')">' + esc(o) + '</button>';
+          }).join('') + '</div>';
+      }).join('');
+    var btn = document.getElementById('quiz-btn');
+    btn.disabled = !!qv.answered;
+    btn.textContent = qv.answered
+      ? '今日已答题（答对 ' + qv.correct + ' 题）' : '提交答题';
+    if (qv.answered) {
+      document.getElementById('quiz-hint').textContent =
+        '答对 ' + qv.correct + ' 题，积分已到账，明天再来。';
+    }
+  }
+  function pickQuiz(qi, oi) {
+    if (panelData && panelData.quiz && panelData.quiz.answered) return;
+    quizPicks[qi] = oi;
+    renderQuiz(panelData.quiz);
+  }
+  function submitQuiz() {
+    if (quizPicks.some(function (p) { return p == null; })) {
+      document.getElementById('quiz-hint').textContent = '3 题都选完再提交。';
+      return;
+    }
+    panelAct('quiz', { answers: quizPicks });
+  }
+  function renderBadges(d) {
+    if (!d.badges) return;
+    document.getElementById('badge-count').textContent =
+      d.badges_claimed + ' / ' + d.badges.length;
+    document.getElementById('badge-grid').innerHTML =
+      d.badges.map(function (b) {
+        return '<div class="badge-item' + (b.done ? '' : ' off') + '">' +
+          '<div class="b-name">' + esc(b.name) + '</div>' +
+          '<div class="b-desc">' + esc(b.desc) + '</div>' +
+          '<div class="b-prog">' + b.progress + ' / ' + b.target +
+          '（' + b.percent + '%）' + (b.done ? ' ✅' : '') + '</div></div>';
+      }).join('');
+  }
+  var acting = false;
+  function panelAct(action, extra, silent) {
+    if (acting && !silent) return Promise.resolve(null);
+    acting = true;
+    var body = { initData: initData, action: action };
+    if (extra) Object.keys(extra).forEach(function (k) { body[k] = extra[k]; });
+    return post(action === 'quiz' ? '/api/quiz' : '/api/task', body)
+      .then(function (d) {
+        acting = false;
+        if (!d || !d.ok) {
+          if (!silent && tg && tg.showAlert) {
+            tg.showAlert(d && d.reason === 'points_low' ? '积分不够 100 分。'
+              : d && d.reason === 'no_card' ? '没有补签卡，先买一张。'
+              : d && d.reason === 'not_needed' ? '现在不需要补签。'
+              : d && d.reason === 'not_done' ? '任务还没完成。'
+              : '操作没成功，稍后再试。');
+          }
+          return d;
+        }
+        if (panelData) {
+          if (d.tasks) { panelData.tasks = d.tasks; renderTasks(d.tasks); }
+          if (d.quiz) { panelData.quiz = d.quiz; renderQuiz(d.quiz); }
+          if (d.follow) panelData.follow = d.follow;
+          if (d.notify_new != null) panelData.notify_new = d.notify_new;
+          if (d.desktop_claimed != null) {
+            panelData.desktop_claimed = d.desktop_claimed;
+          }
+          if (d.makeup_cards != null) {
+            panelData.makeup_cards = d.makeup_cards;
+          }
+          renderFollow(panelData);
+          if (d.level) renderLevel(d.level, panelData.checkin);
+          if (d.points != null && panelData.checkin) {
+            panelData.checkin.points = d.points;
+            document.getElementById('ck-points').textContent = d.points + ' 分';
+          }
+        }
+        if (!silent && d.gained) {
+          if (tg && tg.showAlert) {
+            tg.showAlert(d.gained > 0
+              ? '积分 +' + d.gained + '，当前 ' + d.points + ' 分。'
+              : '已扣除 ' + (-d.gained) + ' 分，当前 ' + d.points + ' 分。');
+          }
+        }
+        return d;
+      }).catch(function () {
+        acting = false;
+        if (!silent && tg && tg.showAlert) tg.showAlert('连不上服务器，稍后再试。');
+        return null;
+      });
+  }
+  function renderLevel(lv, ck) {
+    if (!lv) return;
+    var icon = (lv.level || '🌱').split(' ')[0];
+    document.getElementById('lv-icon').textContent = icon;
+    document.getElementById('lv-name').textContent =
+      (lv.level || '').replace(/^\\S+\\s*/, '') + ' · ' + lv.points + ' 分';
+    document.getElementById('lv-sub').textContent = lv.next_level
+      ? '距「' + lv.next_level.replace(/^\\S+\\s*/, '') + '」还差 ' +
+        lv.remain + ' 分'
+      : '已是最高等级';
+    document.getElementById('lv-bar').style.width = lv.percent + '%';
+    document.getElementById('ck-level').textContent = lv.level;
+  }
   function renderProfile(d) {
     var name = d.user.first_name || d.user.username || '群友';
     document.getElementById('hello').textContent =
@@ -3060,15 +4168,13 @@ export const PANEL_HTML = `<!DOCTYPE html>
         '今日已有 <b>' + prof.visits_today + '</b> 人访问面板 · 累计 <b>' +
         prof.visits_total + '</b> 人';
     }
-    var level = ck.level || '🌱 新客';
-    document.getElementById('lv-icon').textContent =
-      level.split(' ')[0] || '🌱';
-    document.getElementById('lv-name').textContent =
-      level.replace(/^\S+\s*/, '') + ' · ' + (ck.points || 0) + ' 分';
-    document.getElementById('lv-sub').textContent =
-      '连续签到 ' + (ck.streak || 0) + ' 天 · 累计签到 ' +
-      (ck.total_days || 0) + ' 天' +
-      (ck.rank ? ' · 积分榜第 ' + ck.rank + ' 名' : '');
+    renderLevel(d.level, ck);
+    var st = d.stats || {};
+    document.getElementById('st-join').textContent =
+      st.join_days == null ? '—' : st.join_days;
+    document.getElementById('st-fetch').textContent = st.fetched || 0;
+    document.getElementById('st-days').textContent = ck.total_days || 0;
+    document.getElementById('st-report').textContent = st.reports || 0;
   }
   function renderCheckin(ck, board) {
     if (!ck) return;
@@ -3089,8 +4195,6 @@ export const PANEL_HTML = `<!DOCTYPE html>
     if (board && board.length) {
       document.getElementById('ck-board').innerHTML =
         '<div class="muted">🏆 签到积分榜</div>' + board.map(function (e) {
-          var esc = function (x) { return String(x == null ? '' : x)
-            .replace(/&/g, '&amp;').replace(/</g, '&lt;'); };
           return '<div class="row"><span>' + e.rank + '. ' + esc(e.name) +
             '</span><b>' + e.points + ' 分 · 连签 ' + e.streak + ' 天</b></div>';
         }).join('');
@@ -3134,10 +4238,14 @@ export const PANEL_HTML = `<!DOCTYPE html>
         renderCheckin({ signed_today: true, streak: c.streak,
           points: c.points, total_days: c.total_days, level: c.level,
           rank: c.rank }, d.board);
+        if (panelData) {
+          panelData.checkin.signed_today = true;
+          renderTasks(panelData.tasks);
+        }
         document.getElementById('ck-hint').textContent = c.already
           ? '今天已经签到过了，不用重复签，回软件即可进界面。'
           : '签到成功 +' + c.gained + ' 分，战绩卡已发到鸿蒙群，'
-            + '鉴权 ID 已保活，回软件即可进界面。';
+            + '60 秒自动消失，鉴权 ID 已保活，回软件即可进界面。';
       } else {
         btn.disabled = false;
         btn.textContent = '今日签到';
@@ -3183,7 +4291,6 @@ export const PANEL_HTML = `<!DOCTYPE html>
     post('/api/reg', body).then(function (d) {
       done();
       if (d.ok && d.bound) {
-        // 本机直接绑好（一键自动注册）：不用码，回软件自动解锁。
         document.getElementById('reg-id').textContent = '已自动绑定本机';
         document.getElementById('reg-hint').textContent =
           '不用复制注册 ID：本机已绑定成功，正在回软件自动解锁…';
@@ -3200,8 +4307,6 @@ export const PANEL_HTML = `<!DOCTYPE html>
       } else {
         var reason = d.reason;
         if (!retried && (reason === 'busy' || reason === 'lookup_failed')) {
-          // 服务端忙/KV 额度瞬时满/TG 抖动：等一会儿自己再来一次，
-          // 不让用户看到「领取失败」就懵在那儿。
           document.getElementById('reg-id').textContent = '正在自动重试…';
           document.getElementById('reg-hint').textContent =
             '服务器忙了一下，正在自动重试，请稍等。';
@@ -3232,8 +4337,6 @@ export const PANEL_HTML = `<!DOCTYPE html>
       if (!silent && tg && tg.showAlert) tg.showAlert('注册 ID 已复制：' + regId);
     };
     var fallback = function () {
-      // Mini App WebView 常无 clipboard API/被拒：临时 textarea 兜底，
-      // 再不行选中 ID 让用户长按复制。
       var ta = document.createElement('textarea');
       ta.value = regId;
       ta.style.position = 'fixed'; ta.style.opacity = '0';
@@ -3255,14 +4358,6 @@ export const PANEL_HTML = `<!DOCTYPE html>
     } else {
       fallback();
     }
-  }
-  function ping() {
-    var t0 = Date.now();
-    fetch('/api/ping').then(function () {
-      document.getElementById('api-ping').textContent = (Date.now() - t0) + ' ms';
-    }).catch(function () {
-      document.getElementById('api-ping').textContent = '超时';
-    });
   }
 </script>
 </body>
