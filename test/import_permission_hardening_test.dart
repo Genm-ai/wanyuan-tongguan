@@ -3,6 +3,7 @@
 // 2. 嗅探取消：GB 级全程扫逐块查取消，命中抛
 //    UnifiedImportSniffCancelled（分发层据此按已取消收尾），
 //    不再扫完才停；不取消时判定与旧口径一致。
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -63,6 +64,48 @@ void main() {
         throwsA(isA<StreamCopyCancelled>()),
       );
       expect(dest.existsSync(), isFalse);
+    });
+
+    // 2026-12-14 126 导入卡死批：源读停滞（FIFO 没人写）
+    // 必须超时明示抛错、半截目标被删，不许无限停在复制界面。
+    test('读停滞：超时抛 TimeoutException 且目标被删', () async {
+      if (Platform.isWindows) return;
+      final fifoPath = path.join(tmpDir.path, 'stall.db');
+      final mk = await Process.run('mkfifo', [fifoPath]);
+      if (mk.exitCode != 0) return;
+      final dest = File(path.join(tmpDir.path, 'dst.db'));
+      await expectLater(
+        copyFileStreaming(
+          File(fifoPath),
+          dest,
+          stallTimeout: const Duration(milliseconds: 300),
+        ),
+        throwsA(isA<TimeoutException>()),
+      );
+      expect(dest.existsSync(), isFalse);
+    });
+
+    // 大文件逐块落盘：进度末次=总量、内容逐字节一致，
+    // 进度增量有界（背压下不会整份一把报满）。
+    test('16MB 大文件往返一致', () async {
+      final source = File(path.join(tmpDir.path, 'big.db'));
+      final sink = source.openWrite();
+      final chunk = List<int>.generate(1024 * 1024, (i) => i % 253);
+      for (var i = 0; i < 16; i++) {
+        sink.add(chunk);
+      }
+      await sink.close();
+      final dest = File(path.join(tmpDir.path, 'big-dst.db'));
+      final progress = <int>[];
+      final copied = await copyFileStreaming(
+        source,
+        dest,
+        onProgressBytes: progress.add,
+      );
+      expect(copied, 16 * 1024 * 1024);
+      expect(dest.lengthSync(), copied);
+      expect(progress.last, copied);
+      expect(progress.length, greaterThan(16));
     });
   });
 

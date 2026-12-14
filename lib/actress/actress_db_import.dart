@@ -657,6 +657,29 @@ class ActressDbImportService {
     void Function(ActressSqlImportProgress)? onProgress,
     bool Function()? isCancelled,
   }) async {
+    // 每阶段都报进度（2026-12-14 126 导入卡死批）：校验/换库/
+    // 登记都是大库上的慢活，不报阶段界面就冻在上一阶段文案，
+    // 用户分不清慢还是死。bytesRead/totalBytes 用源文件大小，
+    // 复制阶段逐块推进，其余阶段满格只换文案。
+    final sourceBytes = () {
+      try {
+        return File(pickedPath).lengthSync();
+      } catch (_) {
+        return 0;
+      }
+    }();
+    void reportPhase(String phase, {bool full = false}) {
+      onProgress?.call(
+        ActressSqlImportProgress(
+          phase: phase,
+          statements: 0,
+          bytesRead: full ? sourceBytes : 0,
+          totalBytes: sourceBytes,
+        ),
+      );
+    }
+
+    reportPhase('正在校验数据库');
     final validation = await _dbValidator(pickedPath);
     if (!validation.ok) {
       return ActressDbImportOutcome(
@@ -690,10 +713,14 @@ class ActressDbImportService {
         },
         isCancelled: isCancelled,
       );
-      if (!staging.existsSync() || staging.lengthSync() == 0) {
+      // 拷完核大小：短一截的库换上去必坏，明示失败不换库。
+      if (!staging.existsSync() || staging.lengthSync() != totalBytes) {
+        try {
+          if (staging.existsSync()) await staging.delete();
+        } catch (_) {}
         return const ActressDbImportOutcome(
           ok: false,
-          error: '复制数据库失败，请确认存储空间充足后重试',
+          error: '复制数据库不完整，请确认存储空间充足后重试',
         );
       }
     } on StreamCopyCancelled {
@@ -701,6 +728,14 @@ class ActressDbImportService {
         if (staging.existsSync()) await staging.delete();
       } catch (_) {}
       return const ActressDbImportOutcome(ok: false, error: '导入已取消');
+    } on TimeoutException {
+      try {
+        if (staging.existsSync()) await staging.delete();
+      } catch (_) {}
+      return const ActressDbImportOutcome(
+        ok: false,
+        error: '复制数据库卡住超时（读或写长时间没动静），已停下，原库没动，请重试',
+      );
     } catch (e) {
       try {
         if (staging.existsSync()) await staging.delete();
@@ -710,6 +745,7 @@ class ActressDbImportService {
         error: '复制数据库失败：${sanitizeImportFailureReason('$e')}',
       );
     }
+    reportPhase('正在换库', full: true);
     // 换库（原子化，2026-11-29 批）：先关主库连接（读库层随
     // 后按新文件重开），旧 imported 改名成 .bak 再让中转改名
     // 就位——不再整份拷贝旧库、更没有旧实现「删 live 再改名」
@@ -754,6 +790,7 @@ class ActressDbImportService {
       formatVersion: info.formatVersion,
       coreVersion: info.coreVersion,
     );
+    reportPhase('正在登记分类（大库要等一会儿）', full: true);
     final regWarnings = await _autoRegisterMagnets(
       importedPath,
       sourceName ?? pickedPath.split('/').last.split('\\').last,
