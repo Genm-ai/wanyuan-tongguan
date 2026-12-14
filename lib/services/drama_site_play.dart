@@ -25,7 +25,9 @@ import '../pages/search_page.dart';
 import '../pages/series_detail_page.dart';
 import '../pages/site_browse_page.dart';
 import 'site_id_utils.dart';
+import 'bluray_iso.dart';
 import 'drama_playback.dart';
+import 'thunder_engine.dart';
 import 'drama_site_content.dart';
 import 'drama_site_search.dart';
 import 'drama_sites.dart';
@@ -248,6 +250,17 @@ Future<DramaPlaySource> _proxyIfNeeded(
   }
 
   Future<String> mapOne(String url) async {
+    // 磁力/种子/ED2K/FTP/thunder/蓝光 ISO：点播进咱们播放器，
+    // 转本地 Range 代理（不进直播区、不跳外部）。
+    if (isThunderPlayableUrl(url)) {
+      if (url.toLowerCase().endsWith('.iso')) {
+        final path = url.startsWith('file://')
+            ? Uri.parse(url).toFilePath()
+            : url;
+        return BlurayIso.mainFeaturePlayUrl(path);
+      }
+      return ThunderEngine.playUrl(url);
+    }
     if (isForeignProxyUrl(url)) {
       final unwrapped = unwrapForeignProxyUrl(url);
       if (unwrapped != null) {

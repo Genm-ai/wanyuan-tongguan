@@ -8,7 +8,10 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:fqapp/services/ocr_service.dart';
+import 'dart:convert';
+
 import 'package:fqapp/services/bluray_iso.dart';
+import 'package:fqapp/services/thunder_engine.dart';
 import 'package:fqapp/services/voice_activity.dart';
 
 void main() {
@@ -224,6 +227,129 @@ await file.writeAsBytes(iso);
       expect(body.length, 100);
       expect(body.first, 100 % 251);
       client.close(force: true);
+    });
+  });
+
+  group('Thunder 点播引擎', () {
+    test('磁力/thunder/ED2K 解析', () {
+      final magnet = parseMagnet(
+        'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567'
+        '&dn=test&tr=udp%3A%2F%2Ftracker.example%3A1337%2Fannounce',
+      );
+      expect(magnet?.infoHashHex,
+          '0123456789abcdef0123456789abcdef01234567');
+      expect(magnet?.trackers.single, contains('tracker.example'));
+      final thunder =
+          'thunder://${base64.encode(utf8.encode('AAftp://h/f.mp4ZZ'))}';
+      expect(decodeThunderUrl(thunder), 'ftp://h/f.mp4');
+      final ed2k = parseEd2k(
+        'ed2k://|file|movie.mp4|123456|0123456789abcdef0123456789abcdef|/',
+      );
+      expect(ed2k?.name, 'movie.mp4');
+      expect(ed2k?.size, 123456);
+      expect(isThunderPlayableUrl('magnet:?xt=urn:btih:aa'), isTrue);
+      expect(isThunderPlayableUrl('https://h/v.mp4'), isFalse);
+    });
+
+    test('种子文件解析与主文件挑选', () {
+      final info = <String, Object?>{
+        'name': 'pack',
+        'piece length': 262144,
+        'pieces': Uint8List(40),
+        'files': [
+          {
+            'length': 100,
+            'path': ['readme.txt'],
+          },
+          {
+            'length': 5000,
+            'path': ['movie.mkv'],
+          },
+        ],
+      };
+      final torrent = bencode({
+        'announce': 'udp://tracker.example:1337/announce',
+        'info': info,
+      });
+      final meta = TorrentMeta.parseTorrentBytes(torrent);
+      expect(meta.name, 'pack');
+      expect(meta.pieceCount, 2);
+      expect(meta.mainFile.path, 'movie.mkv');
+      expect(meta.mainFile.offset, 100);
+      expect(meta.trackers.single, contains('tracker.example'));
+    });
+
+    test('bencode 往返', () {
+      final value = {
+        'a': 42,
+        'b': ['x', 'y'],
+      };
+      final decoded = bdecode(bencode(value)) as Map<String, Object?>;
+      expect(decoded['a'], 42);
+      expect((decoded['b'] as List).length, 2);
+    });
+
+    test('FTP Range 读取（本地假服务器）', () async {
+      HttpOverrides.global = null;
+      final payload = Uint8List.fromList(
+        List.generate(1000, (i) => i % 253),
+      );
+      final dataServer = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      var restOffset = 0;
+      dataServer.listen((socket) {
+        socket.add(payload.sublist(restOffset));
+        socket.close();
+      });
+      final control = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      control.listen((socket) {
+        socket.write('220 ready\r\n');
+        var pending = '';
+        socket.listen((chunk) {
+          pending += utf8.decode(chunk);
+          while (pending.contains('\r\n')) {
+            final index = pending.indexOf('\r\n');
+            final line = pending.substring(0, index);
+            pending = pending.substring(index + 2);
+            if (line.startsWith('USER')) {
+              socket.write('331 need pass\r\n');
+            } else if (line.startsWith('PASS')) {
+              socket.write('230 ok\r\n');
+            } else if (line.startsWith('TYPE')) {
+              socket.write('200 ok\r\n');
+            } else if (line.startsWith('SIZE')) {
+              socket.write('213 ${payload.length}\r\n');
+            } else if (line.startsWith('PASV')) {
+              final port = dataServer.port;
+              socket.write(
+                '227 Entering Passive Mode (127,0,0,1,${port ~/ 256},${port % 256})\r\n',
+              );
+            } else if (line.startsWith('REST')) {
+              restOffset = int.parse(line.split(' ').last);
+              socket.write('350 ok\r\n');
+            } else if (line.startsWith('RETR')) {
+              socket.write('150 opening\r\n');
+              Future<void>.delayed(
+                const Duration(milliseconds: 50),
+                () => socket.write('226 done\r\n'),
+              );
+            }
+          }
+        });
+      });
+      addTearDown(() async {
+        await control.close();
+        await dataServer.close();
+      });
+      final source = FtpRangeSource(
+        Uri.parse('ftp://127.0.0.1:${control.port}/movie.mp4'),
+      );
+      expect(await source.size(), 1000);
+      final slice = await source.readRange(100, 199);
+      expect(slice.length, 100);
+      expect(slice.first, 100 % 253);
     });
   });
 }
