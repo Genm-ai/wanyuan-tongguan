@@ -11,12 +11,15 @@ import '../actress/actress_models.dart' show canonicalAvCodeKey;
 import '../actress/javdb_api.dart';
 import 'mp_auto_offline.dart';
 
-/// 发现列表取数（生产 JavDB 最新作品，测试注入假件）。
-typedef MpDiscoverLoader = Future<List<JavdbMovie>> Function();
+/// 发现列表取数（生产 JavDB 最新作品按页取，测试注入假件）。
+typedef MpDiscoverLoader = Future<List<JavdbMovie>> Function(int page);
 
 class MpAutoOfflinePage extends StatefulWidget {
-  const MpAutoOfflinePage({super.key, this.discoverLoader});
+  const MpAutoOfflinePage({super.key, this.discoverLoader, this.runner});
   final MpDiscoverLoader? discoverLoader;
+
+  /// 查新离线运行（生产自动化离线服务，测试注入假件免真网）。
+  final Future<MpRunResult> Function()? runner;
   @override
   State<MpAutoOfflinePage> createState() => _MpAutoOfflinePageState();
 }
@@ -30,42 +33,92 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
   List<JavdbMovie> _discover = const [];
   bool _discoverLoading = true;
   String _discoverError = '';
+  int _discoverPage = 0;
+  bool _discoverHasMore = true;
+  bool _discoverLoadingMore = false;
+  final _rightScroll = ScrollController();
 
   @override
   void initState() {
     super.initState();
     unawaited(_store.ensureLoaded());
     unawaited(_loadDiscover());
+    // 滑到底自动翻页加载更多（按钮兜底）。
+    _rightScroll.addListener(() {
+      if (_category != '发现' || !_rightScroll.hasClients) return;
+      final pos = _rightScroll.position;
+      if (pos.pixels >= pos.maxScrollExtent - 400) {
+        unawaited(_loadDiscover(more: true));
+      }
+    });
   }
 
-  Future<void> _loadDiscover() async {
-    setState(() { _discoverLoading = true; _discoverError = ''; });
+  @override
+  void dispose() {
+    _rightScroll.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadDiscover({bool more = false}) async {
+    if (more) {
+      if (_discoverLoading || _discoverLoadingMore || !_discoverHasMore) {
+        return;
+      }
+      setState(() => _discoverLoadingMore = true);
+    } else {
+      setState(() { _discoverLoading = true; _discoverError = ''; });
+    }
+    final page = more ? _discoverPage + 1 : 1;
     try {
       final loader = widget.discoverLoader ??
-          () => JavdbApiClient().latestMovies();
-      final movies = await loader();
+          (int p) => JavdbApiClient().latestMovies(page: p);
+      final movies = await loader(page);
       if (!mounted) return;
+      final fresh = [for (final m in movies) if (m.number.isNotEmpty) m];
       setState(() {
-        _discover = [for (final m in movies) if (m.number.isNotEmpty) m];
+        if (more) {
+          final seen = {for (final m in _discover) m.number};
+          _discover = [
+            ..._discover,
+            for (final m in fresh)
+              if (!seen.contains(m.number)) m,
+          ];
+        } else {
+          _discover = fresh;
+        }
+        _discoverPage = page;
+        // 空页即到底；有货就还能继续翻。
+        _discoverHasMore = fresh.isNotEmpty;
         _discoverLoading = false;
+        _discoverLoadingMore = false;
       });
     } catch (_) {
       if (!mounted) return;
       setState(() {
         _discoverLoading = false;
-        _discoverError = '网站视频列表加载失败，点重试';
+        _discoverLoadingMore = false;
+        if (!more) _discoverError = '网站视频列表加载失败，点重试';
       });
+      if (more) {
+        setState(() => _note = '翻页加载失败，再点加载更多重试');
+      }
     }
   }
 
   Future<void> _run() async {
     setState(() => _running = true);
-    final r = await MpAutoOfflineService.instance.runOnce();
+    final r = await (widget.runner ?? MpAutoOfflineService.instance.runOnce)();
     if (!mounted) return;
     setState(() {
       _running = false;
       _note = r.message;
     });
+  }
+
+  Future<void> _subscribeMovie(JavdbMovie m) async {
+    await _store.subscribeCode(m.number,
+        title: m.title, movieId: m.id, cover: m.poster);
+    unawaited(_run());
   }
 
   Future<void> _addCode() async {
@@ -91,7 +144,7 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
       ),
     );
     if (code == null || code.isEmpty) return;
-    await _store.toggleCode(code);
+    await _store.subscribeCode(code);
     unawaited(_run());
   }
 
@@ -158,6 +211,7 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
               // 右边视频/任务列表。
               Expanded(
                 child: ListView(
+                  controller: _rightScroll,
                   key: const ValueKey('mp-auto-right-list'),
                   padding: const EdgeInsets.all(12),
                   children: [
@@ -205,21 +259,41 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                               '${m.number}'
                               '${m.releaseDate.isEmpty ? '' : ' · ${m.releaseDate}'}'
                               '${m.hasCnsub ? ' · 中字' : ''}'
-                              '${m.magnetsCount > 0 ? ' · 磁力${m.magnetsCount}条' : ''}'),
+                              '${m.magnetsCount > 0 ? ' · 磁力${m.magnetsCount}条' : ' · 暂无磁力，订阅等磁力'}'),
                             trailing: _store.isSubscribed(
                                     'code:${canonicalAvCodeKey(m.number)}')
                                 ? const Text('已订阅')
                                 : FilledButton(
                                     key: ValueKey('mp-subscribe-${m.number}'),
-                                    onPressed: () async {
-                                      await _store.toggleCode(m.number,
-                                          title: m.title);
-                                      unawaited(_run());
-                                    },
+                                    onPressed: () => _subscribeMovie(m),
                                     child: const Text('订阅'),
                                   ),
+                            // 点视频卡片即订阅番号：自动获取磁力、
+                            // 自动化离线（已订阅点卡不误关）。
+                            onTap: _store.isSubscribed(
+                                    'code:${canonicalAvCodeKey(m.number)}')
+                                ? null
+                                : () => _subscribeMovie(m),
                             ),
                           ),
+                      if (_discover.isNotEmpty && _discoverHasMore)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          child: _discoverLoadingMore
+                              ? const Center(
+                                  child: CircularProgressIndicator())
+                              : OutlinedButton(
+                                  key: const ValueKey('mp-discover-more'),
+                                  onPressed: () =>
+                                      _loadDiscover(more: true),
+                                  child: const Text('加载更多'),
+                                ),
+                        )
+                      else if (_discover.isNotEmpty)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 8),
+                          child: Center(child: Text('到底了')),
+                        ),
                     ] else if (_category == '订阅') ...[
                       if (_store.subs.isEmpty)
                         const Text('暂无订阅：女优页点「订阅自动化」，或右上角订阅番号'),

@@ -45,6 +45,8 @@ class MpSubscription {
     this.enabled = true,
     this.createdMs = 0,
     this.lastCheckMs = 0,
+    this.movieId = '',
+    this.cover = '',
   });
   final MpSubKind kind;
   final String key;
@@ -54,15 +56,25 @@ class MpSubscription {
   final bool enabled;
   final int createdMs;
   final int lastCheckMs;
-  MpSubscription copyWith({bool? enabled, int? lastCheckMs}) => MpSubscription(
-    kind: kind, key: key, name: name, personId: personId, code: code,
+
+  /// 磁力站（JavDB）作品 id：发现列表卡片订阅时带上，查新
+  /// 按 id 直取该作磁力，不靠番号重搜（重搜会搜不到/串作）。
+  final String movieId;
+  final String cover;
+  MpSubscription copyWith({
+    bool? enabled, int? lastCheckMs, String? movieId, String? cover,
+    String? name,
+  }) => MpSubscription(
+    kind: kind, key: key, name: name ?? this.name, personId: personId,
+    code: code,
     enabled: enabled ?? this.enabled, createdMs: createdMs,
     lastCheckMs: lastCheckMs ?? this.lastCheckMs,
+    movieId: movieId ?? this.movieId, cover: cover ?? this.cover,
   );
   Map<String, dynamic> toJson() => {
     'kind': kind.name, 'key': key, 'name': name, 'personId': personId,
     'code': code, 'enabled': enabled, 'createdMs': createdMs,
-    'lastCheckMs': lastCheckMs,
+    'lastCheckMs': lastCheckMs, 'movieId': movieId, 'cover': cover,
   };
   factory MpSubscription.fromJson(Map<String, dynamic> j) => MpSubscription(
     kind: j['kind'] == 'code' ? MpSubKind.code : MpSubKind.actress,
@@ -71,6 +83,7 @@ class MpSubscription {
     code: '${j['code'] ?? ''}', enabled: j['enabled'] != false,
     createdMs: (j['createdMs'] as num?)?.toInt() ?? 0,
     lastCheckMs: (j['lastCheckMs'] as num?)?.toInt() ?? 0,
+    movieId: '${j['movieId'] ?? ''}', cover: '${j['cover'] ?? ''}',
   );
 }
 
@@ -268,19 +281,11 @@ class MpAutoOfflineEngine {
     }
 
     final providers = await loggedProviders();
-    if (providers.isEmpty) {
-      const msg = '未登录网盘（115/PikPak），自动化离线不跑，登录后自动继续';
-      tasks = [
-        for (final t in tasks)
-          t.status == MpTaskStatus.waiting
-              ? t.copyWith(message: msg, updatedMs: _now().millisecondsSinceEpoch)
-              : t,
-      ];
-      await saveState(subs, tasks, submittedTotal);
-      return MpRunResult(newTasks: newTasks, message: msg);
-    }
 
-    // 订阅查新：按番号去重，已有任务/已离线跳过。
+    // 订阅查新先跑（没登录网盘也先自动获取磁力建等待任务，
+    // 登录后自动提交）：按番号去重，已有任务/已离线跳过；
+    // 磁力站还没出磁力的番号也建等待任务明示等磁力，后台
+    // 每轮查新、磁力一出现自动补链提交，不让订阅石沉大海。
     final knownCodes = {
       for (final t in tasks)
         if (t.codeKey.isNotEmpty) t.codeKey,
@@ -297,12 +302,28 @@ class MpAutoOfflineEngine {
       subs[i] = sub.copyWith(lastCheckMs: _now().millisecondsSinceEpoch);
       for (final c in cands) {
         final key = canonicalAvCodeKey(c.code);
-        if (key.isEmpty || knownCodes.contains(key)) continue;
+        if (key.isEmpty) continue;
         final best = pickBestOfflineLink([
           for (final l in c.links) (name: c.title, url: mpDecodeThunder(l)),
         ]);
-        if (best == null) continue;
-        if (wasSubmitted != null &&
+        if (knownCodes.contains(key)) {
+          // 等磁力的等待任务：这轮查到磁力就补链，接下来提交。
+          if (best != null) {
+            final ti = tasks.indexWhere((t) =>
+                t.codeKey == key &&
+                t.status == MpTaskStatus.waiting &&
+                t.link.isEmpty);
+            if (ti >= 0) {
+              tasks[ti] = tasks[ti].copyWith(
+                link: best.url, message: '磁力已获取，等待提交离线',
+                updatedMs: _now().millisecondsSinceEpoch,
+              );
+            }
+          }
+          continue;
+        }
+        if (best != null &&
+            wasSubmitted != null &&
             await wasSubmitted!(offlineLinkFingerprint(best.url))) {
           knownCodes.add(key);
           continue;
@@ -311,11 +332,24 @@ class MpAutoOfflineEngine {
         tasks.insert(0, MpAutoTask(
           id: 'mp_${key}_${_now().millisecondsSinceEpoch}',
           code: c.code, title: c.title.isEmpty ? c.code : c.title,
-          actress: c.actress, cover: c.cover, link: best.url,
+          actress: c.actress, cover: c.cover, link: best?.url ?? '',
+          message: best == null ? '磁力站暂无磁力，自动等磁力出现' : '',
           updatedMs: _now().millisecondsSinceEpoch,
         ));
         newTasks++;
       }
+    }
+
+    if (providers.isEmpty) {
+      const msg = '未登录网盘（115/PikPak），磁力已备好，登录后自动离线';
+      tasks = [
+        for (final t in tasks)
+          t.status == MpTaskStatus.waiting && t.link.isNotEmpty
+              ? t.copyWith(message: msg, updatedMs: _now().millisecondsSinceEpoch)
+              : t,
+      ];
+      await saveState(subs, tasks, submittedTotal);
+      return MpRunResult(newTasks: newTasks, message: msg);
     }
 
     // 轮询离线中：完成→清广告→刮削入库通知；失败→重试/落失败。
@@ -415,7 +449,8 @@ class MpAutoOfflineEngine {
     return MpRunResult(
       newTasks: newTasks, submitted: submitted, ingested: ingested,
       failed: failed,
-      message: '新任务 $newTasks · 提交 $submitted · 入库 $ingested',
+      message: '新任务 $newTasks · 提交 $submitted · 入库 $ingested'
+          '${tasks.any((t) => t.status == MpTaskStatus.waiting && t.link.isEmpty) ? ' · 等磁力 ${tasks.where((t) => t.status == MpTaskStatus.waiting && t.link.isEmpty).length}' : ''}',
     );
   }
 }
@@ -506,6 +541,32 @@ class MpAutoOfflineStore extends ChangeNotifier {
     await save();
   }
 
+  /// 点卡片/手动订阅番号：确保订阅开启（不翻转误关），并把
+  /// 磁力站作品 id/封面/标题刷新进账本供直取磁力。
+  Future<void> subscribeCode(
+    String code, {String title = '', String movieId = '', String cover = ''}
+  ) async {
+    await ensureLoaded();
+    final key = 'code:${canonicalAvCodeKey(code)}';
+    final i = subs.indexWhere((s) => s.key == key);
+    if (i >= 0) {
+      subs[i] = subs[i].copyWith(
+        enabled: true,
+        name: title.isEmpty ? null : title,
+        movieId: movieId.isEmpty ? null : movieId,
+        cover: cover.isEmpty ? null : cover,
+      );
+    } else {
+      subs.insert(0, MpSubscription(
+        kind: MpSubKind.code, key: key,
+        name: title.isEmpty ? code : title, code: code,
+        movieId: movieId, cover: cover,
+        createdMs: DateTime.now().millisecondsSinceEpoch,
+      ));
+    }
+    await save();
+  }
+
   Future<void> retryTask(String id) async {
     await ensureLoaded();
     tasks = [
@@ -533,8 +594,19 @@ class MpAutoOfflineService {
     unawaited(runOnce());
   }
 
-  Future<List<String>> _magnetsForCode(String code) async {
+  Future<List<String>> _magnetsForCode(
+    String code, {String movieId = ''}
+  ) async {
     final out = <String>{};
+    // 磁力站直取：发现列表卡片订阅带作品 id，按 id 取该作
+    // 磁力（自动获取磁力的主路，不靠番号重搜）。
+    if (movieId.isNotEmpty) {
+      try {
+        for (final m in await JavdbApiClient().movieMagnets(movieId)) {
+          out.add(m.url);
+        }
+      } catch (_) {}
+    }
     try {
       out.addAll(await MagnetImportStore.instance.magnetUrlsForCode(code));
     } catch (_) {}
@@ -549,7 +621,8 @@ class MpAutoOfflineService {
       }
     } catch (_) {}
     if (out.isEmpty) {
-      // 磁力站补：JavDB 按番号搜作品取磁力（拿不到不编）。
+      // 磁力站补：JavDB 按番号搜作品取磁力（拿不到不编）；
+      // 同番号多条逐条试，第一条没磁力不放弃后面。
       try {
         final client = JavdbApiClient();
         final movies = await client.searchMovies(code);
@@ -561,7 +634,7 @@ class MpAutoOfflineService {
           for (final m in await client.movieMagnets(movie.id)) {
             out.add(m.url);
           }
-          break;
+          if (out.isNotEmpty) break;
         }
       } catch (_) {}
     }
@@ -596,11 +669,12 @@ class MpAutoOfflineService {
         },
         candidatesFor: (sub) async {
           if (sub.kind == MpSubKind.code) {
-            final links = await _magnetsForCode(sub.code);
-            return links.isEmpty
-                ? const []
-                : [(code: sub.code, title: sub.name, actress: '',
-                    cover: '', links: links)];
+            // 番号订阅恒产候选：磁力还没出也建等待任务，
+            // 后台每轮按磁力站作品 id 直取、出现自动离线。
+            final links =
+                await _magnetsForCode(sub.code, movieId: sub.movieId);
+            return [(code: sub.code, title: sub.name, actress: '',
+                cover: sub.cover, links: links)];
           }
           final works = await SqfliteActressDatabase.instance
               .worksForPerson(sub.personId, offset: 0, limit: 60);

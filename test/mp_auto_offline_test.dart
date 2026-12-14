@@ -46,6 +46,55 @@ void main() {
     expect(saved.single.provider, 'pan115');
   });
 
+  const codeSub = MpSubscription(
+    kind: MpSubKind.code, key: 'code:SONE351', name: '作品甲',
+    code: 'SONE-351', movieId: 'db1', cover: 'c.jpg',
+  );
+
+  test('番号订阅磁力还没出先建等待任务出现自动补链离线', () async {
+    List<MpAutoTask> saved = [];
+    var r = await engine(
+      subs: [codeSub],
+      cands: const [(code: 'SONE-351', title: '作品甲', actress: '',
+          cover: 'c.jpg', links: <String>[])],
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(r.newTasks, 1);
+    expect(r.submitted, 0);
+    expect(saved.single.status, MpTaskStatus.waiting);
+    expect(saved.single.link, isEmpty);
+    expect(saved.single.message, contains('等磁力'));
+    expect(r.message, contains('等磁力 1'));
+    // 下一轮磁力站出磁力：等待任务补链并提交，不重复建任务。
+    r = await engine(
+      subs: [codeSub], tasks: saved, cands: [cand],
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(r.newTasks, 0);
+    expect(r.submitted, 1);
+    expect(saved.single.status, MpTaskStatus.offlining);
+    expect(saved.single.link, contains('magnet:'));
+  });
+
+  test('没登录网盘也先获取磁力建等待任务', () async {
+    List<MpAutoTask> saved = [];
+    final r = await engine(
+      providers: const [], subs: [codeSub], cands: [cand],
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(r.newTasks, 1);
+    expect(r.submitted, 0);
+    expect(saved.single.status, MpTaskStatus.waiting);
+    expect(saved.single.link, contains('magnet:'));
+    expect(saved.single.message, contains('未登录网盘'));
+  });
+
+  test('订阅账本存磁力站作品id封面往返', () {
+    final back = MpSubscription.fromJson(codeSub.toJson());
+    expect(back.movieId, 'db1');
+    expect(back.cover, 'c.jpg');
+  });
+
   test('按番号去重已离线跳过', () async {
     final r = await engine(
       subs: [sub], cands: [cand],
