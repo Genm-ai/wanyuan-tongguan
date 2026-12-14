@@ -38,6 +38,8 @@ import '../services/user_facing_error.dart';
 import '../services/media_history_store.dart';
 import '../widgets/drama_pull_refresh_hint.dart';
 import '../widgets/tab_picker_return_bar.dart';
+import '../widgets/drama_big_play_button.dart';
+import '../services/app_variant.dart';
 import '../widgets/cover_preview.dart';
 import '../widgets/film_strip/drama_film_strip.dart';
 import '../widgets/film_strip/film_strip_preview.dart';
@@ -3245,8 +3247,22 @@ class _DramaFeedCard extends StatelessWidget {
         ),
         // Above the card's tap target, so the retry button wins its own taps.
         ?errorOverlay,
-        // 居中播放/暂停微动效反馈
-        if (playback != null)
+        // 居中播放/暂停微动效反馈。实验版中间短剧全屏流换大
+        // 播放按钮（88dp 圆盘，播放显暂停双杠半透明、暂停显
+        // 大三角，点按切换）；正式版原微动效不变。
+        if (playback != null && kHmysTest)
+          Positioned.fill(
+            child: Center(
+              child: AnimatedBuilder(
+                animation: playback!.playing,
+                builder: (context, _) => DramaBigPlayButton(
+                  playing: playback!.playing.value,
+                  onTap: onTogglePlay,
+                ),
+              ),
+            ),
+          )
+        else if (playback != null)
           Positioned.fill(
             child: IgnorePointer(
               child: _PlayPauseFeedback(playback: playback!),

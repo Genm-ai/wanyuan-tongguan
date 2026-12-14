@@ -237,3 +237,55 @@ class BottomNavPrefs extends ChangeNotifier {
     notifyListeners();
   }
 }
+
+/// 鸿蒙影视实验版底栏分组（2026-12-14 用户定版）：多媒体包括
+/// 短剧/点播/演员库/网盘，阅读包括小说/漫画/听书，中间是
+/// 短剧全屏视频流直达。直播随多媒体、书架随阅读（不丢入口，
+/// 排在组尾）；正式版不用分组，零变化。
+class BottomNavGroup {
+  const BottomNavGroup({
+    required this.id,
+    required this.label,
+    required this.tabIds,
+    this.labelOverrides = const {},
+  });
+
+  final String id;
+  final String label;
+  final List<String> tabIds;
+
+  /// 组内显示名覆盖（影视在多媒体组里叫「点播」）。
+  final Map<String, String> labelOverrides;
+
+  bool contains(String tabId) => tabIds.contains(tabId);
+}
+
+const List<BottomNavGroup> kBottomNavGroups = <BottomNavGroup>[
+  BottomNavGroup(
+    id: 'media',
+    label: '多媒体',
+    tabIds: ['drama', 'film', 'actress', 'cloud', 'live'],
+    labelOverrides: {'film': '点播'},
+  ),
+  BottomNavGroup(
+    id: 'reading',
+    label: '阅读',
+    tabIds: ['novel', 'comic', 'listen', 'library'],
+  ),
+];
+
+/// 实验版返回选择页签可选序列：首页/我的 + 两组子页签全集
+/// （演员库/直播/书架默认隐藏也够得着，页内门禁照常）。
+const List<String> kHmysTabPickerIds = <String>[
+  'home',
+  'drama',
+  'film',
+  'actress',
+  'cloud',
+  'live',
+  'novel',
+  'comic',
+  'listen',
+  'library',
+  'mine',
+];

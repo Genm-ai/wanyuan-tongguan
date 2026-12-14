@@ -6,6 +6,7 @@ import 'auth/tg_group_auth_page.dart';
 import 'services/audio_downloader.dart';
 import 'hiker/hiker_sites.dart';
 import 'widgets/desktop_app_frame.dart';
+import 'widgets/grouped_bottom_nav_bar.dart';
 import 'widgets/reader/reader_material_localizations.dart';
 import 'services/native_player.dart';
 import 'services/desktop_platform.dart';
@@ -1007,12 +1008,8 @@ class _RootShellState extends State<RootShell>
   Widget _pageForTab(String id) {
     // 返回选择页签（实验版）：各区顶部/页内入口点开选择面板，
     // 选中即切底栏页签；可选序列与底栏可见序列同口径。
-    final tabPickerIds = kHmysTest
-        ? bottomNavVisibleIdsFor(
-            _bottomNavPrefs.state,
-            adultEnabled: MidnightGate.activated.value,
-          )
-        : const <String>[];
+    // 分组底栏后可选序列 = 两组子页签全集 + 首页/我的。
+    final tabPickerIds = kHmysTest ? kHmysTabPickerIds : const <String>[];
     void pickTab(String picked) => _selectTab(_pageTabIds.indexOf(picked));
     final zoneLabel = kHmysTest ? kHmysZoneTabLabels[id] : null;
     if (zoneLabel != null) {
@@ -1278,37 +1275,50 @@ class _RootShellState extends State<RootShell>
       final navRadius = navFloating
           ? BorderRadius.circular(28)
           : BorderRadius.vertical(top: Radius.circular(navTokens.navRadius));
-      final navBar = EditableBottomNavBar(
-        showLabels: true,
-        tabs: bottomNavTabDefs(
-          // 18 开关关：演员库底栏入口隐藏。
-          bottomNavVisibleIdsFor(
-            _bottomNavPrefs.state,
-            adultEnabled: MidnightGate.activated.value,
-          ),
-          actressIconBuilder: (fallback) =>
-              ActressNavAvatarIcon(fallback: fallback),
-        ),
-        // 当前页页签已被隐藏时 _pageTabIds[_index] 不在可见列表里，
-        // 控件内无页签命中即无选中态，不会崩。
-        selectedId: _pageTabIds[_index],
-        editing: editingNav,
-        selectedColor: eink ? Colors.black : HomePalette.accent,
-        selectedIconColor: eink ? Colors.white : HomePalette.accent,
-        selectedLabelColor: eink
-            ? Colors.black
-            : (glassDark ? HomePalette.accent : palette.accentText),
-        unselectedColor: navUnselectedColor,
-        indicatorColor: eink
-            ? Colors.black
-            : HomePalette.accent.withValues(
-                alpha: glassDark ? navTokens.navIndicatorAlpha : 0.12,
+      // 实验版分组底栏：首页|多媒体|短剧(中间全屏流)|阅读|我的。
+      final Widget navBar = kHmysTest
+          ? GroupedBottomNavBar(
+              selectedId: _pageTabIds[_index],
+              selectedColor: eink ? Colors.black : HomePalette.accent,
+              unselectedColor: navUnselectedColor,
+              indicatorColor: eink
+                  ? Colors.black
+                  : HomePalette.accent.withValues(
+                      alpha: glassDark ? navTokens.navIndicatorAlpha : 0.12,
+                    ),
+              onSelect: (id) => _selectTab(_pageTabIds.indexOf(id)),
+            )
+          : EditableBottomNavBar(
+            showLabels: true,
+            tabs: bottomNavTabDefs(
+              // 18 开关关：演员库底栏入口隐藏。
+              bottomNavVisibleIdsFor(
+                _bottomNavPrefs.state,
+                adultEnabled: MidnightGate.activated.value,
               ),
-        onSelect: (id) => _selectTab(_pageTabIds.indexOf(id)),
-        onEnterEdit: () => setState(() => _editingNav = true),
-        onHide: (id) => unawaited(_onHideNavTab(id)),
-        onMove: (id, target) => unawaited(_bottomNavPrefs.move(id, target)),
-      );
+              actressIconBuilder: (fallback) =>
+                  ActressNavAvatarIcon(fallback: fallback),
+            ),
+            // 当前页页签已被隐藏时 _pageTabIds[_index] 不在可见列表里，
+            // 控件内无页签命中即无选中态，不会崩。
+            selectedId: _pageTabIds[_index],
+            editing: editingNav,
+            selectedColor: eink ? Colors.black : HomePalette.accent,
+            selectedIconColor: eink ? Colors.white : HomePalette.accent,
+            selectedLabelColor: eink
+                ? Colors.black
+                : (glassDark ? HomePalette.accent : palette.accentText),
+            unselectedColor: navUnselectedColor,
+            indicatorColor: eink
+                ? Colors.black
+                : HomePalette.accent.withValues(
+                    alpha: glassDark ? navTokens.navIndicatorAlpha : 0.12,
+                  ),
+            onSelect: (id) => _selectTab(_pageTabIds.indexOf(id)),
+            onEnterEdit: () => setState(() => _editingNav = true),
+            onHide: (id) => unawaited(_onHideNavTab(id)),
+            onMove: (id, target) => unawaited(_bottomNavPrefs.move(id, target)),
+          );
 
       // 皮肤决定「深色 chrome」的色系：仙侠沿用魔蚁深紫 #1A0F3C；霓虹换成
       // 更冷的近黑紫，配玫红细线，与仙侠的紫金气质一眼区分开。
