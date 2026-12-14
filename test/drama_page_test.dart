@@ -591,6 +591,10 @@ void main() {
     );
     expect(channelInk.borderRadius, BorderRadius.circular(12));
     expect(find.byKey(const Key('drama_search_button')), findsOneWidget);
+    // 左上悬浮「返回选择页签」药丸已删（用户 2026-12-14 18:24 令），
+    // 返回只走底栏首槽返回按钮。
+    expect(find.byKey(const Key('tab_picker_return')), findsNothing);
+    expect(find.text('返回选择页签'), findsNothing);
     // 官方 `ap3.xml` 的 `@id/h4f` 是 20dp 搜索钮，但手机端顶部已有整条
     // 搜索框，两处入口重复（2026-10-25 用户要求移除）。桌面端没有搜索行，
     // 才保留频道条右端这一处入口。
