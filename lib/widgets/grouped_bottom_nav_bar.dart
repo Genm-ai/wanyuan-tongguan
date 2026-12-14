@@ -1,3 +1,5 @@
+import 'dart:ui' show ImageFilter;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
@@ -18,6 +20,59 @@ import 'editable_bottom_nav_bar.dart';
 /// 导航栏显示位置不变（用户补令）：恒在底部同一槽位同高度，
 /// 只是栏内页签内容跟着变。
 /// 正式版不用此栏，零变化。
+
+/// 实验版底栏透明玻璃外壳（用户 2026-12-14 18:28 令
+/// 「底部导航栏全部使用透明玻璃」）：主底栏、组内底栏、
+/// 短剧全屏流上、OLED/墨水屏下全走同一套——BackdropFilter
+/// 毛玻璃模糊 + 高透渐变填充 + 高光描边，栏下内容透出来，
+/// 不再有实色/静态半透明底的例外。正式版不用，零变化。
+class GroupedGlassNavShell extends StatelessWidget {
+  const GroupedGlassNavShell({
+    super.key,
+    required this.borderRadius,
+    required this.child,
+    this.bottomInset = 0,
+  });
+
+  final BorderRadius borderRadius;
+  final Widget child;
+
+  /// 贴底形态时让开手势区的内边距，玻璃底一并覆盖。
+  final double bottomInset;
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: borderRadius,
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+        child: Container(
+          key: const Key('grouped_glass_nav_shell'),
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                Colors.white.withValues(alpha: 0.18),
+                Colors.white.withValues(alpha: 0.06),
+              ],
+            ),
+            borderRadius: borderRadius,
+            border: Border.all(
+              color: Colors.white.withValues(alpha: 0.30),
+              width: 0.8,
+            ),
+          ),
+          child: Padding(
+            padding: EdgeInsets.only(bottom: bottomInset),
+            child: child,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class GroupedBottomNavBar extends StatefulWidget {
   const GroupedBottomNavBar({
     super.key,
@@ -272,12 +327,18 @@ class _GroupedBottomNavBarState extends State<GroupedBottomNavBar> {
           child: Container(
             width: 52,
             height: 52,
+            // 全部透明玻璃：中间圆钮也不用实色，选中色半透
+            // 玻璃 + 高光描边，栏下内容透出来。
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              color: widget.selectedColor,
+              color: widget.selectedColor.withValues(alpha: 0.35),
+              border: Border.all(
+                color: Colors.white.withValues(alpha: 0.45),
+                width: 0.8,
+              ),
               boxShadow: [
                 BoxShadow(
-                  color: widget.selectedColor.withValues(alpha: 0.45),
+                  color: widget.selectedColor.withValues(alpha: 0.25),
                   blurRadius: 10,
                   offset: const Offset(0, 3),
                 ),

@@ -1537,11 +1537,19 @@ class _RootShellState extends State<RootShell>
                           ),
                           child: ClipRRect(
                             borderRadius: navRadius,
-                            // 墨水屏：BackdropFilter 毛玻璃会把底部栏变成一团灰，改实色。
-                            // 短剧 tab：背后是每帧变化的视频流，BackdropFilter 每帧都要
-                            // 重算模糊，GPU 一直满负荷；该 tab 下改用同色静态半透明底，
-                            // 外观几乎不变，省掉每帧重栅格化。切出短剧 tab 后恢复毛玻璃。
-                            child: eink
+                            // 实验版（用户 2026-12-14 18:28 令「底部导航栏
+                            // 全部使用透明玻璃」）：主/组内底栏、短剧全屏流、
+                            // OLED、墨水屏全走透明玻璃外壳，无实色例外。
+                            // 正式版口径不变：墨水屏实色；短剧 tab 背后是每帧
+                            // 变化的视频流，BackdropFilter 每帧重算模糊 GPU
+                            // 满负荷，改同色静态半透明底，切出后恢复毛玻璃。
+                            child: kHmysTest
+                                ? GroupedGlassNavShell(
+                                    borderRadius: navRadius,
+                                    bottomInset: restingBottomInset,
+                                    child: navBar,
+                                  )
+                                : eink
                                 ? Container(
                                     decoration: BoxDecoration(
                                       color: Colors.white,

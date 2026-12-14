@@ -171,6 +171,48 @@ void main() {
     expect(entries, [false, false, true]);
   });
 
+  testWidgets('底栏全部透明玻璃：毛玻璃模糊+高透渐变，中间圆钮半透无实色', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: const ColoredBox(color: Colors.purple),
+          bottomNavigationBar: GroupedGlassNavShell(
+            borderRadius: BorderRadius.circular(28),
+            child: GroupedBottomNavBar(
+              selectedId: 'home',
+              selectedColor: Colors.amber,
+              unselectedColor: Colors.white70,
+              indicatorColor: Colors.amber.withValues(alpha: 0.25),
+              onSelect: (_) {},
+            ),
+          ),
+        ),
+      ),
+    );
+    // 毛玻璃模糊在场。
+    expect(find.byType(BackdropFilter), findsOneWidget);
+    // 外壳填充高透渐变：每档 alpha 都不许接近实色。
+    final shell = tester.widget<Container>(
+      find.byKey(const Key('grouped_glass_nav_shell')),
+    );
+    final decoration = shell.decoration! as BoxDecoration;
+    final gradient = decoration.gradient! as LinearGradient;
+    for (final color in gradient.colors) {
+      expect(color.a, lessThanOrEqualTo(0.2));
+    }
+    expect(decoration.border, isNotNull);
+    // 中间圆钮半透玻璃，不是实色。
+    final center = tester.widget<Container>(
+      find.descendant(
+        of: find.byKey(const Key('grouped_nav_drama_center')),
+        matching: find.byType(Container),
+      ),
+    );
+    final centerDecoration = center.decoration! as BoxDecoration;
+    expect(centerDecoration.color!.a, lessThan(0.5));
+    expect(centerDecoration.border, isNotNull);
+  });
+
   testWidgets('中间短剧大播放按钮：88dp，暂停显三角播放显双杠，点按回调', (tester) async {
     var taps = 0;
     await tester.pumpWidget(
