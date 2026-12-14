@@ -6,8 +6,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:fqapp/models/homepage_page.dart';
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/pages/drama_page.dart';
+import 'package:fqapp/pages/home_page.dart';
 import 'package:fqapp/pages/home_provider.dart';
 import 'package:fqapp/services/drama_sites.dart';
+import 'package:fqapp/widgets/home/home_moyi_carousel.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -55,7 +57,7 @@ void main() {
             ),
           ),
         ],
-        child: const MaterialApp(
+        child: MaterialApp(
           home: DramaPage(hmysTestOverride: true, active: true),
         ),
       ),
@@ -80,4 +82,62 @@ void main() {
         .toList();
     expect(stripTexts, [for (final c in site.categories) c.displayName]);
   });
+
+  testWidgets('实验版首页顶部头像行整行删除', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          homeProvider.overrideWith(
+            () => HomeNotifier(
+              homepageLoader:
+                  ({int tabType = 2, int offset = 0, String? sessionId}) async =>
+                      const HomepagePage(
+                        items: <MediaItem>[],
+                        nextOffset: null,
+                        sessionId: null,
+                      ),
+              searchLoader: (query, {int page = 1}) async => const [],
+            ),
+          ),
+        ],
+        child: MaterialApp(
+          home: HomePage(hmysTestOverride: true, lockedZoneLabel: '推荐'),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const Key('home_brand_avatar')), findsNothing);
+    expect(find.byKey(const Key('home_brand_search')), findsNothing);
+    expect(find.byKey(const Key('home_brand_refresh')), findsNothing);
+    expect(find.byKey(const Key('home_brand_category')), findsNothing);
+  });
+
+  testWidgets('实验版首页大轮播卡宽占视口86%', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(400, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final item = MediaItem(
+      id: 'a',
+      title: '作品',
+      cover: '',
+      author: '',
+      badge: '',
+      ep: '',
+      kind: 'video',
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: MoyiHeroCarousel(items: [item], onOpen: _noop, large: true),
+        ),
+      ),
+    );
+    await tester.pump();
+    final card = tester.getRect(find.byKey(const ValueKey('moyi-hero-a')));
+    expect(card.width, greaterThan(400 * 0.8));
+    expect(card.height, greaterThan(170));
+  });
 }
+
+void _noop(MediaItem item) {}

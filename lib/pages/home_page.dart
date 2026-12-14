@@ -14,6 +14,7 @@ import '../hiker/hiker_sites.dart';
 import '../models/home_cell.dart';
 import '../models/media_item.dart';
 import '../services/api_client.dart';
+import '../services/app_variant.dart';
 import '../services/app_log.dart';
 import '../services/app_update.dart';
 import '../services/book_open_preferences.dart';
@@ -108,6 +109,7 @@ class HomePage extends ConsumerStatefulWidget {
     this.tabId,
     this.tabPickerIds = const [],
     this.onPickTab,
+    this.hmysTestOverride,
   });
 
   /// 鸿蒙影视实验版分区锁（用户 2026-12-14 定版）：底栏小说/影视/
@@ -124,6 +126,9 @@ class HomePage extends ConsumerStatefulWidget {
   final String? tabId;
   final List<String> tabPickerIds;
   final ValueChanged<String>? onPickTab;
+
+  /// 测试注入实验版判定（真机走编译期 kHmysTest）。
+  final bool? hmysTestOverride;
 
   final ChapterCache? cacheStore;
   final ReaderStore? readerStore;
@@ -1242,6 +1247,12 @@ class _HomePageState extends ConsumerState<HomePage> {
   /// 本地表驱动，与这里的下标一一对应。
   List<HomeCategory> _categoriesOf(HomeState state) => homeCategories;
 
+  /// 实验版首页不用顶部头像行（用户 2026-12-14 20:43 令整行删除）；
+  /// 各区锁区页的头像切站行保留，正式版零变化。
+  bool get _hideHeroRow =>
+      (widget.hmysTestOverride ?? kHmysTest) &&
+      widget.lockedZoneLabel == '推荐';
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(homeProvider);
@@ -1336,13 +1347,14 @@ class _HomePageState extends ConsumerState<HomePage> {
                             // 影视区固定区（2026-12-09 用户令）：分类胶囊行
                             // 及以上（品牌行/顶部分类/胶卷带/分类行）全部
                             // 固定，只有下方视频网格滚动。
-                            if (_isFilmTab(state))
-                              PinnedSliverHeader(
-                                extent: HomeHero.brandRowHeight,
-                                child: _heroChild(state.tabIndex),
-                              )
-                            else
-                              _heroSliver(state.tabIndex),
+                            if (!_hideHeroRow)
+                              if (_isFilmTab(state))
+                                PinnedSliverHeader(
+                                  extent: HomeHero.brandRowHeight,
+                                  child: _heroChild(state.tabIndex),
+                                )
+                              else
+                                _heroSliver(state.tabIndex),
                             // 锁区页不画顶部分区条：顶部只显本区
                             // 站点分类（下方各区分类条）。
                             if (widget.lockedZoneLabel == null)
@@ -1446,6 +1458,7 @@ class _HomePageState extends ConsumerState<HomePage> {
                             if (state.tabIndex == 0 && carouselItems.isNotEmpty)
                               SliverToBoxAdapter(
                                 child: MoyiHeroCarousel(
+                                  large: _hideHeroRow,
                                   items: carouselItems,
                                   onOpen: _openItem,
                                   // 成人电影同样自动预览（2026-12-09

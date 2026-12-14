@@ -120,6 +120,9 @@ class MoyiHeroCarousel extends StatefulWidget {
   final bool previewAllowed;
   final HeroPreviewPlayerFactory? playerFactory;
 
+  /// 大轮播（实验版首页）：卡宽占视口 86%，正式版默认 68% 不变。
+  final bool large;
+
   const MoyiHeroCarousel({
     super.key,
     required this.items,
@@ -127,6 +130,7 @@ class MoyiHeroCarousel extends StatefulWidget {
     this.resolvePreview,
     this.previewAllowed = true,
     this.playerFactory,
+    this.large = false,
   });
 
   @override
@@ -135,7 +139,9 @@ class MoyiHeroCarousel extends StatefulWidget {
 
 class _MoyiHeroCarouselState extends State<MoyiHeroCarousel>
     with WidgetsBindingObserver {
-  late final PageController _pages = PageController(viewportFraction: 0.68);
+  late final PageController _pages = PageController(
+    viewportFraction: widget.large ? 0.86 : 0.68,
+  );
   Timer? _timer;
   Timer? _settleTimer;
   Timer? _playTimer;
@@ -480,7 +486,8 @@ class _MoyiHeroCarouselState extends State<MoyiHeroCarousel>
               // 横向长方形 16:9（2026-12-09 用户令）：卡宽 = 视口宽×0.68，
               // 高按 16:9 反推另加上下内边距 16；标题小字压画面下沿，
               // 无面板无按钮（同日令删「马上看」）。
-              height: (width * 0.68 * 9 / 16 + 16).clamp(0.0, 340.0),
+              height: (width * (widget.large ? 0.86 : 0.68) * 9 / 16 + 16)
+                  .clamp(0.0, widget.large ? 420.0 : 340.0),
               child: PageView.builder(
                 controller: _pages,
                 itemCount: items.length,
@@ -548,7 +555,7 @@ class _MoyiHeroCarouselState extends State<MoyiHeroCarousel>
                           item: item,
                           cacheWidth:
                               (width *
-                                      0.68 *
+                                      (widget.large ? 0.86 : 0.68) *
                                       MediaQuery.devicePixelRatioOf(context))
                                   .ceil(),
                         ),
@@ -560,7 +567,7 @@ class _MoyiHeroCarouselState extends State<MoyiHeroCarousel>
                         fit: BoxFit.contain,
                         cacheWidth:
                             (width *
-                                    0.68 *
+                                    (widget.large ? 0.86 : 0.68) *
                                     MediaQuery.devicePixelRatioOf(context))
                                 .ceil(),
                       ),
