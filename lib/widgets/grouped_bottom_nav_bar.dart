@@ -231,52 +231,36 @@ class _GroupedBottomNavBarState extends State<GroupedBottomNavBar> {
     );
   }
 
-  /// 中间短剧全屏视频流：凸起圆钮 + 标签，直达 DramaPage。
+  /// 中间全屏视频流：圆圆的播放按钮（同全屏流中央大播放钮），
+  /// 不带「短剧」文字，直达 DramaPage。
   Widget _centerSlot() {
-    final selected = widget.selectedId == 'drama';
     return InkWell(
       key: const Key('grouped_nav_drama_center'),
       onTap: _selectCenterDrama,
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Transform.translate(
-            offset: const Offset(0, -6),
-            child: Container(
-              width: 46,
-              height: 46,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: widget.selectedColor,
-                boxShadow: [
-                  BoxShadow(
-                    color: widget.selectedColor.withValues(alpha: 0.45),
-                    blurRadius: 10,
-                    offset: const Offset(0, 3),
-                  ),
-                ],
-              ),
-              child: const Icon(
-                LucideIcons.clapperboard,
-                size: 23,
-                color: Colors.white,
-              ),
+      child: Center(
+        child: Transform.translate(
+          offset: const Offset(0, -6),
+          child: Container(
+            width: 52,
+            height: 52,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: widget.selectedColor,
+              boxShadow: [
+                BoxShadow(
+                  color: widget.selectedColor.withValues(alpha: 0.45),
+                  blurRadius: 10,
+                  offset: const Offset(0, 3),
+                ),
+              ],
+            ),
+            child: const Icon(
+              LucideIcons.play,
+              size: 26,
+              color: Colors.white,
             ),
           ),
-          Transform.translate(
-            offset: const Offset(0, -3),
-            child: Text(
-              '短剧',
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                color: selected
-                    ? widget.selectedColor
-                    : widget.unselectedColor,
-              ),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }

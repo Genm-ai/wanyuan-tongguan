@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/bottom_nav_prefs.dart';
 import 'package:fqapp/widgets/grouped_bottom_nav_bar.dart';
@@ -27,12 +28,22 @@ void main() {
     );
   }
 
-  testWidgets('主底栏五槽：首页多媒体短剧阅读我的，中间短剧直达停主底栏', (tester) async {
+  testWidgets('主底栏五槽：首页多媒体阅读我的，中间圆播放钮无短剧字直达停主底栏',
+      (tester) async {
     String? picked;
     await tester.pumpWidget(host(onPicked: (id) => picked = id));
-    for (final label in ['首页', '多媒体', '短剧', '阅读', '我的']) {
+    for (final label in ['首页', '多媒体', '阅读', '我的']) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
+    // 中间圆圆的播放按钮，没有「短剧」两个字。
+    expect(find.text('短剧'), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('grouped_nav_drama_center')),
+        matching: find.byIcon(LucideIcons.play),
+      ),
+      findsOneWidget,
+    );
     await tester.tap(find.byKey(const Key('grouped_nav_drama_center')));
     await tester.pumpAndSettle();
     expect(picked, 'drama');
