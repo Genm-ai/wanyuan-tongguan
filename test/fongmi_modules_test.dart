@@ -4,9 +4,11 @@ import 'package:fqapp/services/js_bridge.dart';
 import 'dart:typed_data';
 
 import 'package:fqapp/services/js_catvod_runtime.dart';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:fqapp/services/ocr_service.dart';
+import 'package:fqapp/services/bluray_iso.dart';
 import 'package:fqapp/services/voice_activity.dart';
 
 void main() {
@@ -124,6 +126,104 @@ void main() {
       expect(parsed?.sampleRate, 16000);
       expect(parsed?.pcm16.length, body.length);
       expect(VoiceActivityDetector.parseWavPcm16(Uint8List(10)), isNull);
+    });
+  });
+
+  group('蓝光 ISO', () {
+    // 造最小 ISO9660：根目录含 BDMV/STREAM/00001.M2TS;1 与 BDJO。
+    Uint8List record(int extent, int size, int flags, String name) {
+      final nameBytes = name.codeUnits;
+      final len = 33 + nameBytes.length + (nameBytes.length.isEven ? 1 : 0);
+      final b = Uint8List(len);
+      final d = ByteData.sublistView(b);
+      b[0] = len;
+      d.setUint32(2, extent, Endian.little);
+      d.setUint32(10, size, Endian.little);
+      b[25] = flags;
+      b[32] = nameBytes.length;
+      b.setRange(33, 33 + nameBytes.length, nameBytes);
+      return b;
+    }
+
+    Future<File> makeIso() async {
+      const sector = 2048;
+      final iso = Uint8List(sector * 28);
+      // PVD 扇区 16
+      final pvd = 16 * sector;
+      iso[pvd] = 1;
+      iso.setRange(pvd + 1, pvd + 6, 'CD001'.codeUnits);
+      // 根目录记录指向扇区 20
+      iso.setRange(pvd + 156, pvd + 156 + 34,
+          record(20, sector, 2, '\x00').sublist(0, 34));
+      // 根目录扇区 20: . .. BDMV
+      var off = 20 * sector;
+      for (final r in [
+        record(20, sector, 2, '\x00'),
+        record(20, sector, 2, '\x01'),
+        record(21, sector, 2, 'BDMV'),
+      ]) {
+        iso.setRange(off, off + r.length, r);
+        off += r.length;
+      }
+      // BDMV 扇区 21: STREAM BDJO
+      off = 21 * sector;
+      for (final r in [
+        record(21, sector, 2, '\x00'),
+        record(20, sector, 2, '\x01'),
+        record(22, sector, 2, 'STREAM'),
+        record(23, sector, 2, 'BDJO'),
+      ]) {
+        iso.setRange(off, off + r.length, r);
+        off += r.length;
+      }
+      // STREAM 扇区 22: 主片扇区 24 起 5000 字节
+      off = 22 * sector;
+      for (final r in [
+        record(22, sector, 2, '\x00'),
+        record(21, sector, 2, '\x01'),
+        record(24, 5000, 0, '00001.M2TS;1'),
+      ]) {
+        iso.setRange(off, off + r.length, r);
+        off += r.length;
+      }
+      // BDJO 扇区 23
+      off = 23 * sector;
+      for (final r in [
+        record(23, sector, 2, '\x00'),
+        record(21, sector, 2, '\x01'),
+        record(24, 10, 0, '00000.BDJO;1'),
+      ]) {
+        iso.setRange(off, off + r.length, r);
+        off += r.length;
+      }
+      for (var i = 0; i < 5000; i++) {
+        iso[24 * sector + i] = i % 251;
+      }
+      final file = File(
+        '${Directory.systemTemp.path}/bd_test_${DateTime.now().microsecondsSinceEpoch}.iso',
+      );
+await file.writeAsBytes(iso);
+      return file;
+    }
+
+    test('解析主片与 BD-J 检出，Range 代理可读', () async {
+      final file = await makeIso();
+      addTearDown(() => file.delete());
+      final info = await BlurayIso.inspect(file.path);
+      expect(info.hasBdJ, isTrue);
+      expect(info.mainFeature?.path, 'BDMV/STREAM/00001.M2TS');
+      expect(info.mainFeature?.size, 5000);
+      final url = await BlurayIso.mainFeaturePlayUrl(file.path);
+      HttpOverrides.global = null;
+      final client = HttpClient();
+      final req = await client.getUrl(Uri.parse(url));
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=100-199');
+      final resp = await req.close();
+      expect(resp.statusCode, 206);
+      final body = await resp.fold<List<int>>([], (a, b) => a..addAll(b));
+      expect(body.length, 100);
+      expect(body.first, 100 % 251);
+      client.close(force: true);
     });
   });
 }
