@@ -473,6 +473,15 @@ class SourceRegistry {
     _registerCustomSites();
   }
 
+  /// 备份恢复后重读 prefs 里的登记表（自定义站/墓碑/解锁位），
+  /// 再走完整 load 对账：恢复的插件与站点当场生效、不用重装，
+  /// 也不用重启。load 本身有 _loaded 守卫，这里先放开再调。
+  Future<void> reloadFromPrefs() async {
+    _loaded = false;
+    await load();
+    _registerCustomSites();
+  }
+
   /// 站点库对账的测试接缝：非 null 时 syncSqlSites 用注入值
   /// 代替 SiteLibraryService 单例（生产恒为 null）。
   List<SiteLibraryStation>? debugSqlStationsOverride;

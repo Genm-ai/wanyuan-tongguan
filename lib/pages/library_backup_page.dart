@@ -1,10 +1,14 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
+import 'package:share_plus/share_plus.dart' as share_plus;
 
 import '../models/library_backup.dart';
+import '../services/app_backup_service.dart';
+import '../services/file_text_picker.dart';
 import '../services/library_backup_service.dart';
 import '../widgets/series_detail/moyi_detail_theme.dart';
 import '../widgets/data_transfer_widgets.dart';
@@ -20,6 +24,10 @@ class LibraryBackupPage extends StatefulWidget {
 
 class _LibraryBackupPageState extends State<LibraryBackupPage> {
   final _service = LibraryBackupService();
+  final _appBackup = AppBackupService();
+  File? _lastFullBackup;
+  File? _restoreFile;
+  AppBackupManifest? _restoreManifest;
   LibraryBackup? _preview;
   String? _busy;
   String? _message;
@@ -121,6 +129,77 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
       '${backup.shelf.length} 条收藏、${backup.history.length} 条进度、'
       '${backup.episodeCount} 集已看标记';
 
+  // 一键全量备份：插件/站点/历史/收藏/设置/已装清单一个文件。
+  Future<void> _fullBackup() => _run('正在打包备份，插件多时请稍候…', () async {
+    final result = await _appBackup.createBackup();
+    if (!mounted) return;
+    setState(() {
+      _lastFullBackup = result.file;
+      _message =
+          '全量备份已保存（${result.sizeLabel}）：${result.file.path}\n'
+          '含 ${result.files} 个插件/站点文件、${result.hiveRecords} 条历史收藏、'
+          '${result.prefsKeys} 项设置与已装清单。\n'
+          '重装后在本页选这个文件一键恢复，不用重装插件。'
+          '鉴权绑定不在备份里，恢复也不会动本机鉴权。';
+    });
+  });
+
+  Future<void> _shareFullBackup() async {
+    final file = _lastFullBackup;
+    if (file == null) return;
+    await _run('正在打开系统分享…', () async {
+      final result = await share_plus.Share.shareXFiles(
+        [share_plus.XFile(file.path)],
+        subject: '万源同观全量备份',
+        text: '',
+      );
+      if (!mounted) return;
+      if (result.status == share_plus.ShareResultStatus.unavailable) {
+        setState(() {
+          _error = true;
+          _message = '系统分享调不起来，备份文件在：${file.path}，可用文件管理器发送。';
+        });
+      }
+    });
+  }
+
+  Future<void> _pickFullRestore() => _run('请选择全量备份文件，读取后会显示预览…', () async {
+    setState(() {
+      _restoreFile = null;
+      _restoreManifest = null;
+    });
+    final picked = await pickRawFiles(label: '全量备份文件');
+    if (!mounted) return;
+    if (picked.isEmpty) {
+      setState(() => _message = '已取消选择');
+      return;
+    }
+    final file = File(picked.first.path);
+    final manifest = await _appBackup.readManifest(file);
+    if (!mounted) return;
+    setState(() {
+      _restoreFile = file;
+      _restoreManifest = manifest;
+    });
+  });
+
+  Future<void> _fullRestore() async {
+    final file = _restoreFile;
+    if (file == null) return;
+    await _run('正在恢复插件、站点与数据，请稍候…', () async {
+      final result = await _appBackup.restoreBackup(file);
+      if (!mounted) return;
+      setState(() {
+        _restoreFile = null;
+        _restoreManifest = null;
+        _message =
+            '恢复完成：${result.files} 个插件/站点文件、'
+            '${result.hiveRecords} 条历史收藏、${result.prefsKeys} 项设置与已装清单已生效，'
+            '不用重装插件。\n本机鉴权绑定未被覆盖。';
+      });
+    }, restoring: true);
+  }
+
   @override
   Widget build(BuildContext context) {
     final preview = _preview;
@@ -142,10 +221,75 @@ class _LibraryBackupPageState extends State<LibraryBackupPage> {
                   children: [
                     const DataTransferHeader(
                       icon: LucideIcons.database,
-                      title: '书架随你走',
-                      subtitle: '备份本机收藏与进度，或从番茄带回书架。',
+                      title: '重装不用重装插件',
+                      subtitle: '一键备份插件、站点、历史、收藏与设置，恢复直接生效。',
                     ),
-                    const SettingsSectionHeader(title: '本机数据'),
+                    const SettingsSectionHeader(title: '一键全量备份'),
+                    SettingsGroupCard(
+                      children: [
+                        SettingsRow(
+                          icon: LucideIcons.package,
+                          iconTile: true,
+                          title: '一键备份全部',
+                          subtitle: '插件/站点/历史/收藏/设置/已装清单打包成一个文件，存到下载目录',
+                          enabled: enabled,
+                          onTap: enabled ? _fullBackup : null,
+                        ),
+                        if (_lastFullBackup != null)
+                          SettingsRow(
+                            icon: LucideIcons.share_2,
+                            iconTile: true,
+                            title: '分享备份文件',
+                            subtitle: _lastFullBackup!.path,
+                            enabled: enabled,
+                            onTap: enabled ? _shareFullBackup : null,
+                          ),
+                        SettingsRow(
+                          icon: LucideIcons.rotate_ccw,
+                          iconTile: true,
+                          title: '一键恢复全部',
+                          subtitle: _restoreManifest == null
+                              ? '选备份文件恢复，不用重装插件；不覆盖本机鉴权'
+                              : '重新选择其他备份文件',
+                          enabled: enabled,
+                          onTap: enabled ? _pickFullRestore : null,
+                        ),
+                      ],
+                    ),
+                    if (_restoreManifest case final manifest?) ...[
+                      const SettingsSectionHeader(title: '全量恢复预览'),
+                      SettingsGroupCard(
+                        showDividers: false,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.all(16),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '备份于 ${manifest.createdAt.toLocal().toString().split('.').first}：'
+                                  '${manifest.files} 个插件/站点文件、'
+                                  '${manifest.hiveRecords} 条历史收藏、'
+                                  '${manifest.prefsKeys} 项设置与已装清单。\n'
+                                  '恢复会覆盖同名插件、站点与设置；本机鉴权绑定不被覆盖。',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 13,
+                                    height: 1.6,
+                                  ),
+                                ),
+                                const SizedBox(height: 14),
+                                DataTransferAction(
+                                  label: '确认恢复全部',
+                                  onPressed: enabled ? _fullRestore : null,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                    const SettingsSectionHeader(title: '书架备份'),
                     SettingsGroupCard(
                       children: [
                         SettingsRow(

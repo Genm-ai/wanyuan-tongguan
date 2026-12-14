@@ -293,7 +293,7 @@ class SettingsPage extends StatelessWidget {
           SettingsItem(
             icon: LucideIcons.database,
             title: '备份与导入',
-            subtitle: '本机备份、恢复与番茄书架导入',
+            subtitle: '一键全量备份/恢复（插件站点不用重装）、书架导入',
             onTap: (context, setState) => Navigator.push(
               context,
               MaterialPageRoute(builder: (_) => const LibraryBackupPage()),
