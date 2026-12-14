@@ -10,7 +10,7 @@ import 'editable_bottom_nav_bar.dart';
 /// 2026-12-14 15:55 定版「进入那个页签底部导航栏要跟着变」）：
 /// 进多媒体底栏显 短剧/点播/演员库/网盘（直播随组尾），
 /// 进阅读显 小说/漫画/听书（书架随组尾）；组内点页签切页
-/// 底栏保持组内形态，点「返回选择页签」回主底栏（页面不动）。
+/// 底栏保持组内形态，点首槽返回按钮回主底栏（页面不动）。
 /// 页内返回选择页签面板选了组内页签，底栏同样跟随进组；
 /// 选首页/我的回主底栏。中间短剧是全屏视频流直达，停主底栏。
 /// 导航栏显示位置不变（用户补令）：恒在底部同一槽位同高度，
@@ -155,35 +155,38 @@ class _GroupedBottomNavBarState extends State<GroupedBottomNavBar> {
     );
   }
 
-  /// 组内底栏首槽：返回选择页签，回主底栏（当前页面不动）。
+  /// 组内底栏首槽：返回按钮图标（用户 2026-12-14 18:22 令
+  /// 「底部导航栏第一个返回选择页签改返回按钮图标」），
+  /// 点按回主底栏（当前页面不动），小字只留「返回」。
   Widget _returnSlot() {
     return InkWell(
       key: const Key('grouped_nav_return'),
       onTap: _backToMain,
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
-            child: Icon(
-              LucideIcons.layout_grid,
-              size: 22,
-              color: widget.unselectedColor,
+      child: Semantics(
+        button: true,
+        label: '返回选择页签',
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
+              child: Icon(
+                LucideIcons.arrow_left,
+                size: 22,
+                color: widget.unselectedColor,
+              ),
             ),
-          ),
-          const SizedBox(height: 2),
-          FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Text(
-              '返回选择页签',
+            const SizedBox(height: 2),
+            Text(
+              '返回',
               style: TextStyle(
                 fontSize: 11,
                 fontWeight: FontWeight.w500,
                 color: widget.unselectedColor,
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

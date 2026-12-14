@@ -49,7 +49,7 @@ void main() {
     expect(picked, 'drama');
     // 中间直达不停进多媒体组底栏，主底栏五槽不变。
     expect(find.text('多媒体'), findsOneWidget);
-    expect(find.text('返回选择页签'), findsNothing);
+    expect(find.text('返回'), findsNothing);
   });
 
   testWidgets('进多媒体底栏跟着变：短剧点播演员库网盘，组内切页保持，返回回主底栏',
@@ -62,11 +62,21 @@ void main() {
     await tester.tap(find.byKey(const Key('grouped_nav_group_media')));
     await tester.pumpAndSettle();
     expect(picked, 'drama');
-    for (final label in ['返回选择页签', '短剧', '点播', '演员库', '网盘']) {
+    for (final label in ['返回', '短剧', '点播', '演员库', '网盘']) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
     expect(find.text('多媒体'), findsNothing);
     expect(find.text('阅读'), findsNothing);
+    // 首槽是返回按钮图标（左箭头），不是宫格图标+长字。
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('grouped_nav_return')),
+        matching: find.byIcon(LucideIcons.arrow_left),
+      ),
+      findsOneWidget,
+    );
+    expect(find.byIcon(LucideIcons.layout_grid), findsNothing);
+    expect(find.text('返回选择页签'), findsNothing);
     // 导航栏显示位置不变：同槽位同高度，只是页签内容变。
     expect(
       tester.getTopLeft(find.byType(GroupedBottomNavBar)).dy,
@@ -77,7 +87,7 @@ void main() {
     await tester.tap(find.byKey(const Key('grouped_nav_cloud')));
     await tester.pumpAndSettle();
     expect(picked, 'cloud');
-    expect(find.text('返回选择页签'), findsOneWidget);
+    expect(find.text('返回'), findsOneWidget);
     expect(find.text('网盘'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('grouped_nav_return')));
@@ -97,13 +107,13 @@ void main() {
     await tester.tap(find.byKey(const Key('grouped_nav_group_reading')));
     await tester.pumpAndSettle();
     expect(picked, isNull);
-    for (final label in ['返回选择页签', '小说', '漫画', '听书']) {
+    for (final label in ['返回', '小说', '漫画', '听书']) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
     await tester.tap(find.byKey(const Key('grouped_nav_listen')));
     await tester.pumpAndSettle();
     expect(picked, 'listen');
-    expect(find.text('返回选择页签'), findsOneWidget);
+    expect(find.text('返回'), findsOneWidget);
   });
 
   testWidgets('外部切到组内页签底栏跟随进组，切首页回主底栏', (tester) async {
@@ -113,12 +123,12 @@ void main() {
     );
     key.currentState!.select('comic');
     await tester.pumpAndSettle();
-    expect(find.text('返回选择页签'), findsOneWidget);
+    expect(find.text('返回'), findsOneWidget);
     expect(find.text('漫画'), findsOneWidget);
     key.currentState!.select('home');
     await tester.pumpAndSettle();
     expect(find.text('多媒体'), findsOneWidget);
-    expect(find.text('返回选择页签'), findsNothing);
+    expect(find.text('返回'), findsNothing);
   });
 
   testWidgets('中间短剧大播放按钮：88dp，暂停显三角播放显双杠，点按回调', (tester) async {
