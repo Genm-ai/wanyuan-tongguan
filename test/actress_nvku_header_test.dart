@@ -188,6 +188,13 @@ void main() {
     final searchTop = tester.getTopLeft(search).dy;
     expect(searchTop, lessThan(24));
 
+    // ③ 演员库顶部没有黑底白字「返回选择页签」条（用户
+    // 2026-12-14 18:37 令「演员库有黑条也删，没有就不动」：
+    // 核查演员库从未挂过该条，页面不动，此断言锁住不回潮）。
+    expect(find.byKey(const Key('tab_picker_return')), findsNothing);
+    expect(find.text('返回选择页签'), findsNothing);
+    expect(find.textContaining('当前：'), findsNothing);
+
     // ② 背景：Scaffold 透明 + MoyiPageBackground 渐变层在场。
     final scaffold = tester.widget<Scaffold>(find.byType(Scaffold).first);
     expect(scaffold.backgroundColor, Colors.transparent);
