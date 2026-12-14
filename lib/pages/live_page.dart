@@ -1569,7 +1569,10 @@ class _LivePageState extends State<LivePage> {
               ),
             ),
             const SizedBox(width: 8),
-            // 切源钮：随瘦行做成 56 宽的小方钮（与行同高 80）。
+            // 切源钮：信息行右侧电视图标钮（线路列上方那个），
+            // 56 宽与行同高 80；图标下加「站点」两字
+            // （2026-12-14 用户补令：站点加在这个图标上，
+            // 不是悬浮 + 按钮）。
             SizedBox(
               width: 56,
               child: Material(
@@ -1579,11 +1582,25 @@ class _LivePageState extends State<LivePage> {
                   borderRadius: BorderRadius.circular(12),
                   side: BorderSide(color: moyiDarkCardBorder),
                 ),
-                child: IconButton(
+                child: InkWell(
                   key: const ValueKey('live-source-button'),
-                  tooltip: '切换直播源',
-                  onPressed: _pickSource,
-                  icon: const Icon(Icons.tv_rounded, color: Colors.white),
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: _pickSource,
+                  child: const Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(Icons.tv_rounded, color: Colors.white),
+                      SizedBox(height: 4),
+                      Text(
+                        '站点',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -1715,39 +1732,23 @@ class _LivePageState extends State<LivePage> {
     );
   }
 
-  /// 悬浮导入钮：药丸钮「+ 站点」（2026-12-14 用户令：换站点
-  /// 按钮加字、字叫「站点」），点开导入菜单（本地文件 / 远程
-  /// 链接）。底色 moyiPurple 在红色主题是黄色，图标与字走
-  /// onAccent 深色，黄底白字看不清（同批截图）。
+  /// 悬浮导入钮：纯「+」圆钮（2026-12-14 用户补令：「站点」
+  /// 两字加在线路上面电视图标钮上，这个 + 恢复纯 +），点开
+  /// 导入菜单（本地文件 / 远程链接）。底色 moyiPurple 在红色
+  /// 主题是黄色，图标走 onAccent 深色，黄底白图标看不清。
   Widget _importButton() {
     return Material(
       key: const ValueKey('live-import-add'),
       color: moyiPurple,
-      shape: const StadiumBorder(),
+      shape: const CircleBorder(),
       elevation: 4,
       child: InkWell(
-        customBorder: const StadiumBorder(),
+        customBorder: const CircleBorder(),
         onTap: () => unawaited(_showImportMenu()),
         child: SizedBox(
+          width: 48,
           height: 48,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.add, color: moyiOnAccentNow),
-                const SizedBox(width: 2),
-                Text(
-                  '站点',
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
-                    color: moyiOnAccentNow,
-                  ),
-                ),
-              ],
-            ),
-          ),
+          child: Icon(Icons.add, color: moyiOnAccentNow),
         ),
       ),
     );

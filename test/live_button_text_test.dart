@@ -9,9 +9,10 @@ import 'package:fqapp/services/live_sources.dart';
 import 'package:fqapp/services/platform_channel.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-// 2026-12-14 用户截图：红色主题直播页选中格黄底黄字看不见，
-// 换站点「+」按钮要加字、字叫「站点」。本测试在中国红主题下
-// 真渲染直播页，断言选中格字色为深色 onAccent、按钮带「站点」。
+// 2026-12-14 用户截图：红色主题直播页选中格黄底黄字看不见；
+// 「站点」两字加在线路上面电视图标钮上（信息行右侧），悬浮
+// + 恢复纯 +。本测试在中国红主题下真渲染直播页，断言选中格
+// 字色为深色 onAccent、电视图标钮带「站点」、+ 钮无字。
 void main() {
   late StreamController<dynamic> playerEvents;
   var nextPlayerId = 0;
@@ -104,16 +105,30 @@ void main() {
     final idleText = tester.widget<Text>(find.text('新闻频道'));
     expect(idleText.style?.color, palette.muted);
 
-    // 「+ 站点」药丸钮：字在、字色深色（黄底白字看不清）。
+    // 「站点」两字在信息行右侧电视图标钮上，图标与字都在。
+    final sourceButton = find.byKey(const ValueKey('live-source-button'));
+    expect(sourceButton, findsOneWidget);
+    expect(
+      find.descendant(of: sourceButton, matching: find.text('站点')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: sourceButton,
+        matching: find.byIcon(Icons.tv_rounded),
+      ),
+      findsOneWidget,
+    );
+    // 悬浮 + 恢复纯 +：只有图标、没有「站点」字。
     final addButton = find.byKey(const ValueKey('live-import-add'));
     expect(addButton, findsOneWidget);
-    final siteText = tester.widget<Text>(
-      find.descendant(of: addButton, matching: find.text('站点')),
-    );
-    expect(siteText.style?.color, palette.onAccent);
     expect(
       find.descendant(of: addButton, matching: find.byIcon(Icons.add)),
       findsOneWidget,
+    );
+    expect(
+      find.descendant(of: addButton, matching: find.text('站点')),
+      findsNothing,
     );
 
     await tester.pumpWidget(const SizedBox.shrink());

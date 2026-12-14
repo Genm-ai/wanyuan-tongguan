@@ -977,15 +977,16 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
       );
   }
 
-  /// 一键安装大按钮（2026-12-14 用户令：明显一点、图标大一点、
-  /// 写上一键安装）。
+  /// 一键安装按钮（2026-12-14 用户令：明显一点、写上一键安装；
+  /// 同日补令：太大了把「插件市场」标题挤没了，收小）。
   ///
-  /// 以前只是 Header 里一颗 15px 闪电小图标，没文字、用户认不出。
-  /// 现在：40 高大按钮、24px 闪电图标 +「一键安装」粗体字、粉底
-  /// 描边一眼能认；点一下直接在后台开装，按钮原地变成转圈 +
-  /// 「安装中 已装/总数」，不弹窗、不拦操作；装完才弹结果窗
-  /// （2026-12-08 口径不变）。
-  Widget _installAllButton() {
+  /// 以前只是 Header 里一颗 15px 闪电小图标，没文字、用户认不出；
+  /// 第一版改 40 高大按钮又把标题挤成「插…」。现在：32 高、
+  /// 18px 闪电图标 +「一键安装」粗体字、粉底描边仍一眼能认，
+  /// 宽度收住不挤标题；点一下直接在后台开装，按钮原地变成
+  /// 转圈 +「安装中 已装/总数」，不弹窗、不拦操作；装完才弹
+  /// 结果窗（2026-12-08 口径不变）。
+  Widget _installAllButton({bool compact = false}) {
     final busy = _bulkBusy;
     final disabled = _loading || _busyId.isNotEmpty || busy;
     return Tooltip(
@@ -995,8 +996,8 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
         borderRadius: BorderRadius.circular(12),
         onTap: disabled ? null : () => unawaited(_installAll()),
         child: Container(
-          height: 40,
-          padding: const EdgeInsets.symmetric(horizontal: 14),
+          height: compact ? 30 : 32,
+          padding: EdgeInsets.symmetric(horizontal: compact ? 5 : 8),
           decoration: BoxDecoration(
             color: busy
                 ? moyiInkNow.withValues(alpha: 0.08)
@@ -1014,27 +1015,27 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
             children: [
               if (busy)
                 SizedBox(
-                  width: 20,
-                  height: 20,
+                  width: compact ? 14 : 16,
+                  height: compact ? 14 : 16,
                   child: CircularProgressIndicator(
-                    strokeWidth: 2.2,
+                    strokeWidth: 2,
                     valueColor: AlwaysStoppedAnimation<Color>(moyiMutedNow),
                   ),
                 )
               else
                 Icon(
                   Icons.bolt,
-                  size: 24,
+                  size: compact ? 15 : 18,
                   color: disabled ? moyiMutedNow : moyiPink,
                 ),
-              const SizedBox(width: 6),
+              SizedBox(width: compact ? 3 : 4),
               Text(
                 busy ? '安装中 $_bulkDone/$_bulkTotal' : '一键安装',
                 key: busy
                     ? const Key('mine-market-install-all-progress')
                     : const Key('mine-market-install-all-label'),
                 style: TextStyle(
-                  fontSize: 15,
+                  fontSize: compact ? 11 : 13,
                   fontWeight: FontWeight.w700,
                   color: busy || disabled ? moyiMutedNow : moyiPink,
                 ),
@@ -1047,67 +1048,85 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
   }
 
   Widget _header(int installedCount) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 10, 6, 2),
-      child: Row(
-        children: [
-          Icon(Icons.extension_outlined, size: 18, color: moyiMutedNow),
-          const SizedBox(width: 8),
-          // 标题区可收缩：大字号 + 窄屏时不把右侧按钮挤出屏幕。
-          Expanded(
-            child: Row(
-              children: [
-                Flexible(
-                  child: Text(
-                    '插件市场',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
-                      color: moyiInkNow,
-                    ),
-                  ),
-                ),
+    // 窄屏紧凑档：卡片内宽 < 360 时收图标按钮与一键安装、
+    // 藏装饰图标，标题四字与「已装 N」都完整不截断
+    // （2026-12-14 用户截图：一键安装把标题挤成「插…」）。
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxWidth < 360;
+        final iconBtn = compact ? 24.0 : 28.0;
+        return Padding(
+          padding: EdgeInsets.fromLTRB(compact ? 6 : 10, 10, 0, 2),
+          child: Row(
+            children: [
+              if (!compact) ...[
+                Icon(Icons.extension_outlined, size: 16, color: moyiMutedNow),
                 const SizedBox(width: 6),
-                Flexible(
-                  child: Text(
-                    '已装 $installedCount',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 11, color: moyiMutedNow),
+              ],
+              // 「插件市场」四字固定占位不收缩不截断。
+              Text(
+                '插件市场',
+                key: const Key('mine-market-title'),
+                maxLines: 1,
+                softWrap: false,
+                style: TextStyle(
+                  fontSize: compact ? 14 : 15,
+                  fontWeight: FontWeight.w600,
+                  color: moyiInkNow,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '已装 $installedCount',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: compact ? 10 : 11,
+                    color: moyiMutedNow,
                   ),
                 ),
-              ],
-            ),
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                style: IconButton.styleFrom(
+                  minimumSize: Size(iconBtn, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                padding: EdgeInsets.zero,
+                tooltip: '搜插件',
+                onPressed: _openSearch,
+                icon: Icon(Icons.search, size: 18, color: moyiMutedNow),
+              ),
+              _installAllButton(compact: compact),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                style: IconButton.styleFrom(
+                  minimumSize: Size(iconBtn, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                padding: EdgeInsets.zero,
+                tooltip: '刷新市场',
+                onPressed: _loading
+                    ? null
+                    : () => unawaited(_load(refresh: true)),
+                icon: Icon(Icons.refresh, size: 18, color: moyiMutedNow),
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                style: IconButton.styleFrom(
+                  minimumSize: Size(iconBtn, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                padding: EdgeInsets.zero,
+                tooltip: '订阅导入插件',
+                onPressed: _installFromLink,
+                icon: Icon(Icons.add, size: 20, color: moyiMutedNow),
+              ),
+            ],
           ),
-          IconButton(
-            visualDensity: VisualDensity.compact,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-            padding: EdgeInsets.zero,
-            tooltip: '搜插件',
-            onPressed: _openSearch,
-            icon: Icon(Icons.search, size: 18, color: moyiMutedNow),
-          ),
-          _installAllButton(),
-          IconButton(
-            visualDensity: VisualDensity.compact,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-            padding: EdgeInsets.zero,
-            tooltip: '刷新市场',
-            onPressed: _loading ? null : () => unawaited(_load(refresh: true)),
-            icon: Icon(Icons.refresh, size: 18, color: moyiMutedNow),
-          ),
-          IconButton(
-            visualDensity: VisualDensity.compact,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-            padding: EdgeInsets.zero,
-            tooltip: '订阅导入插件',
-            onPressed: _installFromLink,
-            icon: Icon(Icons.add, size: 20, color: moyiMutedNow),
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 

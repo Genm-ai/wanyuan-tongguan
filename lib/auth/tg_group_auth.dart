@@ -443,11 +443,13 @@ class TgGroupAuth {
       if ((await deviceName()).isNotEmpty) 'device_name': await deviceName(),
     }, continueReasons: const {
       'invalid_reg',
+      'expired_reg',
       'quota_exceeded',
       'lookup_failed',
     });
     if (res == null ||
         res['reason'] == 'invalid_reg' ||
+        res['reason'] == 'expired_reg' ||
         res['reason'] == 'quota_exceeded' ||
         res['reason'] == 'lookup_failed') {
       // 第四路：公开仓哈希清单本地比对（壳不带令牌）。
@@ -459,15 +461,28 @@ class TgGroupAuth {
     }
     if (res['in_group'] == true) {
       final ok = await _applyUnlock(res);
-      return ok
-          ? (ok: true, message: '验证通过，内置源已解锁')
-          : (ok: false, message: '凭证校验失败，重新要一个注册 ID 再试');
+      if (ok) return (ok: true, message: '验证通过，内置源已解锁');
+      // 服务端已认码放行、壳验凭证不过：明示哪一项不过
+      // （2026-12-14 群反馈「机器人发的码软件说凭证校验失败」，
+      // 只报这一句用户无从下手）。签名不过多为老版本壳不认
+      // 新签发钥，装最新版即可，码不用重领（同设备幂等补发）。
+      return (
+        ok: false,
+        message: switch (_lastUnlockFailReason) {
+          'bad_signature' =>
+            '软件版本太旧，验不了新凭证：装最新版后填同一个注册 ID 即可（不用重新要码）',
+          'expired' => '凭证已过期（或手机时间不对）：校准手机时间后填同一个注册 ID 重试',
+          'device_mismatch' => '凭证绑的不是这台设备：私聊机器人重新要一个注册 ID',
+          'key_mismatch' => '服务器下发密钥对不上：稍后填同一个注册 ID 重试，仍失败私聊机器人',
+          _ => '服务器回包不完整：稍后填同一个注册 ID 重试',
+        },
+      );
     }
     return switch (res['reason']) {
       'bad_format' => (ok: false, message: '注册 ID 格式不对（10 位字母数字），重新复制机器人发的 ID'),
       'invalid_reg' => (ok: false, message: '注册 ID 不存在（可能已被新码顶掉），私聊机器人重新要一个'),
       'used_reg' => (ok: false, message: '这个注册 ID 已被使用，私聊机器人重新要一个（换设备走换设备重新绑定）'),
-      'expired_reg' => (ok: false, message: '注册 ID 已过期（10 分钟有效），私聊机器人重新要一个'),
+      'expired_reg' => (ok: false, message: '注册 ID 已过期（24 小时有效），私聊机器人重新要一个'),
       'not_member' => (ok: false, message: '不在鸿蒙群内，进鸿蒙群后再重新要注册 ID（无需关注频道）'),
       'lookup_failed' => (ok: false, message: '服务器查不到在群状态，稍后重试'),
       'quota_exceeded' => (ok: false, message: '服务器今日额度满了，明早 8 点恢复后再验证（已绑定的不受影响）'),
@@ -668,6 +683,10 @@ class TgGroupAuth {
 
   /// 凭证全校验：签名 + 未过期 + 绑本设备 + 密钥指纹对得上。
   /// 任一不过 = 无有效凭证（2 分钟退出门按此判定）。
+  /// 最近一次 _applyUnlock 失败原因（bad_signature/expired/
+  /// device_mismatch/key_mismatch/malformed），供明示文案。
+  String? _lastUnlockFailReason;
+
   Map<String, dynamic>? _validateCredential(
     String credential,
     Uint8List sourceKey,
@@ -679,11 +698,24 @@ class TgGroupAuth {
         ? verifyCredential(credential, override)
         : verifyCredential(credential, kTgAuthPublicKeyJwkV2) ??
             verifyCredential(credential, kTgAuthPublicKeyJwk);
-    if (payload == null) return null;
+    if (payload == null) {
+      _lastUnlockFailReason = 'bad_signature';
+      return null;
+    }
     final exp = (payload['exp'] as num?)?.toInt() ?? 0;
-    if (DateTime.now().millisecondsSinceEpoch ~/ 1000 > exp) return null;
-    if (payload['device_id'] != deviceId) return null;
-    if (payload['key_fp'] != keyFingerprint(sourceKey)) return null;
+    if (DateTime.now().millisecondsSinceEpoch ~/ 1000 > exp) {
+      _lastUnlockFailReason = 'expired';
+      return null;
+    }
+    if (payload['device_id'] != deviceId) {
+      _lastUnlockFailReason = 'device_mismatch';
+      return null;
+    }
+    if (payload['key_fp'] != keyFingerprint(sourceKey)) {
+      _lastUnlockFailReason = 'key_mismatch';
+      return null;
+    }
+    _lastUnlockFailReason = null;
     return payload;
   }
 
@@ -755,14 +787,21 @@ class TgGroupAuth {
   Future<bool> _applyUnlock(Map<String, dynamic> res) async {
     final cred = res['credential'];
     final keyB64 = res['source_key'];
-    if (cred is! String || keyB64 is! String) return false;
+    if (cred is! String || keyB64 is! String) {
+      _lastUnlockFailReason = 'malformed';
+      return false;
+    }
     Uint8List key;
     try {
       key = base64Decode(keyB64);
     } catch (_) {
+      _lastUnlockFailReason = 'malformed';
       return false;
     }
-    if (key.length != 32) return false;
+    if (key.length != 32) {
+      _lastUnlockFailReason = 'malformed';
+      return false;
+    }
     final payload = _validateCredential(cred, key, await deviceId());
     if (payload == null) return false;
     _tgId = '${res['tg_id'] ?? payload['tg_id'] ?? ''}';

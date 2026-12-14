@@ -163,6 +163,29 @@ void main() {
     expect(auth.sourceKey, signer.sourceKey);
   });
 
+  test('机器人发的码凭证验不过：明示原因不只报校验失败', () async {
+    final device = await auth.deviceId();
+    // 签名不过（老版本壳不认新签发钥的等价场景）：篡改凭证。
+    auth.debugPostOverride = (path, body) async {
+      final res = signer.unlockResponse(device);
+      res['credential'] = '${res['credential']}x';
+      return res;
+    };
+    final badSig = await auth.claimRegId('ABCDEFGHJK');
+    expect(badSig.ok, isFalse);
+    expect(badSig.message, contains('装最新版'));
+    expect(badSig.message, contains('不用重新要码'));
+    // 过期码：明示 24 小时有效、重新要码。
+    auth.debugPostOverride = (path, body) async => {
+      'in_group': false,
+      'reason': 'expired_reg',
+    };
+    final expired = await auth.claimRegId('ABCDEFGHJK');
+    expect(expired.ok, isFalse);
+    expect(expired.message, contains('已过期'));
+    expect(expired.message, contains('24 小时'));
+  });
+
   test('覆盖安装同样鉴权：旧版数据保留、无鉴权凭证 → 未绑定验证页', () async {
     // 覆盖装保留 SharedPreferences 旧数据，但 12.95 没有 TG
     // 鉴权凭证键——不因覆盖装跳过，首启必走验证。
@@ -382,9 +405,7 @@ void main() {
           : {'in_group': false, 'reason': 'unbound'};
     };
     auth.state.value = TgAuthState.unbound;
-    await tester.pumpWidget(
-      const MaterialApp(home: TgGroupAuthPage()),
-    );
+    await tester.pumpWidget(const MaterialApp(home: TgGroupAuthPage()));
     expect(find.text('还没绑定，内置源已锁定'), findsOneWidget);
     bound = true; // 用户去面板绑好回来，不点任何按钮。
     await tester.pump(const Duration(seconds: 6));
@@ -393,7 +414,6 @@ void main() {
     expect(auth.state.value, TgAuthState.unlocked);
     await tester.pumpWidget(const SizedBox.shrink());
   });
-
 
   test('今日签到门：未签到盖页，签完轮询自动放行，已签到不提示', () async {
     final device = await auth.deviceId();
@@ -417,14 +437,16 @@ void main() {
   test('签到门不锁死：字段缺失/连不上不盖页，本机已签过不重复盖', () async {
     final device = await auth.deviceId();
     // 旧服务端回执无 checkin 字段：不盖页。
-    auth.debugPostOverride =
-        (path, body) async => signer.unlockResponse(device);
+    auth.debugPostOverride = (path, body) async =>
+        signer.unlockResponse(device);
     await auth.checkNow();
     expect(auth.checkinGate.value, isFalse);
     // 本机今天已确认签过，服务端抖动回未签到也不重复盖。
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
-        'tg_auth_checkin_signed_day_v1', TgGroupAuth.checkinToday());
+      'tg_auth_checkin_signed_day_v1',
+      TgGroupAuth.checkinToday(),
+    );
     auth.debugPostOverride = (path, body) async => {
       ...signer.unlockResponse(device),
       'checkin': {'signed_today': false},
@@ -468,7 +490,6 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-
   test('放行路线状态：服务端绑定显 server 路线与凭证有效期', () async {
     final device = await auth.deviceId();
     auth.debugPostOverride = (path, body) async => {
@@ -506,8 +527,14 @@ void main() {
 void updatePromptTests() {
   test('新版提示：tag 比本机新才提示，解析不出不提示', () {
     expect(TgGroupAuth.authTagNewerThan('2026.12.121', 'v2026.12.122'), isTrue);
-    expect(TgGroupAuth.authTagNewerThan('2026.12.121', 'v2026.12.121'), isFalse);
-    expect(TgGroupAuth.authTagNewerThan('2026.12.121', 'v2026.12.120'), isFalse);
+    expect(
+      TgGroupAuth.authTagNewerThan('2026.12.121', 'v2026.12.121'),
+      isFalse,
+    );
+    expect(
+      TgGroupAuth.authTagNewerThan('2026.12.121', 'v2026.12.120'),
+      isFalse,
+    );
     expect(TgGroupAuth.authTagNewerThan('2026.12.121', null), isFalse);
     expect(TgGroupAuth.authTagNewerThan('0.0.0', 'v2026.12.122'), isTrue);
   });
