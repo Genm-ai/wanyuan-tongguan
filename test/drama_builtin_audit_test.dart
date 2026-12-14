@@ -31,15 +31,15 @@ class _FakeClient extends DramaSiteContentClient {
 }
 
 void main() {
-  test('内置短剧清单完整：68 站无重 id、分类非空、短剧区 28 成人短剧 40', () {
+  test('内置短剧清单完整：53 站无重 id、分类非空、短剧区 26 成人短剧 27', () {
     final raw =
         jsonDecode(File('assets/builtin_sites/modules.json').readAsStringSync())
             as Map<String, dynamic>;
     final sites = (raw['sites'] as List).cast<Map<String, dynamic>>();
-    expect(sites.length, 68);
-    expect(sites.map((s) => s['id']).toSet().length, 68);
-    expect(sites.where((s) => s['zone'] == 'short').length, 28);
-    expect(sites.where((s) => s['zone'] == 'drama').length, 40);
+    expect(sites.length, 53);
+    expect(sites.map((s) => s['id']).toSet().length, 53);
+    expect(sites.where((s) => s['zone'] == 'short').length, 26);
+    expect(sites.where((s) => s['zone'] == 'drama').length, 27);
     for (final site in sites) {
       final cats = (site['categories'] as List?) ?? const [];
       expect(cats, isNotEmpty, reason: '${site['id']} 分类为空');

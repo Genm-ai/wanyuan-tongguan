@@ -21,10 +21,10 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('资产直读组表', () {
-    test('真 roster 资产解析出 638 站，jar 行资产/类名推导正确', () {
+    test('真 roster 资产解析出 613 站，jar 行资产/类名推导正确', () {
       final text = File('assets/site_library/roster.json').readAsStringSync();
       final stations = parseBundledRosterStations(text);
-      expect(stations.length, 638);
+      expect(stations.length, 613);
       final mjv = stations.firstWhere((s) => s.canonId == 'mjv011');
       expect(mjv.siteId, 'jar:zakatv:ZakaMjv011');
       expect(mjv.jarAssetId, 'zakatv');

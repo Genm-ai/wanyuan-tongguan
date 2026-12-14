@@ -59,8 +59,8 @@ Future<void> _seedRegistry() async {
   SharedPreferences.setMockInitialValues({
     'juhe_sql_builtin_migration_v1': true,
     'juhe_custom_sources': jsonEncode([
-      _seed('ai2026', '🔞2026短剧AI'),
-      _seed('ai4k', '🔞4K.AI短剧'),
+      _seed('shaofu', '🔞少妇·短剧AV'),
+      _seed('uudj', '🔞UU短剧'),
       _seed('aidj', '🔞AI短剧AV'),
       _seed('aiduanju', '🔞AI短剧网'),
       _seed('aimove', '🔞新黄果短剧'),
@@ -105,8 +105,8 @@ void main() {
     );
     final ids = [for (final site in sites) site.id];
     for (final bare in [
-      'ai2026',
-      'ai4k',
+      'shaofu',
+      'uudj',
       'aidj',
       'aiduanju',
       'aimove',
@@ -136,7 +136,7 @@ void main() {
   test('短剧区裸站都有客户端：hddj 走 jar、种子站走 py、hgdj 走核心', () {
     final registry = SourceRegistry.instance;
     expect(registry.hasDramaContentClient('hddj'), isTrue);
-    expect(registry.hasDramaContentClient('ai2026'), isTrue);
+    expect(registry.hasDramaContentClient('shaofu'), isTrue);
     expect(registry.hasDramaContentClient('aihi'), isTrue);
     expect(registry.hasDramaContentClient('aipornx'), isTrue);
     expect(registry.hasDramaContentClient('hgdj'), isTrue);
@@ -145,13 +145,13 @@ void main() {
       registry.backingEntryForDramaSite('hddj')?.id,
       'jar:zakatv:ZakaHddj',
     );
-    expect(registry.backingEntryForDramaSite('ai2026')?.id, 'seed_ai2026');
+    expect(registry.backingEntryForDramaSite('shaofu')?.id, 'seed_shaofu');
     expect(registry.backingEntryForDramaSite('no_such_station_xyz'), isNull);
   });
 
   test('clientFor：种子短剧站裸 id 能取到 py 客户端', () async {
     final registry = SourceRegistry.instance;
-    expect(await registry.clientFor('ai2026'), isNotNull);
+    expect(await registry.clientFor('shaofu'), isNotNull);
     expect(await registry.clientFor('aihi'), isNotNull);
     expect(await registry.clientFor('aipornx'), isNotNull);
     expect(await registry.clientFor('no_such_station_xyz'), isNull);
@@ -232,8 +232,8 @@ void main() {
     final unified = unifiedVideoZoneSites(entries);
     final ids = {for (final site in unified) site.id};
     for (final shortDrama in [
-      'seed_ai2026',
-      'seed_ai4k',
+      'seed_shaofu',
+      'seed_uudj',
       'seed_aidj',
       'seed_aiduanju',
       'seed_aimove',

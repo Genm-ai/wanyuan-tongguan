@@ -137,8 +137,6 @@ const shortDramaSiteIds = <String>{
   'xandaskday',
   'youguo',
   'manman',
-  'luguo',
-  'liuguo',
   'liguo',
   'ningguo',
 };

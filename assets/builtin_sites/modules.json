@@ -98,52 +98,8 @@
       "zone": "drama"
     },
     {
-      "id": "mianfeiai",
-      "name": "🔞免费AI短剧",
-      "categories": [
-        {
-          "id": "all",
-          "name": "全部"
-        }
-      ],
-      "zone": "drama"
-    },
-    {
-      "id": "ai2026",
-      "name": "🔞2026短剧AI",
-      "categories": [
-        {
-          "id": "all",
-          "name": "全部"
-        }
-      ],
-      "zone": "drama"
-    },
-    {
       "id": "dj91",
       "name": "🔞91短剧",
-      "categories": [
-        {
-          "id": "all",
-          "name": "全部"
-        }
-      ],
-      "zone": "drama"
-    },
-    {
-      "id": "taose",
-      "name": "🔞AI成人短剧1",
-      "categories": [
-        {
-          "id": "all",
-          "name": "全部"
-        }
-      ],
-      "zone": "drama"
-    },
-    {
-      "id": "hongyan",
-      "name": "🔞红颜AI短剧",
       "categories": [
         {
           "id": "all",
@@ -175,63 +131,8 @@
       "zone": "drama"
     },
     {
-      "id": "dj69",
-      "name": "🔞69短剧",
-      "categories": [
-        {
-          "id": "all",
-          "name": "全部"
-        }
-      ],
-      "zone": "drama"
-    },
-    {
-      "id": "luoliai",
-      "name": "🔞萝莉AI短剧",
-      "categories": [
-        {
-          "id": "all",
-          "name": "全部"
-        }
-      ],
-      "zone": "drama"
-    },
-    {
       "id": "shaofu",
       "name": "🔞少妇·短剧AV",
-      "categories": [
-        {
-          "id": "all",
-          "name": "全部"
-        }
-      ],
-      "zone": "drama"
-    },
-    {
-      "id": "hgai",
-      "name": "🔞黄瓜AI短剧",
-      "categories": [
-        {
-          "id": "all",
-          "name": "全部"
-        }
-      ],
-      "zone": "drama"
-    },
-    {
-      "id": "danai",
-      "name": "🔞大奶Ai短剧",
-      "categories": [
-        {
-          "id": "all",
-          "name": "全部"
-        }
-      ],
-      "zone": "drama"
-    },
-    {
-      "id": "hduanju",
-      "name": "🔞H-短剧",
       "categories": [
         {
           "id": "all",
@@ -254,17 +155,6 @@
     {
       "id": "zwdj",
       "name": "🔞中文短剧网",
-      "categories": [
-        {
-          "id": "all",
-          "name": "全部"
-        }
-      ],
-      "zone": "drama"
-    },
-    {
-      "id": "heitaoduanju",
-      "name": "🔞黑桃短剧",
       "categories": [
         {
           "id": "all",
@@ -298,39 +188,6 @@
     {
       "id": "xianxia",
       "name": "🔞仙侠AI短剧",
-      "categories": [
-        {
-          "id": "all",
-          "name": "全部"
-        }
-      ],
-      "zone": "drama"
-    },
-    {
-      "id": "ai4k",
-      "name": "🔞4K.AI短剧",
-      "categories": [
-        {
-          "id": "all",
-          "name": "全部"
-        }
-      ],
-      "zone": "drama"
-    },
-    {
-      "id": "djwo",
-      "name": "🔞短剧窝",
-      "categories": [
-        {
-          "id": "all",
-          "name": "全部"
-        }
-      ],
-      "zone": "drama"
-    },
-    {
-      "id": "huangduanju",
-      "name": "🔞黄.短剧",
       "categories": [
         {
           "id": "all",
@@ -853,28 +710,6 @@
     {
       "id": "manman",
       "name": "🔞漫果",
-      "categories": [
-        {
-          "id": "all",
-          "name": "全部"
-        }
-      ],
-      "zone": "short"
-    },
-    {
-      "id": "luguo",
-      "name": "🔞露果",
-      "categories": [
-        {
-          "id": "all",
-          "name": "全部"
-        }
-      ],
-      "zone": "short"
-    },
-    {
-      "id": "liuguo",
-      "name": "🔞榴果",
       "categories": [
         {
           "id": "all",

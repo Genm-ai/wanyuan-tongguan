@@ -66,24 +66,6 @@
    "kind": "pyImport"
   },
   {
-   "id": "ai2026",
-   "siteId": "seed_ai2026",
-   "name": "🔞2026短剧AI",
-   "zone": "video",
-   "adult": true,
-   "sort": 7,
-   "kind": "pyImport"
-  },
-  {
-   "id": "ai4k",
-   "siteId": "seed_ai4k",
-   "name": "🔞4K.AI短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 8,
-   "kind": "pyImport"
-  },
-  {
    "id": "aidj",
    "siteId": "seed_aidj",
    "name": "🔞AI短剧AV",
@@ -219,15 +201,6 @@
    "kind": "pyImport"
   },
   {
-   "id": "danai",
-   "siteId": "seed_danai",
-   "name": "🔞大奶Ai短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 24,
-   "kind": "pyImport"
-  },
-  {
    "id": "ddys",
    "siteId": "seed_ddys",
    "name": "低端影视",
@@ -246,30 +219,12 @@
    "kind": "pyImport"
   },
   {
-   "id": "dj69",
-   "siteId": "seed_dj69",
-   "name": "🔞69短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 27,
-   "kind": "pyImport"
-  },
-  {
    "id": "dj91",
    "siteId": "seed_dj91",
    "name": "🔞91短剧",
    "zone": "video",
    "adult": true,
    "sort": 28,
-   "kind": "pyImport"
-  },
-  {
-   "id": "djwo",
-   "siteId": "seed_djwo",
-   "name": "🔞短剧窝",
-   "zone": "video",
-   "adult": true,
-   "sort": 29,
    "kind": "pyImport"
   },
   {
@@ -309,24 +264,6 @@
    "kind": "pyImport"
   },
   {
-   "id": "hduanju",
-   "siteId": "seed_hduanju",
-   "name": "🔞H-短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 34,
-   "kind": "pyImport"
-  },
-  {
-   "id": "heitaoduanju",
-   "siteId": "seed_heitaoduanju",
-   "name": "🔞黑桃短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 35,
-   "kind": "pyImport"
-  },
-  {
    "id": "henhenlu",
    "siteId": "seed_henhenlu",
    "name": "🔞狠狠撸",
@@ -342,15 +279,6 @@
    "zone": "video",
    "adult": true,
    "sort": 37,
-   "kind": "pyImport"
-  },
-  {
-   "id": "hgai",
-   "siteId": "seed_hgai",
-   "name": "🔞黄瓜AI短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 38,
    "kind": "pyImport"
   },
   {
@@ -399,30 +327,12 @@
    "kind": "pyImport"
   },
   {
-   "id": "hongyan",
-   "siteId": "seed_hongyan",
-   "name": "🔞红颜AI短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 44,
-   "kind": "pyImport"
-  },
-  {
    "id": "huai",
    "siteId": "seed_huai",
    "name": "🔞欢爱",
    "zone": "video",
    "adult": true,
    "sort": 45,
-   "kind": "pyImport"
-  },
-  {
-   "id": "huangduanju",
-   "siteId": "seed_huangduanju",
-   "name": "🔞黄.短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 46,
    "kind": "pyImport"
   },
   {
@@ -606,15 +516,6 @@
    "kind": "pyImport"
   },
   {
-   "id": "luoliai",
-   "siteId": "seed_luoliai",
-   "name": "🔞萝莉AI短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 67,
-   "kind": "pyImport"
-  },
-  {
    "id": "madao",
    "siteId": "seed_madao",
    "name": "🔞麻豆傳媒",
@@ -630,15 +531,6 @@
    "zone": "video",
    "adult": true,
    "sort": 69,
-   "kind": "pyImport"
-  },
-  {
-   "id": "mianfeiai",
-   "siteId": "seed_mianfeiai",
-   "name": "🔞免费AI短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 70,
    "kind": "pyImport"
   },
   {
@@ -828,15 +720,6 @@
    "zone": "video",
    "adult": true,
    "sort": 91,
-   "kind": "pyImport"
-  },
-  {
-   "id": "taose",
-   "siteId": "seed_taose",
-   "name": "🔞AI成人短剧1",
-   "zone": "video",
-   "adult": true,
-   "sort": 92,
    "kind": "pyImport"
   },
   {
@@ -1881,24 +1764,6 @@
    "zone": "video",
    "adult": true,
    "sort": 208,
-   "kind": "pyImport"
-  },
-  {
-   "id": "luguo",
-   "siteId": "seed_luguo",
-   "name": "🔞露果",
-   "zone": "video",
-   "adult": true,
-   "sort": 209,
-   "kind": "pyImport"
-  },
-  {
-   "id": "liuguo",
-   "siteId": "seed_liuguo",
-   "name": "🔞榴果",
-   "zone": "video",
-   "adult": true,
-   "sort": 210,
    "kind": "pyImport"
   },
   {
@@ -4170,30 +4035,12 @@
    "kind": "jarImport"
   },
   {
-   "id": "dj69",
-   "siteId": "jar:zakatv:ZakaDj69",
-   "name": "🔞69短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 464,
-   "kind": "jarImport"
-  },
-  {
    "id": "dj91",
    "siteId": "jar:zakatv:ZakaDj91",
    "name": "🔞91短剧",
    "zone": "video",
    "adult": true,
    "sort": 465,
-   "kind": "jarImport"
-  },
-  {
-   "id": "djwo",
-   "siteId": "jar:zakatv:ZakaDjwo",
-   "name": "🔞短剧窝",
-   "zone": "video",
-   "adult": true,
-   "sort": 466,
    "kind": "jarImport"
   },
   {
@@ -4233,24 +4080,6 @@
    "kind": "jarImport"
   },
   {
-   "id": "hduanju",
-   "siteId": "jar:zakatv:ZakaHduanju",
-   "name": "🔞H-短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 471,
-   "kind": "jarImport"
-  },
-  {
-   "id": "heitaoduanju",
-   "siteId": "jar:zakatv:ZakaHeitaoduanju",
-   "name": "🔞黑桃短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 472,
-   "kind": "jarImport"
-  },
-  {
    "id": "henhenlu",
    "siteId": "jar:zakatv:ZakaHenhenlu",
    "name": "🔞狠狠撸",
@@ -4266,15 +4095,6 @@
    "zone": "video",
    "adult": true,
    "sort": 474,
-   "kind": "jarImport"
-  },
-  {
-   "id": "hgai",
-   "siteId": "jar:zakatv:ZakaHgai",
-   "name": "🔞黄瓜AI短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 475,
    "kind": "jarImport"
   },
   {
@@ -4323,30 +4143,12 @@
    "kind": "jarImport"
   },
   {
-   "id": "hongyan",
-   "siteId": "jar:zakatv:ZakaHongyan",
-   "name": "🔞红颜AI短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 481,
-   "kind": "jarImport"
-  },
-  {
    "id": "huai",
    "siteId": "jar:zakatv:ZakaHuai",
    "name": "🔞欢爱",
    "zone": "video",
    "adult": true,
    "sort": 482,
-   "kind": "jarImport"
-  },
-  {
-   "id": "huangduanju",
-   "siteId": "jar:zakatv:ZakaHuangduanju",
-   "name": "🔞黄.短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 483,
    "kind": "jarImport"
   },
   {
@@ -4539,15 +4341,6 @@
    "kind": "jarImport"
   },
   {
-   "id": "luoliai",
-   "siteId": "jar:zakatv:ZakaLuoliai",
-   "name": "🔞萝莉AI短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 505,
-   "kind": "jarImport"
-  },
-  {
    "id": "madao",
    "siteId": "jar:zakatv:ZakaMadao",
    "name": "🔞麻豆傳媒",
@@ -4563,15 +4356,6 @@
    "zone": "video",
    "adult": true,
    "sort": 507,
-   "kind": "jarImport"
-  },
-  {
-   "id": "mianfeiai",
-   "siteId": "jar:zakatv:ZakaMianfeiai",
-   "name": "🔞免费AI短剧",
-   "zone": "video",
-   "adult": true,
-   "sort": 508,
    "kind": "jarImport"
   },
   {
@@ -4770,15 +4554,6 @@
    "zone": "video",
    "adult": true,
    "sort": 530,
-   "kind": "jarImport"
-  },
-  {
-   "id": "taose",
-   "siteId": "jar:zakatv:ZakaTaose",
-   "name": "🔞AI成人短剧1",
-   "zone": "video",
-   "adult": true,
-   "sort": 531,
    "kind": "jarImport"
   },
   {
