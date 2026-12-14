@@ -39,9 +39,7 @@ void main() {
     expect(moyiTitleStyle.fontSize, 10);
   });
 
-  testWidgets('12.89 顶栏刮削钮：静止显入口，刮削中显百分比，点击看进度', (
-    tester,
-  ) async {
+  testWidgets('12.89 顶栏刮削钮：静止显入口，刮削中显百分比，点击看进度', (tester) async {
     PanScrapeAutoBootstrap.resetForTest();
     await tester.pumpWidget(
       const MaterialApp(
@@ -67,12 +65,61 @@ void main() {
     expect(find.text('50'), findsOneWidget);
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
 
-    await tester.tap(
-      find.byKey(const Key('home_brand_scrape_progress')),
-    );
-    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('home_brand_scrape_progress')));
+    // 圆圈不定值旋转永不静止，pumpAndSettle 必超时，固定泵帧。
+    await tester.pump(const Duration(milliseconds: 400));
     expect(find.text('刮削进度'), findsOneWidget);
     expect(find.textContaining('已刮 5 / 10'), findsOneWidget);
+    PanScrapeAutoBootstrap.resetForTest();
+  });
+
+  testWidgets('网盘页刮削圆圈：刮削时旋转显示，停了消失', (tester) async {
+    PanScrapeAutoBootstrap.resetForTest();
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: Center(child: HomeScrapeProgressButton(onlyWhenActive: true)),
+        ),
+      ),
+    );
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.byKey(const Key('home_brand_scrape_progress')), findsNothing);
+
+    PanScrapeAutoBootstrap.progressListenable.value =
+        const PanScrapeProgressSnapshot({
+          'pan115': PanScrapeProviderProgress(
+            providerId: 'pan115',
+            discovering: false,
+            discoveryCapped: false,
+            discovered: 10,
+            scrapeDone: 5,
+            scrapeTotal: 10,
+            disposing: 0,
+            rateLimited: false,
+          ),
+        });
+    await tester.pump();
+    final indicator = tester.widget<CircularProgressIndicator>(
+      find.byType(CircularProgressIndicator),
+    );
+    expect(indicator.value, isNull, reason: '不定值才真旋转');
+    expect(find.text('50'), findsOneWidget);
+
+    PanScrapeAutoBootstrap.progressListenable.value =
+        const PanScrapeProgressSnapshot({
+          'pan115': PanScrapeProviderProgress(
+            providerId: 'pan115',
+            discovering: false,
+            discoveryCapped: false,
+            discovered: 10,
+            scrapeDone: 10,
+            scrapeTotal: 10,
+            disposing: 0,
+            rateLimited: false,
+          ),
+        });
+    await tester.pump();
+    expect(find.byType(CircularProgressIndicator), findsNothing);
     PanScrapeAutoBootstrap.resetForTest();
   });
 

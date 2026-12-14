@@ -12,7 +12,11 @@ import '../../cloud_drive/pan_scrape_settings.dart';
 /// 点击弹进度视图。数据接现有刮削队列快照与刮削日志，
 /// 不新造计数；后台刮削（前台服务）在跑时一样转。
 class HomeScrapeProgressButton extends StatelessWidget {
-  const HomeScrapeProgressButton({super.key});
+  const HomeScrapeProgressButton({super.key, this.onlyWhenActive = false});
+
+  /// 网盘底栏页用：刮削时显旋转圆圈，停了整钮消失，
+  /// 不留静止入口占顶部位置。
+  final bool onlyWhenActive;
 
   @override
   Widget build(BuildContext context) {
@@ -24,6 +28,7 @@ class HomeScrapeProgressButton extends StatelessWidget {
         final fraction = aggregate.scrapeTotal > 0
             ? (aggregate.scrapeDone / aggregate.scrapeTotal).clamp(0.0, 1.0)
             : null;
+        if (onlyWhenActive && !active) return const SizedBox.shrink();
         return Tooltip(
           message: '刮削进度',
           child: GestureDetector(
@@ -36,9 +41,7 @@ class HomeScrapeProgressButton extends StatelessWidget {
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: Colors.white.withValues(alpha: 0.12),
-                border: Border.all(
-                  color: Colors.white.withValues(alpha: 0.35),
-                ),
+                border: Border.all(color: Colors.white.withValues(alpha: 0.35)),
               ),
               child: active
                   ? Stack(
@@ -47,12 +50,15 @@ class HomeScrapeProgressButton extends StatelessWidget {
                         SizedBox(
                           width: 26,
                           height: 26,
+                          // 不定值才真旋转；定值弧静止不动，
+                          // 用户要的是刮削时圆圈转，百分比照显。
                           child: CircularProgressIndicator(
-                            value: aggregate.discovering ? null : fraction,
+                            value: null,
                             strokeWidth: 2.5,
                             color: Colors.white,
-                            backgroundColor:
-                                Colors.white.withValues(alpha: 0.25),
+                            backgroundColor: Colors.white.withValues(
+                              alpha: 0.25,
+                            ),
                           ),
                         ),
                         if (!aggregate.discovering && fraction != null)
@@ -153,8 +159,7 @@ class _ScrapeProgressDialogState extends State<_ScrapeProgressDialog> {
           else
             Text('已刮 ${aggregate.scrapeDone} / ${aggregate.scrapeTotal}'),
           if (pending > 0) Text('排队待刮 $pending 条'),
-          if (inFlight.isNotEmpty)
-            Text('当前在刮：${inFlight.take(3).join('、')}'),
+          if (inFlight.isNotEmpty) Text('当前在刮：${inFlight.take(3).join('、')}'),
           if (_unidentified >= 0) Text('未识别 $_unidentified 条（见刮削日志）'),
         ],
       ),

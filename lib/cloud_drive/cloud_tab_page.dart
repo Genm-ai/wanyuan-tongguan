@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../widgets/home/home_scrape_progress_button.dart';
 import 'cloud_drive_screen.dart';
 import 'cloud_multimedia_body.dart';
 import 'mp_auto_offline_page.dart';
@@ -9,11 +10,7 @@ import 'mp_auto_offline_page.dart';
 /// 网盘顶部只显网盘分类（多媒体/自动化离线/账号管理），
 /// 短剧/影视/小说/漫画/听书等其他分类在此不可见。
 class CloudTabPage extends StatefulWidget {
-  const CloudTabPage({
-    super.key,
-    this.tabPickerIds = const [],
-    this.onPickTab,
-  });
+  const CloudTabPage({super.key, this.tabPickerIds = const [], this.onPickTab});
 
   /// 返回选择页签（实验版）：可选页签序列 + 选中回调；顶部
   /// 黑底返回条已删（用户 2026-12-14 18:33 令，其他区域同
@@ -39,46 +36,60 @@ class _CloudTabPageState extends State<CloudTabPage> {
         children: [
           SizedBox(
             height: 46,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              itemCount: CloudTabPage.categories.length,
-              separatorBuilder: (_, _) => const SizedBox(width: 20),
-              itemBuilder: (context, i) {
-                final selected = i == _index;
-                return GestureDetector(
-                  key: ValueKey('cloud_category_$i'),
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => setState(() => _index = i),
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Text(
-                        CloudTabPage.categories[i],
-                        style: TextStyle(
-                          fontSize: selected ? 17 : 15,
-                          fontWeight:
-                              selected ? FontWeight.w700 : FontWeight.w500,
-                          color: selected
-                              ? Colors.white
-                              : Colors.white.withValues(alpha: 0.72),
+            child: Row(
+              children: [
+                Expanded(
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    itemCount: CloudTabPage.categories.length,
+                    separatorBuilder: (_, _) => const SizedBox(width: 20),
+                    itemBuilder: (context, i) {
+                      final selected = i == _index;
+                      return GestureDetector(
+                        key: ValueKey('cloud_category_$i'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => setState(() => _index = i),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Text(
+                              CloudTabPage.categories[i],
+                              style: TextStyle(
+                                fontSize: selected ? 17 : 15,
+                                fontWeight: selected
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: selected
+                                    ? Colors.white
+                                    : Colors.white.withValues(alpha: 0.72),
+                              ),
+                            ),
+                            const SizedBox(height: 5),
+                            Container(
+                              width: 16,
+                              height: 2.5,
+                              decoration: BoxDecoration(
+                                color: selected
+                                    ? Theme.of(context).colorScheme.primary
+                                    : Colors.transparent,
+                                borderRadius: BorderRadius.circular(2),
+                              ),
+                            ),
+                          ],
                         ),
-                      ),
-                      const SizedBox(height: 5),
-                      Container(
-                        width: 16,
-                        height: 2.5,
-                        decoration: BoxDecoration(
-                          color: selected
-                              ? Theme.of(context).colorScheme.primary
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(2),
-                        ),
-                      ),
-                    ],
+                      );
+                    },
                   ),
-                );
-              },
+                ),
+                // 刮削旋转圆圈：原挂首页网盘档顶栏，网盘移
+                // 底栏后首页档摘掉、圆圈跟着没了；迁到网盘
+                // 页分类行右侧，刮削时转、停了消失。
+                const Padding(
+                  padding: EdgeInsets.only(right: 12),
+                  child: HomeScrapeProgressButton(onlyWhenActive: true),
+                ),
+              ],
             ),
           ),
           Expanded(
