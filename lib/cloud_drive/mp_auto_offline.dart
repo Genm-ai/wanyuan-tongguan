@@ -19,6 +19,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../actress/actress_adapter_http.dart' show ContentHttp;
 import '../actress/actress_database.dart';
 import '../actress/actress_film_library.dart';
 import '../actress/actress_magnet_import.dart';
@@ -283,25 +284,159 @@ class MpAutoOfflineEngine {
 
     final providers = await loggedProviders();
 
-    // 订阅查新先跑（没登录网盘也先自动获取磁力建等待任务，
-    // 登录后自动提交）：按番号去重，已有任务/已离线跳过；
-    // 磁力站还没出磁力的番号也建等待任务明示等磁力，后台
-    // 每轮查新、磁力一出现自动补链提交，不让订阅石沉大海。
+    // 增量落盘：129 实报订阅 13、等待 7、累计提交 0——旧链
+    // 先逐个订阅串行查新（每号多源串行等满超时，一轮十几
+    // 分钟跑不完），提交排在查新之后且全程只在轮末落盘，
+    // 跑不完/被杀就永远提交 0。每步进展即落盘，界面实时
+    // 看得到、进程被杀不丢。
+    Future<void> persist() => saveState(subs, tasks, submittedTotal);
+
+    // 提交等待任务（额度内、顺序交不并行轰）。已有磁力的
+    // 等待任务先交，不许被订阅查新堵在后面。
+    Future<void> submitWaiting() async {
+      if (providers.isEmpty) return;
+      for (var i = 0; i < tasks.length; i++) {
+        var t = tasks[i];
+        if (t.status != MpTaskStatus.waiting) continue;
+        if (t.link.isEmpty) continue; // 等磁力，查新补链后再交
+        if (submittedTotal >= quotaCap) {
+          tasks[i] = t.copyWith(
+            message: '离线额度已达上限 $quotaCap，暂停提交',
+            updatedMs: _now().millisecondsSinceEpoch,
+          );
+          continue;
+        }
+        // 115 优先、失败自动换 PikPak（都登录时），不让一
+        // 家失败把任务卡死在等待。
+        var provider = providers.first;
+        var ok = false;
+        for (final p in providers) {
+          provider = p;
+          try {
+            ok = await submit(p, mpDecodeThunder(t.link), t.title);
+          } catch (e) {
+            ok = false;
+            t = t.copyWith(
+                message: MagnetOfflineSubmitter.failureMessageOf(e));
+          }
+          if (ok) break;
+        }
+        if (ok) {
+          submittedTotal++;
+          submitted++;
+          if (markSubmitted != null) {
+            await markSubmitted!(offlineLinkFingerprint(t.link));
+          }
+          tasks[i] = t.copyWith(
+            provider: provider, status: MpTaskStatus.offlining,
+            message: '已提交${provider == 'pan115' ? '115' : 'PikPak'}离线',
+            updatedMs: _now().millisecondsSinceEpoch,
+          );
+        } else if (t.retries < maxRetries) {
+          tasks[i] = t.copyWith(
+            retries: t.retries + 1,
+            message: t.message.isEmpty
+                ? '提交失败，自动重试 ${t.retries + 1}/$maxRetries'
+                : t.message,
+            updatedMs: _now().millisecondsSinceEpoch,
+          );
+        } else {
+          tasks[i] = t.copyWith(
+            status: MpTaskStatus.failed,
+            message: t.message.isEmpty ? '提交失败，可手动重试' : t.message,
+            updatedMs: _now().millisecondsSinceEpoch,
+          );
+          failed++;
+        }
+        await persist();
+      }
+    }
+
+    // 轮询离线中：完成→清广告→刮削入库通知；失败→重试/落失败。
+    Future<void> pollOfflining() async {
+      if (providers.isEmpty) return;
+      for (var i = 0; i < tasks.length; i++) {
+        var t = tasks[i];
+        if (t.status != MpTaskStatus.offlining) continue;
+        String poll;
+        try {
+          poll = await pollDone(t);
+        } catch (_) {
+          poll = 'unknown';
+        }
+        if (poll == 'done') {
+          var cleaned = 0;
+          try {
+            cleaned = await cleanAds(t);
+          } catch (_) {}
+          t = t.copyWith(
+            status: MpTaskStatus.ingested, adCleaned: cleaned,
+            message: cleaned > 0 ? '已入库，清广告 $cleaned 个' : '已入库',
+            updatedMs: _now().millisecondsSinceEpoch,
+          );
+          tasks[i] = t;
+          ingested++;
+          await persist();
+          try {
+            await ingest(t);
+          } catch (_) {}
+        } else if (poll == 'failed') {
+          if (t.retries < maxRetries) {
+            tasks[i] = t.copyWith(
+              status: MpTaskStatus.waiting, retries: t.retries + 1,
+              message: '离线失败，自动重试 ${t.retries + 1}/$maxRetries',
+              updatedMs: _now().millisecondsSinceEpoch,
+            );
+          } else {
+            tasks[i] = t.copyWith(
+              status: MpTaskStatus.failed, message: '离线失败，可手动重试',
+              updatedMs: _now().millisecondsSinceEpoch,
+            );
+            failed++;
+          }
+          await persist();
+        }
+      }
+    }
+
+    // 先交已有磁力的等待任务、再轮询，最后才订阅查新——
+    // 查新再慢也堵不住已备好磁力的提交。
+    await submitWaiting();
+    await pollOfflining();
+
+    // 订阅查新（没登录网盘也先自动获取磁力建等待任务，
+    // 登录后自动提交）：各订阅并行查（上限 4 路，单号卡死
+    // 不拖全队），结果按订阅序合并、按番号去重，已有任务/
+    // 已离线跳过；磁力还没出的番号也建等待任务明示等磁力，
+    // 后台每轮查新、磁力一出现自动补链提交。
+    final enabledIdx = [
+      for (var i = 0; i < subs.length; i++)
+        if (subs[i].enabled) i,
+    ];
+    final candByIdx = <int, List<MpCandidate>>{};
+    var cursor = 0;
+    Future<void> worker() async {
+      while (cursor < enabledIdx.length) {
+        final i = enabledIdx[cursor++];
+        try {
+          candByIdx[i] = await candidatesFor(subs[i])
+              .timeout(const Duration(seconds: 90));
+        } catch (_) {
+          candByIdx[i] = const [];
+        }
+      }
+    }
+    await Future.wait([
+      for (var w = 0; w < 4 && w < enabledIdx.length; w++) worker(),
+    ]);
     final knownCodes = {
       for (final t in tasks)
         if (t.codeKey.isNotEmpty) t.codeKey,
     };
-    for (var i = 0; i < subs.length; i++) {
+    for (final i in enabledIdx) {
       final sub = subs[i];
-      if (!sub.enabled) continue;
-      List<MpCandidate> cands;
-      try {
-        cands = await candidatesFor(sub);
-      } catch (_) {
-        cands = const [];
-      }
       subs[i] = sub.copyWith(lastCheckMs: _now().millisecondsSinceEpoch);
-      for (final c in cands) {
+      for (final c in candByIdx[i] ?? const <MpCandidate>[]) {
         final key = canonicalAvCodeKey(c.code);
         if (key.isEmpty) continue;
         final best = pickBestOfflineLink([
@@ -339,6 +474,7 @@ class MpAutoOfflineEngine {
         ));
         newTasks++;
       }
+      await persist();
     }
 
     if (providers.isEmpty) {
@@ -349,104 +485,14 @@ class MpAutoOfflineEngine {
               ? t.copyWith(message: msg, updatedMs: _now().millisecondsSinceEpoch)
               : t,
       ];
-      await saveState(subs, tasks, submittedTotal);
+      await persist();
       return MpRunResult(newTasks: newTasks, message: msg);
     }
 
-    // 轮询离线中：完成→清广告→刮削入库通知；失败→重试/落失败。
-    for (var i = 0; i < tasks.length; i++) {
-      var t = tasks[i];
-      if (t.status != MpTaskStatus.offlining) continue;
-      String poll;
-      try {
-        poll = await pollDone(t);
-      } catch (_) {
-        poll = 'unknown';
-      }
-      if (poll == 'done') {
-        var cleaned = 0;
-        try {
-          cleaned = await cleanAds(t);
-        } catch (_) {}
-        t = t.copyWith(
-          status: MpTaskStatus.ingested, adCleaned: cleaned,
-          message: cleaned > 0 ? '已入库，清广告 $cleaned 个' : '已入库',
-          updatedMs: _now().millisecondsSinceEpoch,
-        );
-        tasks[i] = t;
-        ingested++;
-        try {
-          await ingest(t);
-        } catch (_) {}
-      } else if (poll == 'failed') {
-        if (t.retries < maxRetries) {
-          tasks[i] = t.copyWith(
-            status: MpTaskStatus.waiting, retries: t.retries + 1,
-            message: '离线失败，自动重试 ${t.retries + 1}/$maxRetries',
-            updatedMs: _now().millisecondsSinceEpoch,
-          );
-        } else {
-          tasks[i] = t.copyWith(
-            status: MpTaskStatus.failed, message: '离线失败，可手动重试',
-            updatedMs: _now().millisecondsSinceEpoch,
-          );
-          failed++;
-        }
-      }
-    }
+    // 查新新建/补链的任务本轮就提交，不等下一轮。
+    await submitWaiting();
 
-    // 提交等待任务（额度内、顺序交不并行轰）。
-    for (var i = 0; i < tasks.length; i++) {
-      var t = tasks[i];
-      if (t.status != MpTaskStatus.waiting) continue;
-      if (submittedTotal >= quotaCap) {
-        tasks[i] = t.copyWith(
-          message: '离线额度已达上限 $quotaCap，暂停提交',
-          updatedMs: _now().millisecondsSinceEpoch,
-        );
-        continue;
-      }
-      if (t.link.isEmpty) continue; // 番号/同步任务由生产层先补链
-      final provider = providers.first;
-      bool ok;
-      try {
-        ok = await submit(provider, mpDecodeThunder(t.link), t.title);
-      } catch (e) {
-        ok = false;
-        t = t.copyWith(message: MagnetOfflineSubmitter.failureMessageOf(e));
-      }
-      if (ok) {
-        submittedTotal++;
-        submitted++;
-        if (markSubmitted != null) {
-          await markSubmitted!(offlineLinkFingerprint(t.link));
-        }
-        tasks[i] = t.copyWith(
-          provider: provider, status: MpTaskStatus.offlining,
-          message: '已提交${provider == 'pan115' ? '115' : 'PikPak'}离线',
-          updatedMs: _now().millisecondsSinceEpoch,
-        );
-      } else if (t.retries < maxRetries) {
-        tasks[i] = t.copyWith(
-          retries: t.retries + 1,
-          message: t.message.isEmpty
-              ? '提交失败，自动重试 ${t.retries + 1}/$maxRetries'
-              : t.message,
-          updatedMs: _now().millisecondsSinceEpoch,
-        );
-        // 本轮失败不立刻重交同一条，下一轮再试。
-        tasks[i] = tasks[i].copyWith(status: MpTaskStatus.waiting);
-      } else {
-        tasks[i] = t.copyWith(
-          status: MpTaskStatus.failed,
-          message: t.message.isEmpty ? '提交失败，可手动重试' : t.message,
-          updatedMs: _now().millisecondsSinceEpoch,
-        );
-        failed++;
-      }
-    }
-
-    await saveState(subs, tasks, submittedTotal);
+    await persist();
     return MpRunResult(
       newTasks: newTasks, submitted: submitted, ingested: ingested,
       failed: failed,
@@ -596,39 +642,71 @@ class MpAutoOfflineService {
     unawaited(runOnce());
   }
 
+  /// 取磁力：本地库与在线站并行竞速、任一源先出磁力即用，
+  /// 单源超时封顶不拖全链（129 实报：旧链逐源串行——JavDB
+  /// 直取等满超时→本地→JavDB 重搜→磁力站 60 秒，单号几
+  /// 分钟、13 个订阅串行一轮跑不完，提交永远 0）。
   Future<List<String>> _magnetsForCode(
     String code, {String movieId = ''}
   ) async {
-    final out = <String>{};
-    // 磁力站直取：发现列表卡片订阅带作品 id，按 id 取该作
-    // 磁力（自动获取磁力的主路，不靠番号重搜）。
-    if (movieId.isNotEmpty) {
+    Future<List<String>> guard(
+      Future<List<String>> f, int seconds,
+    ) async {
       try {
-        for (final m in await JavdbApiClient().movieMagnets(movieId)) {
-          out.add(m.url);
-        }
-      } catch (_) {}
-    }
-    try {
-      out.addAll(await MagnetImportStore.instance.magnetUrlsForCode(code));
-    } catch (_) {}
-    try {
-      final service = FilmLibraryService(
-        database: SqfliteActressDatabase.instance);
-      for (final e in await service.entriesForCode(code)) {
-        for (final m in RegExp(r'magnet:\?[^\s$#]+')
-            .allMatches(e.vodPlayUrl)) {
-          out.add(m.group(0)!);
-        }
+        return await f.timeout(Duration(seconds: seconds));
+      } catch (_) {
+        return const [];
       }
-    } catch (_) {}
-    if (out.isEmpty) {
-      // 磁力站补：JavDB 按番号搜作品取磁力（拿不到不编）；
+    }
+
+    // 本地两路（导入磁力+女优库播放线）快，先并行取。
+    final local = await Future.wait([
+      guard(MagnetImportStore.instance.magnetUrlsForCode(code), 10),
+      guard(() async {
+        final service = FilmLibraryService(
+          database: SqfliteActressDatabase.instance);
+        final out = <String>{};
+        for (final e in await service.entriesForCode(code)) {
+          for (final m in RegExp(r'magnet:\?[^\s$#]+')
+              .allMatches(e.vodPlayUrl)) {
+            out.add(m.group(0)!);
+          }
+        }
+        return out.toList();
+      }(), 10),
+    ]);
+    final localHits = {for (final l in local) ...l};
+    if (localHits.isNotEmpty) return localHits.toList();
+
+    // 在线多源并行竞速：JavDB 接口直取（卡片订阅带作品
+    // id）/ JavDB 网页详情磁力 / 在线磁力站（LTXlib/JavPK/
+    // 1wk），谁先出磁力用谁；全空才 JavDB 按番号重搜兜底。
+    final racers = <Future<List<String>>>[
+      if (movieId.isNotEmpty)
+        guard(() async {
+          return [
+            for (final m in await JavdbApiClient().movieMagnets(movieId))
+              m.url,
+          ];
+        }(), 20),
+      if (movieId.isNotEmpty) guard(_javdbWebMagnets(movieId), 20),
+      guard(() async {
+        return [
+          for (final hit in await MagnetWebClient().searchAll(code))
+            hit.link.url,
+        ];
+      }(), 30),
+    ];
+    final first = await _firstNonEmpty(racers);
+    if (first.isNotEmpty) return first;
+
+    if (movieId.isEmpty) {
+      // 无作品 id（手动订阅番号）：JavDB 按番号搜作品取磁力，
       // 同番号多条逐条试，第一条没磁力不放弃后面。
-      try {
+      return guard(() async {
         final client = JavdbApiClient();
-        final movies = await client.searchMovies(code);
-        for (final movie in movies) {
+        final out = <String>{};
+        for (final movie in await client.searchMovies(code)) {
           if (canonicalAvCodeKey(movie.number) !=
               canonicalAvCodeKey(code)) {
             continue;
@@ -638,22 +716,65 @@ class MpAutoOfflineService {
           }
           if (out.isNotEmpty) break;
         }
-      } catch (_) {}
+        return out.toList();
+      }(), 30);
     }
-    if (out.isEmpty) {
-      // 磁力站兜底（2026-12-14 用户实报：卡片明示磁力2条
-      // 却等磁力4提交0）：JavDB 磁力接口要登录令牌、内置
-      // 账号已被封，直取/重搜都回空；接详情页同款在线磁力
-      // 站补位（LTXlib/JavPK/1wk 按番号现查），查到即提交。
-      try {
-        for (final hit in await MagnetWebClient().searchAll(code)) {
-          out.add(hit.link.url);
+    return const [];
+  }
+
+  /// 并行竞速取第一份非空结果；全空/全失败回空。
+  static Future<List<String>> _firstNonEmpty(
+    List<Future<List<String>>> futures,
+  ) {
+    if (futures.isEmpty) return Future.value(const []);
+    final completer = Completer<List<String>>();
+    var remaining = futures.length;
+    for (final f in futures) {
+      f.then((v) {
+        if (completer.isCompleted) return;
+        if (v.isNotEmpty) {
+          completer.complete(v);
+        } else if (--remaining == 0) {
+          completer.complete(const []);
         }
+      }, onError: (_) {
+        if (!completer.isCompleted && --remaining == 0) {
+          completer.complete(const []);
+        }
+      });
+    }
+    return completer.future;
+  }
+
+  /// JavDB 网页详情磁力：接口磁力要令牌、内置账号已被封
+  /// 时的另一路——镜像站作品页 HTML 里的 magnet 明文提取
+  /// （&amp; 转义还原、哈希验真），拿不到回空不编造。
+  Future<List<String>> _javdbWebMagnets(String movieId) async {
+    final out = <String>{};
+    for (final mirror in javdbWebMirrors) {
+      try {
+        final html = await ContentHttp()
+            .get(
+              '$mirror/v/${Uri.encodeComponent(movieId)}',
+              headers: const {
+                'User-Agent':
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                    'AppleWebKit/537.36 (KHTML, like Gecko) '
+                    'Chrome/126.0 Safari/537.36',
+                'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
+              },
+            )
+            .timeout(const Duration(seconds: 12));
+        for (final m in RegExp(r'magnet:\?xt=urn:btih:[^\s"<>\\]+')
+            .allMatches(html.replaceAll('&amp;', '&'))) {
+          final url = m.group(0)!;
+          if (pan115InfoHashOf(url).isNotEmpty) out.add(url);
+        }
+        if (out.isNotEmpty) break;
       } catch (_) {}
     }
     return out.toList();
   }
-
   Future<MpRunResult> runOnce() async {
     if (_running) {
       // 连点订阅多张卡：本轮快照没带上新订阅，排一轮补跑，

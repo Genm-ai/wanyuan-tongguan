@@ -221,8 +221,8 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                   children: [
                     const Text(
                       '订阅女优/番号自动离线（115/PikPak，额度 1500、'
-                      '按番号去重），完成清广告、刮削分类入库通知群里。'
-                      '发磁力给段德自动建任务。没登录网盘不跑。',
+                      '按番号去重），完成清广告、刮削分类入库私发通知你。'
+                      '发磁力给段德自动建任务。没登录网盘先备磁力。',
                     ),
                     if (_note.isNotEmpty) ...[
                       const SizedBox(height: 8),
@@ -273,9 +273,24 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                                       CrossAxisAlignment.stretch,
                                   children: [
                                     Expanded(
-                                      child: m.poster.isEmpty
+                                      child: m.poster.isEmpty &&
+                                              m.previewImages.isEmpty
                                           ? const Icon(Icons.movie, size: 40)
-                                          : ActressNetImage(url: m.poster),
+                                          : ActressNetImage(
+                                              url: m.poster,
+                                              // cover 取不到落 thumb/
+                                              // 剧照，不许没封面。
+                                              fallbackUrl:
+                                                  m.thumbUrl.isNotEmpty &&
+                                                          m.thumbUrl !=
+                                                              m.poster
+                                                      ? m.thumbUrl
+                                                      : (m.previewImages
+                                                              .isEmpty
+                                                          ? ''
+                                                          : m.previewImages
+                                                              .first),
+                                            ),
                                     ),
                                     Padding(
                                       padding: const EdgeInsets.all(8),

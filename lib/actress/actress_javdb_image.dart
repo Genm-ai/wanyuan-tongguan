@@ -19,6 +19,7 @@ class ActressNetImage extends StatelessWidget {
     this.fit = BoxFit.cover,
     this.alignment = Alignment.center,
     this.onRetry,
+    this.fallbackUrl = '',
   });
 
   final String url;
@@ -30,11 +31,22 @@ class ActressNetImage extends StatelessWidget {
   /// 失败占位上的点按回调（海报位传重载，其余可不传）。
   final VoidCallback? onRetry;
 
+  /// 主图取不到时的备用图（如 JavDB cover 失败落 thumb/
+  /// 剧照）：备用图也失败才显占位，不许一图失败就没封面
+  /// （129 自动化离线发现卡片封面全占位实报）。
+  final String fallbackUrl;
+
   @override
   Widget build(BuildContext context) {
-    if (url.isEmpty) return const _ImagePlaceholder();
+    if (url.isEmpty) {
+      return fallbackUrl.isNotEmpty && fallbackUrl != url
+          ? ActressNetImage(url: fallbackUrl, fit: fit,
+              alignment: alignment, onRetry: onRetry)
+          : const _ImagePlaceholder();
+    }
     if (javdbIsImageUrl(url)) {
-      return _JavdbDecodedImage(url: url, fit: fit, alignment: alignment, onRetry: onRetry);
+      return _JavdbDecodedImage(url: url, fit: fit, alignment: alignment,
+          onRetry: onRetry, fallbackUrl: fallbackUrl);
     }
     return Image.network(
       url,
@@ -45,7 +57,10 @@ class ActressNetImage extends StatelessWidget {
         return const _ImagePlaceholder(loading: true);
       },
       errorBuilder: (context, error, stack) =>
-          _ImagePlaceholder(onRetry: onRetry),
+          fallbackUrl.isNotEmpty && fallbackUrl != url
+              ? ActressNetImage(url: fallbackUrl, fit: fit,
+                  alignment: alignment, onRetry: onRetry)
+              : _ImagePlaceholder(onRetry: onRetry),
     );
   }
 }
@@ -89,12 +104,14 @@ class _JavdbDecodedImage extends StatefulWidget {
     required this.fit,
     this.alignment = Alignment.center,
     this.onRetry,
+    this.fallbackUrl = '',
   });
 
   final String url;
   final BoxFit fit;
   final Alignment alignment;
   final VoidCallback? onRetry;
+  final String fallbackUrl;
 
   @override
   State<_JavdbDecodedImage> createState() => _JavdbDecodedImageState();
@@ -131,31 +148,40 @@ class _JavdbDecodedImageState extends State<_JavdbDecodedImage> {
       return;
     }
     final stamp = ++_stamp;
-    try {
-      final http = _http ??= ContentHttp();
-      // 取图带 Referer（jar 版 picProxy 口径）：图床认来源，
-      // 不带可能直接回绝。超时 10 秒封顶：死地址不许让占位
-      // 转圈转到底（与头像补全链同口径）。
-      final raw = await http.getRaw(
-        url,
-        headers: const {'Referer': 'https://javdb.com/'},
-        timeout: const Duration(seconds: 10),
-      );
-      if (!mounted || stamp != _stamp) return;
-      if (raw.statusCode < 200 || raw.statusCode >= 300) {
-        setState(() => _failed = true);
+    // 取图多路重试：带 Referer（jar 版 picProxy 口径）→
+    // 不带 → 镜像 Referer；任一路拿到真图字节（解密后魔数
+    // 对）即用。129 实报发现卡片封面全占位：单路取图被图
+    // 床回绝/回挑战页就没图，且回的非图字节旧链不验魔数
+    // 直接缓存、Image.memory 解不出也只剩占位。
+    const headerVariants = <Map<String, String>>[
+      {'Referer': 'https://javdb.com/'},
+      {},
+      {'Referer': 'https://javdb580.com/'},
+    ];
+    for (final headers in headerVariants) {
+      try {
+        final http = _http ??= ContentHttp();
+        final raw = await http.getRaw(
+          url,
+          headers: headers,
+          timeout: const Duration(seconds: 10),
+        );
+        if (!mounted || stamp != _stamp) return;
+        if (raw.statusCode < 200 || raw.statusCode >= 300) continue;
+        final decoded = javdbDecryptImageBytes(raw.bodyBytes);
+        if (!_looksLikeImage(decoded)) continue;
+        _cache[url] = decoded;
+        setState(() {
+          _bytes = decoded;
+          _failed = false;
+        });
         return;
+      } catch (_) {
+        if (!mounted || stamp != _stamp) return;
       }
-      final decoded = javdbDecryptImageBytes(raw.bodyBytes);
-      _cache[url] = decoded;
-      setState(() {
-        _bytes = decoded;
-        _failed = false;
-      });
-    } catch (_) {
-      if (!mounted || stamp != _stamp) return;
-      setState(() => _failed = true);
     }
+    if (!mounted || stamp != _stamp) return;
+    setState(() => _failed = true);
   }
 
   @override
@@ -171,6 +197,15 @@ class _JavdbDecodedImageState extends State<_JavdbDecodedImage> {
       );
     }
     if (_failed) {
+      if (widget.fallbackUrl.isNotEmpty &&
+          widget.fallbackUrl != widget.url) {
+        return ActressNetImage(
+          url: widget.fallbackUrl,
+          fit: widget.fit,
+          alignment: widget.alignment,
+          onRetry: widget.onRetry,
+        );
+      }
       return _ImagePlaceholder(
         onRetry:
             widget.onRetry ??
@@ -182,4 +217,27 @@ class _JavdbDecodedImageState extends State<_JavdbDecodedImage> {
     }
     return const _ImagePlaceholder(loading: true);
   }
+}
+
+
+/// 解密后是不是真图（JPEG/PNG/GIF/WEBP 魔数）：图床回挑战
+/// 页/错误页时字节不是图，不许缓存冒充封面。
+bool _looksLikeImage(Uint8List b) {
+  if (b.length >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) {
+    return true;
+  }
+  if (b.length >= 4 && b[0] == 0x89 && b[1] == 0x50 &&
+      b[2] == 0x4E && b[3] == 0x47) {
+    return true;
+  }
+  if (b.length >= 4 && b[0] == 0x47 && b[1] == 0x49 &&
+      b[2] == 0x46 && b[3] == 0x38) {
+    return true;
+  }
+  if (b.length >= 12 && b[0] == 0x52 && b[1] == 0x49 &&
+      b[2] == 0x46 && b[3] == 0x46 && b[8] == 0x57 &&
+      b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50) {
+    return true;
+  }
+  return false;
 }

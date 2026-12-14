@@ -11,6 +11,8 @@ void main() {
     List<MpCandidate> cands = const [],
     bool submitOk = true,
     String poll = 'done',
+    Future<List<MpCandidate>> Function(MpSubscription)? candidatesFn,
+    Future<bool> Function(String, String, String)? submitFn,
     void Function(List<MpAutoTask>)? onSave,
     void Function(MpAutoTask)? onIngest,
   }) {
@@ -19,8 +21,8 @@ void main() {
           (subs: subs, tasks: tasks, submittedTotal: total),
       saveState: (s, t, total2) async => onSave?.call(t),
       loggedProviders: () async => providers,
-      candidatesFor: (_) async => cands,
-      submit: (_, _, _) async => submitOk,
+      candidatesFor: candidatesFn ?? (_) async => cands,
+      submit: submitFn ?? (_, _, _) async => submitOk,
       pollDone: (_) async => poll,
       cleanAds: (_) async => 2,
       ingest: (t) async => onIngest?.call(t),
@@ -153,6 +155,75 @@ void main() {
       onSave: (t) => saved = t,
     ).runOnce();
     expect(saved.single.status, MpTaskStatus.failed);
+  });
+
+  test('已有磁力等待任务先提交不被慢查新堵住且增量落盘', () async {
+    var saves = 0;
+    List<MpAutoTask> saved = [];
+    final r = await engine(
+      subs: [codeSub],
+      tasks: const [
+        MpAutoTask(id: 'w', code: 'HEZ-945', title: '等待作',
+            link: 'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'),
+      ],
+      // 查新极慢（模拟多源等满超时）：旧链提交排查新后，
+      // 一轮跑不完提交永远 0（129 实报等待7提交0）。
+      candidatesFn: (_) async {
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        return [cand];
+      },
+      onSave: (t) { saves++; saved = t; },
+    ).runOnce();
+    expect(r.submitted, 2);
+    expect(saved.every((t) => t.status != MpTaskStatus.waiting), isTrue);
+    // 增量落盘：不是只在轮末存一次。
+    expect(saves, greaterThan(2));
+  });
+
+  test('115提交失败自动换PikPak', () async {
+    List<MpAutoTask> saved = [];
+    final tried = <String>[];
+    final r = await engine(
+      providers: const ['pan115', 'pikpak'],
+      tasks: const [
+        MpAutoTask(id: 'w', code: 'HEZ-945', title: '等待作',
+            link: 'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'),
+      ],
+      submitFn: (provider, _, _) async {
+        tried.add(provider);
+        return provider == 'pikpak';
+      },
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(tried, ['pan115', 'pikpak']);
+    expect(r.submitted, 1);
+    expect(saved.single.provider, 'pikpak');
+    // 提交后同轮轮询（假件 poll=done）即入库，不再等待。
+    expect(saved.single.status, MpTaskStatus.ingested);
+  });
+
+  test('多订阅并行查新不串行等满', () async {
+    final subs = [
+      for (var i = 0; i < 8; i++)
+        MpSubscription(kind: MpSubKind.code, key: 'code:A$i',
+            name: '作$i', code: 'AAA-00$i'),
+    ];
+    final sw = Stopwatch()..start();
+    final r = await engine(
+      subs: subs,
+      candidatesFn: (sub) async {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        return [(code: sub.code, title: sub.name, actress: '',
+            cover: '', links: [
+              'magnet:?xt=urn:btih:${'A' * 39}'
+              '${sub.code.codeUnitAt(6)}',
+            ])];
+      },
+    ).runOnce();
+    sw.stop();
+    expect(r.submitted, 8);
+    // 串行要 1.6 秒，4 路并行约 0.4 秒。
+    expect(sw.elapsedMilliseconds, lessThan(1200));
   });
 
   test('广告垃圾判定只清广告不动正片', () {
