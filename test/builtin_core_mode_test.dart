@@ -32,6 +32,7 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    BuiltinCoreMode.debugHmysTestOverride = null;
     BuiltinCoreMode.debugSetInstalled(false);
     SourceRegistry.instance.debugResetForTest();
     SourceRegistry.instance.debugSqlImportedOverride = true;
@@ -56,6 +57,7 @@ void main() {
   });
 
   tearDown(() {
+    BuiltinCoreMode.debugHmysTestOverride = null;
     BuiltinCoreMode.debugSetInstalled(false);
     SourceRegistry.instance.debugResetForTest();
   });
@@ -103,6 +105,29 @@ void main() {
 
   test('影视合集解锁后空壳也能登记影视行（市场接桥）', () async {
     await SourceRegistry.instance.setFilmSitesUnlocked(true);
+    final ids = {for (final e in SourceRegistry.instance.custom) e.id};
+    expect(ids.contains('seed_film1'), isTrue);
+    expect(ids.contains('seed_short1'), isTrue);
+  });
+
+  test('实验版源要内置：没装核心包内置站也全开直接可用', () async {
+    // 实验版新包名全新数据：核心标记空、影视合集没解锁，
+    // 内置源仍须直接显示（用户 2026-12-14 18:35 令）。
+    BuiltinCoreMode.debugHmysTestOverride = true;
+    BuiltinCoreMode.debugSetInstalled(false);
+    expect(BuiltinCoreMode.isCoreInstalled, isTrue);
+    expect(BuiltinCoreMode.isShell, isFalse);
+    expect(BuiltinCoreMode.allowsBundledModule('hgdj'), isTrue);
+    expect(
+      BuiltinCoreMode.allowsLibraryContentType('video', filmUnlocked: false),
+      isTrue,
+    );
+    expect(
+      {for (final s in dramaSites) s.id},
+      containsAll(['original', 'hongguo', 'hgdj', 'dj91']),
+    );
+    expect(SourceRegistry.instance.isBuiltinEnabled('hgdj'), isTrue);
+    await SourceRegistry.instance.syncSqlSites();
     final ids = {for (final e in SourceRegistry.instance.custom) e.id};
     expect(ids.contains('seed_film1'), isTrue);
     expect(ids.contains('seed_short1'), isTrue);

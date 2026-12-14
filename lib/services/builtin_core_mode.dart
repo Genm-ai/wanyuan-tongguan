@@ -1,3 +1,4 @@
+import 'app_variant.dart';
 import 'shell_only.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -16,6 +17,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// 模式状态只认核心包装卸账（prefs 标记），不另设设置开关：
 /// 市场装 = 开、市场卸 = 关，切换即时生效（装卸后对账重建
 /// 站表，不重启）。
+///
+/// 例外：鸿蒙影视实验版源要内置（用户 2026-12-14 18:35 令）——
+/// 实验版新包名全新数据、免鉴权，核心标记恒空，按空壳口径
+/// 内置站全被摘掉只剩番茄红果。实验版内置核心恒开、影视站
+/// 恒解锁，源直接显示可用，不走市场安装；正式版零变化。
 class BuiltinCoreMode {
   BuiltinCoreMode._();
 
@@ -34,11 +40,23 @@ class BuiltinCoreMode {
   static bool _installed = false;
   static bool _loaded = false;
 
+  /// 测试注入实验版判定（真机走编译期 [kHmysTest]）。
+  @visibleForTesting
+  static bool? debugHmysTestOverride;
+
+  static bool get _hmysTest => debugHmysTestOverride ?? kHmysTest;
+
+  /// 生效的核心已装态：市场装了核心包，或实验版源内置恒开。
+  /// 空壳版资产不打包，恒不开。
+  static bool get _effectiveInstalled =>
+      !kShellOnly && (_hmysTest || _installed);
+
   /// 内置核心是否已装（= 内置站全开）。未装载时按空壳算：
   /// 默认空壳是定版口径，宁可先空后开、不许先全开再摘。
-  static bool get isCoreInstalled => !kShellOnly && _installed;
+  /// 实验版恒开（源要内置，不等装载不等市场）。
+  static bool get isCoreInstalled => _effectiveInstalled;
 
-  static bool get isShell => !_installed;
+  static bool get isShell => !_effectiveInstalled;
 
   /// 启动装载（main 里在读站表前 await）。失败按空壳继续。
   static Future<void> load() async {
@@ -69,7 +87,7 @@ class BuiltinCoreMode {
   /// 其余摘除。非随包模块（市场/外部安装）不走这里判——
   /// 它们不是内置站，两种模式都照常。
   static bool allowsBundledModule(String siteId) =>
-      _installed || keepSiteIds.contains(siteId);
+      _effectiveInstalled || keepSiteIds.contains(siteId);
 
   /// 空壳模式下站点库行能不能登记：听读照常；影视/短剧行
   /// 要等核心包或影视站点合集装上（[filmUnlocked]）才登记。
@@ -78,7 +96,7 @@ class BuiltinCoreMode {
     String contentType, {
     required bool filmUnlocked,
   }) {
-    if (_installed) return true;
+    if (_effectiveInstalled) return true;
     final type = contentType.trim();
     if (readingContentTypes.contains(type)) return true;
     return filmUnlocked;
