@@ -28,7 +28,7 @@
 //   POST /api/checkin {initData}         → 面板签到保活（连签/积分/等级/榜）
 //   POST /api/feedback {initData,text,version?} → 面板个人中心反馈
 //   POST /api/scrape-notify {device_id,credential,items} → 网盘刮削
-//        新入库群通知（验绑定凭证，机器人发鸿蒙群，批量汇总）
+//        新入库私发通知（验绑定凭证，机器人私发绑定本人）
 //   POST /api/feedback-list {initData?,limit?,since?} → 管理员只读反馈清单
 //        （管理员 initData，或 x-feedback-admin-token=FEEDBACK_ADMIN_TOKEN）
 //   POST /api/task     {initData,action,...}   → 今日任务/补签/关注/主题
@@ -69,7 +69,7 @@
 //                    管理员 /bugs 拉清单派工改善；每人每天限 5 条防刷。
 //   feedback:pending:<tg_id> → {exp}  点了反馈按钮/发了空 /feedback 后
 //                    10 分钟内下一条私聊文字/截图按反馈收。
-//   scrape_notify:<tg_id> → {day, count} 入库群通知日限流账
+//   scrape_notify:<tg_id> → {day, count} 入库私发通知日限流账
 //   mp:<tg_id>     → {subs:[],tasks:[]} 云端自动化观影订阅/任务
 //   mp:index       → [tg_id] 有订阅的用户索引（CF cron 追更用）
 //   checkin:pending_delete → [{chat_id, message_id, delete_at, bot}]
@@ -309,7 +309,7 @@ async function checkMember(env, tgId, fetchImpl, { cachePositive = false } = {})
     );
   }
   if (!res.ok) return { ok: false, inGroup: false };
-  const value = { ok: true, inGroup: isInChat(res.result), status: res.result?.status };
+  const value = { ok: true, inGroup: isInChat(res.result), status: res.result?.status, user: res.result?.user || null };
   if (cachePositive && value.inGroup) {
     let perKv = memberCache.get(env.TG_AUTH);
     if (!perKv) { perKv = new Map(); memberCache.set(env.TG_AUTH, perKv); }
@@ -2382,11 +2382,11 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
 // 改回 200 明示 quota_exceeded 止重试风暴；webhook 回 ok 止重投。
 // 鉴权不放行：失败仍是失败，只是不再用 500 制造风暴。
 
-// 网盘刮削新入库群通知（2026-12-14 用户令「网盘+刮削做
+// 网盘刮削新入库私发通知（2026-12-14 用户令「网盘+刮削做
 // tg 机器人通知入库」「发群里」）：壳带绑定凭证上报新入库
 // 作品，服务端验凭证签名（双公钥，与壳内嵌同源，公钥
 // 公开不怕泄）+ 绑定对账 + 查在群，三关全过才由机器人
-// 发鸿蒙群。伪造凭证/未绑定/退群一律不发。每部一条带封面
+// 私发绑定本人不发群。伪造凭证/未绑定/退群一律不发。每部一条带封面
 // 入库卡（2026-12-14 20:28 用户令：番号/标题/年份/标签#/
 // 演员#/时长/字幕/资源版本大小，取不到隐藏不编造；20:29
 // 刮削成功与磁力离线成功两路都报，壳侧同番号已合并，服务
@@ -2536,7 +2536,7 @@ function scrapeNotifyCaption(it, who) {
 // 服务端抓取解析磁力）、订阅追更（CF cron 定时查新资源建任务）、
 // 磁力/ED2K/迅雷任务队列（壳拉走落用户已登录的 115/PikPak 离线，
 // 凭证只在用户手机里、服务器不存网盘账号）、入库状态回报、
-// TG 通知；刮削走咱们软件网盘刮削+群通知（已通）。
+// TG 通知；刮削走咱们软件网盘刮削+私发通知。
 // 免填服务器：面板打开即用，身份走 initData 验签+查鸿蒙群。
 // ---------------------------------------------------------------------------
 const MP_MAX_SUBS = 50;
@@ -2596,7 +2596,7 @@ async function mpSave(env, tgId, data) {
 }
 function mpView(data) {
   return { subs: data.subs, tasks: data.tasks, rss: data.rss || [],
-    note: '云端版：搜索/订阅/任务在服务器，下载落你已登录的网盘离线，刮削在软件里自动入库通知群里' };
+    note: '云端版：搜索/订阅/任务在服务器，下载落你已登录的网盘离线，刮削在软件里自动入库私发通知你' };
 }
 // 搜索源：env MP_SEARCH_SOURCES = JSON [{name,url}]，url 里 {q}
 // 换关键词，服务端抓页面/JSON 解析磁力链聚合。没配源不编结果，
@@ -2831,7 +2831,7 @@ async function mpTasksForShell(env, fetchImpl, now, body) {
 // 段德收磁力（用户确认方案：发磁力给段德→115离线→分类入库→
 // 通知，不用填服务器）：私聊/鸿蒙群发磁力/ed2k/迅雷/FTP/HTTPS
 // 链接建云端任务，壳拉走落已登录 115/PikPak 离线，清广告+
-// 刮削分类+STRM+TG 群通知在壳侧既有链。/av 番号下载、/rss
+// 刮削分类+STRM+TG 私发通知在壳侧既有链。/av 番号下载、/rss
 // 订阅、/sync 目录同步、/rl 任务重试列表同路（115bot 全集）。
 function mpExtractLinks(text) {
   const t = String(text || '');
@@ -2864,7 +2864,7 @@ async function mpBotIntake(env, fetchImpl, now, user, chatId, text) {
       pan: 'auto', from: 'bot', kind: 'code', code });
     await mpSave(env, user.id, data);
     await reply(dup ? `番号 ${code} 已在任务里`
-      : `🎬 番号下载已建任务 ${code}，打开软件自动找磁力落网盘离线，入库通知群里`);
+      : `🎬 番号下载已建任务 ${code}，打开软件自动找磁力落网盘离线，入库私发通知你`);
     return true;
   }
   if (cmd === '/rss') {
@@ -2911,7 +2911,7 @@ async function mpBotIntake(env, fetchImpl, now, user, chatId, text) {
   }
   await mpSave(env, user.id, data);
   await reply(added
-    ? `🎬 已收 ${added} 条链接建离线任务，打开软件自动落 115/PikPak 离线，清广告刮削入库通知群里`
+    ? `🎬 已收 ${added} 条链接建离线任务，打开软件自动落 115/PikPak 离线，清广告刮削入库私发通知你`
     : '这条链接已在任务里，不重复离线');
   return true;
 }
@@ -2977,8 +2977,9 @@ async function scrapeNotify(env, fetchImpl, now, body) {
   if (!member.inGroup) return { ok: false, reason: 'not_member' };
   const items = cleanScrapeItems(body.items);
   if (items.length === 0) return { ok: false, reason: 'empty' };
-  const chatId = await groupChatId(env);
-  if (!chatId) return { ok: false, reason: 'no_group' };
+  // 入库通知私发绑定本人（2026-12-14 用户令「私发通知不发群」），
+  // 归属按绑定凭证的 tg_id 定，不信壳上报的任何身份字段。
+  const chatId = tgId;
   // 日限流：防刷屏/防滥用，超限明示不发。
   const day = checkinDay(now());
   const rateKey = `scrape_notify:${tgId}`;
@@ -2993,7 +2994,12 @@ async function scrapeNotify(env, fetchImpl, now, body) {
   if (rate.count >= SCRAPE_NOTIFY_DAILY_CAP) {
     return { ok: false, reason: 'rate_limited' };
   }
-  const who = `<a href="tg://user?id=${tgId}">群友</a>`;
+  const u = member.user || {};
+  const displayName = [u.first_name, u.last_name].filter(Boolean).join(' ').trim()
+    || (u.username ? '@' + u.username : '') || `ID ${tgId}`;
+  const who = `<a href="tg://user?id=${tgId}">${scrapeEsc(displayName)}</a>` +
+    (u.username && displayName !== '@' + u.username
+      ? ` (@${scrapeEsc(u.username)})` : '');
   const buttons = {
     inline_keyboard: [[
       { text: '🏠 打开面板', url: `https://t.me/${botUsernameOf(env)}` },

@@ -70,7 +70,7 @@ function makeFetch({ memberStatus = 'member', sent = [] } = {}) {
     const payload = JSON.parse(init.body);
     sent.push({ url, payload });
     if (url.endsWith('/getChatMember')) {
-      return { json: async () => ({ ok: true, result: { status: memberStatus } }) };
+      return { json: async () => ({ ok: true, result: { status: memberStatus, user: { id: 42, first_name: '张三', username: 'zhangsan' } } }) };
     }
     return { json: async () => ({ ok: true, result: {} }) };
   };
@@ -1744,7 +1744,7 @@ test('双机器人底部按键：签到/注册等按键同路，pending 不吞�
   assert.equal(sentOut.filter((s) => s.url.endsWith('/sendMessage')).length, 0);
 });
 
-test('刮削入库群通知：验凭证发群，每部一条入库卡，伪造/未绑定不发', async () => {
+test('刮削入库通知：验凭证私发绑定本人显真实身份，每部一条入库卡，伪造/未绑定不发', async () => {
   const { env, publicKey } = await makeEnv();
   const pubJwk = await crypto.subtle.exportKey('jwk', publicKey);
   env.CREDENTIAL_PUBLIC_KEYS_JWK = JSON.stringify([
@@ -1760,7 +1760,7 @@ test('刮削入库群通知：验凭证发群，每部一条入库卡，伪造/�
   assert.equal(claim.in_group, true);
   sent.length = 0;
 
-  // 单部带封面 → sendPhoto 入库卡发鸿蒙群，字段齐全。
+  // 单部带封面 → sendPhoto 入库卡私发绑定本人（不发群），字段齐全。
   const one = await (await handleRequest(req('/api/scrape-notify', {
     device_id: device, credential: claim.credential,
     items: [{ title: 'ABC-123 测试片', code: 'ABC-123',
@@ -1772,7 +1772,7 @@ test('刮削入库群通知：验凭证发群，每部一条入库卡，伪造/�
   assert.equal(one.ok, true);
   const photo = sent.find((s) => s.url.endsWith('/sendPhoto'));
   assert.ok(photo);
-  assert.equal(String(photo.payload.chat_id), '-1004456248152');
+  assert.equal(String(photo.payload.chat_id), '42');
   assert.match(photo.payload.caption, /🎬 新入库/);
   assert.match(photo.payload.caption, /番号：ABC-123/);
   assert.match(photo.payload.caption, /标题：测试片/);
@@ -1783,6 +1783,8 @@ test('刮削入库群通知：验凭证发群，每部一条入库卡，伪造/�
   assert.match(photo.payload.caption, /字幕：中字/);
   assert.match(photo.payload.caption, /资源：已入库 2 个版本（11\.53 GB \/ 4\.16 GB）/);
   assert.match(photo.payload.caption, /来源：115网盘/);
+  assert.match(photo.payload.caption, /入库人：<a href="tg:\/\/user\?id=42">张三<\/a> \(@zhangsan\)/);
+  assert.doesNotMatch(photo.payload.caption, /群友/);
 
   // 批量每部一条；同番号多版本并一条、大小并列；
   // 字段取不到整行隐藏不编造。
@@ -1802,6 +1804,7 @@ test('刮削入库群通知：验凭证发群，每部一条入库卡，伪造/�
   assert.equal(many.count, 2);
   const msgs = sent.filter((s) => s.url.endsWith('/sendMessage'));
   assert.equal(msgs.length, 2);
+  assert.ok(msgs.every((m) => String(m.payload.chat_id) === '42'));
   assert.match(msgs[0].payload.text, /已入库 2 个版本（2\.00 GB \/ 1\.00 GB）/);
   assert.match(msgs[0].payload.text, /字幕：中字/);
   assert.doesNotMatch(msgs[0].payload.text, /年份：|标签：|时长：/);
