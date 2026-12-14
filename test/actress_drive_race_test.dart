@@ -480,11 +480,18 @@ void main() {
       );
     }
 
-    CloudDriveFile video(String id, String name) => CloudDriveFile(
+    CloudDriveFile video(
+      String id,
+      String name, {
+      int sizeBytes = 0,
+      int? durationSeconds,
+    }) => CloudDriveFile(
       id: id,
       name: name,
       isFolder: false,
       kind: CloudFileKind.video,
+      sizeBytes: sizeBytes,
+      durationSeconds: durationSeconds,
     );
 
     test('番号命名变体都命中：无连字符/方括号前缀/下划线', () async {
@@ -506,6 +513,54 @@ void main() {
       ).find('NACT-125');
       // 提码档命中 NACT-125 本体（-C 是分段后缀，提码取主番号）。
       expect(hit?.url, 'https://cdn115.test/f9.m3u8');
+    });
+
+    test('广告片排前面也不播：同番号选正片（4mm.pw 报障）', () async {
+      final hit = await finder(
+        files: [
+          video('ad', '[4mm.pw]NACT-125.mp4',
+              sizeBytes: 12 * 1024 * 1024, durationSeconds: 20),
+          video('main', 'NACT-125.mkv',
+              sizeBytes: 2 * 1024 * 1024 * 1024, durationSeconds: 7200),
+        ],
+      ).find('NACT-125');
+      expect(hit?.url, 'https://cdn115.test/main.m3u8');
+    });
+
+    test('只搜到广告片回 null 等正片：不假就绪播广告', () async {
+      for (final ad in [
+        video('ad1', '4mm.pw.mp4',
+            sizeBytes: 8 * 1024 * 1024, durationSeconds: 15),
+        video('ad2', '[4mm.pw]NACT-125.mp4',
+            sizeBytes: 12 * 1024 * 1024, durationSeconds: 20),
+        video('ad3', 'NACT-125_4mm.pw.mp4',
+            sizeBytes: 30 * 1024 * 1024, durationSeconds: 25),
+      ]) {
+        final hit = await finder(files: [ad]).find('NACT-125');
+        expect(hit, isNull, reason: ad.name);
+      }
+    });
+
+    test('带域名前缀的大正片单独命中：不误杀发布式命名', () async {
+      final hit = await finder(
+        files: [
+          video('main', 'odnbt.com@NACT-125.mp4',
+              sizeBytes: 1500 * 1024 * 1024, durationSeconds: 7200),
+        ],
+      ).find('NACT-125');
+      expect(hit?.url, 'https://cdn115.test/main.m3u8');
+    });
+
+    test('分段大小相近保原序：不体积排序播错段', () async {
+      final hit = await finder(
+        files: [
+          video('cd1', 'NACT-125-CD1.mp4',
+              sizeBytes: 1900 * 1024 * 1024, durationSeconds: 3600),
+          video('cd2', 'NACT-125-CD2.mp4',
+              sizeBytes: 2000 * 1024 * 1024, durationSeconds: 3600),
+        ],
+      ).find('NACT-125');
+      expect(hit?.url, 'https://cdn115.test/cd1.m3u8');
     });
 
     test('别的番号不冒充：搜到异番号文件回 null', () async {

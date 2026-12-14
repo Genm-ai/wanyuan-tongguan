@@ -2152,6 +2152,24 @@ class CloudDriveEngine {
     if (videos.isEmpty) {
       return DramaDetail(drama, const [], warning: '文件夹里没有视频');
     }
+    // 正片抢第一集（2026-12-15 报障：离线夹里广告片排第
+    // 1 集、进页自动播广告）：最大文件体积碾压其余（≥2
+    // 倍）时提到首位；剧集各集大小相近不触发、顺序不动。
+    if (videos.length > 1) {
+      var biggest = videos.first;
+      for (final video in videos) {
+        if (video.sizeBytes > biggest.sizeBytes) biggest = video;
+      }
+      final second = videos
+          .where((video) => !identical(video, biggest))
+          .map((video) => video.sizeBytes)
+          .reduce((a, b) => a > b ? a : b);
+      if (biggest.sizeBytes > 0 && biggest.sizeBytes >= second * 2) {
+        videos
+          ..remove(biggest)
+          ..insert(0, biggest);
+      }
+    }
     for (final video in videos) {
       _remember(
         dramaId(providerId, video.id),

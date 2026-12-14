@@ -277,26 +277,70 @@ String? pan115ExtractCode(String fileName) {
   return null;
 }
 
+/// 确定性广告文件（与目录/文件夹详情同一过滤口径）：广告
+/// 关键词、品牌域名、裸域名文件、小/短 mp4、疑似广告评分。
+bool _pan115IsAdFile(CloudDriveFile file) =>
+    panNameHasAdKeyword(file.name) ||
+    panNameHasAdBrandDomain(file.name) ||
+    panNameIsAdDomainFile(file.name) ||
+    panFileIsSmallOrShortMp4Ad(file) ||
+    isSuspectedAdVideo(file);
+
+/// 同档候选里挑正片：最大文件明显大于其余（≥2 倍）取
+/// 最大（广告片混在同番号候选里时正片体积碾压）；体积
+/// 相近时干净名（不带广告域名）优先、同干净度保持搜索
+/// 原序（分段 CD1/CD2 不被体积排序打乱播错段）。
+CloudDriveFile? _pan115PickMain(List<CloudDriveFile> candidates) {
+  if (candidates.isEmpty) return null;
+  // 体积碾压先行：最大文件 ≥ 其余最大者 2 倍即正片，
+  // 不看名字干不干净（带域名前缀的发布式正片也认）。
+  var biggest = candidates.first;
+  for (final file in candidates) {
+    if (file.sizeBytes > biggest.sizeBytes) biggest = file;
+  }
+  if (biggest.sizeBytes > 0) {
+    final others = [
+      for (final file in candidates)
+        if (!identical(file, biggest)) file.sizeBytes,
+    ];
+    final second = others.isEmpty
+        ? 0
+        : others.reduce((a, b) => a > b ? a : b);
+    if (biggest.sizeBytes >= second * 2) return biggest;
+  }
+  // 体积相近（分段/多版本）：干净名优先，同干净度保原序。
+  for (final file in candidates) {
+    if (!panNameContainsAdDomain(file.name)) return file;
+  }
+  return candidates.first;
+}
+
 /// 在搜到的文件里按番号挑可播文件（非文件夹、视频类）：
 /// 第一档——文件名提码（pan115ExtractCode）与详情番号归一
 /// 后精确相等；第二档（弱）——提不出码的文件退回文件名归
 /// 一包含匹配。两档都找不到回 null，不拿别片冒充。
+///
+/// 2026-12-15 真机报障定根：旧实现精确命中即返回搜索序
+/// 第一个，磁力包里的广告片（4mm.pw，名里带番号、小体积）
+/// 排在正片前面被选中，离线成功却播广告/播不了。现两档
+/// 都先剔确定性广告，再按 [_pan115PickMain] 选正片；只剩
+/// 广告时回 null，等待器继续轮询等正片索引到，不假就绪。
 CloudDriveFile? pan115FileForCode(List<CloudDriveFile> files, String code) {
   final key = pan115CodeKeyOf(code);
   if (key.isEmpty) return null;
-  CloudDriveFile? fallback;
+  final exact = <CloudDriveFile>[];
+  final fallback = <CloudDriveFile>[];
   for (final file in files) {
     if (file.isFolder || file.kind != CloudFileKind.video) continue;
+    if (_pan115IsAdFile(file)) continue;
     final extracted = pan115ExtractCode(file.name);
     if (extracted != null) {
-      if (pan115CodeKeyOf(extracted) == key) return file;
+      if (pan115CodeKeyOf(extracted) == key) exact.add(file);
       continue;
     }
-    if (fallback == null && pan115CodeKeyOf(file.name).contains(key)) {
-      fallback = file;
-    }
+    if (pan115CodeKeyOf(file.name).contains(key)) fallback.add(file);
   }
-  return fallback;
+  return _pan115PickMain(exact) ?? _pan115PickMain(fallback);
 }
 
 /// 提交结果：成功与否 + 任务 info_hash（响应 data 解密后

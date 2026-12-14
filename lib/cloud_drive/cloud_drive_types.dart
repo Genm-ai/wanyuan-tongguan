@@ -331,7 +331,7 @@ CloudFileKind classifyCloudFile({
 final _adNamePatterns = <Pattern>[
   // 网址/域名：xxx.com / www.xxx.top / https://...
   RegExp(
-    r'(https?://|www\.)?[a-z0-9-]+\.(com|net|cc|xyz|top|vip|me|io|tv|app|live|club|site|online)\b',
+    r'(https?://|www\.)?[a-z0-9-]+\.(com|net|cc|xyz|top|vip|me|io|tv|app|live|club|site|online|pw|gg|ink|run|fun|click|link|buzz|cam|xxx|sex|porn|tube|bet)\b',
     caseSensitive: false,
   ),
   // 联系方式：QQ/微信/电报/TG + 号码或引导词。
@@ -388,6 +388,11 @@ bool panNameHasAdKeyword(String name) {
 const panAdDomainTlds = <String>[
   'com', 'net', 'org', 'cc', 'xyz', 'tv', 'la', 'app', 'club', 'site',
   'info', 'io', 'me', 'co', 'top', 'vip', 'live', 'online',
+  // 2026-12-15 真机报障：离线成功播的是 4mm.pw 广告片，
+  // .pw 不在表里导致裸域名/品牌域名判定全漏。顺带补常见
+  // 广告域名尾巴（判定都有番号护栏/整名护栏，不误伤正片名）。
+  'pw', 'gg', 'ink', 'run', 'fun', 'click', 'link', 'buzz', 'cam',
+  'xxx', 'sex', 'porn', 'tube', 'bet',
 ];
 
 /// 裸域名（域名段＋上面 TLD 表、可选 .cn 后缀）。
@@ -429,6 +434,13 @@ final _adDomainSubstringPattern = RegExp(
   '[A-Za-z0-9][A-Za-z0-9-]*(?:\\.[A-Za-z0-9-]+)*\\.(?:${panAdDomainTlds.join('|')})(?:\\.cn)?\\b',
   caseSensitive: false,
 );
+
+/// 文件名里是否带广告域名子串（不判广告、只作排序信号）：
+/// 发布式正片名也常带域名前缀（`xxx.com@CODE.mp4`），不能
+/// 一刀切剔除；但同番号多个候选时，带域名的排在干净名
+/// 后面（2026-12-15 报障：`4mm.pw` 广告片抢在正片前面播）。
+bool panNameContainsAdDomain(String name) =>
+    _adDomainSubstringPattern.hasMatch(name);
 
 /// 连写番号形（字母-数字，如 KAM-279、SONE-351）：域名只是前缀时
 /// 的护栏，见 [panNameHasAdBrandDomain]。
