@@ -18,10 +18,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// 市场装 = 开、市场卸 = 关，切换即时生效（装卸后对账重建
 /// 站表，不重启）。
 ///
-/// 例外：鸿蒙影视实验版源要内置（用户 2026-12-14 18:35 令）——
-/// 实验版新包名全新数据、免鉴权，核心标记恒空，按空壳口径
-/// 内置站全被摘掉只剩番茄红果。实验版内置核心恒开、影视站
-/// 恒解锁，源直接显示可用，不走市场安装；正式版零变化。
+/// 例外：测试版界面源要内置（用户 2026-12-14 18:35 令，
+/// 2026-12-15 整树覆盖正式版同口径）——内置核心恒开、影视站
+/// 恒解锁，源直接显示可用，不走市场安装。正式版鉴权保留：
+/// 未鉴权/未签到时入口由鉴权页盖住，源恒开不等于免鉴权。
 class BuiltinCoreMode {
   BuiltinCoreMode._();
 
@@ -40,20 +40,20 @@ class BuiltinCoreMode {
   static bool _installed = false;
   static bool _loaded = false;
 
-  /// 测试注入实验版判定（真机走编译期 [kHmysTest]）。
+  /// 测试注入界面判定（真机走编译期 [kHmysUi]）。
   @visibleForTesting
   static bool? debugHmysTestOverride;
 
-  static bool get _hmysTest => debugHmysTestOverride ?? kHmysTest;
+  static bool get _hmysTest => debugHmysTestOverride ?? kHmysUi;
 
-  /// 生效的核心已装态：市场装了核心包，或实验版源内置恒开。
+  /// 生效的核心已装态：市场装了核心包，或测试版界面源内置恒开。
   /// 空壳版资产不打包，恒不开。
   static bool get _effectiveInstalled =>
       !kShellOnly && (_hmysTest || _installed);
 
   /// 内置核心是否已装（= 内置站全开）。未装载时按空壳算：
   /// 默认空壳是定版口径，宁可先空后开、不许先全开再摘。
-  /// 实验版恒开（源要内置，不等装载不等市场）。
+  /// 测试版界面恒开（源要内置，不等装载不等市场）。
   static bool get isCoreInstalled => _effectiveInstalled;
 
   static bool get isShell => !_effectiveInstalled;

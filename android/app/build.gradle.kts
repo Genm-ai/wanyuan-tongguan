@@ -100,9 +100,11 @@ android {
     }
 
     defaultConfig {
-        // 鸿蒙影视实验版（2026-12-14 用户定版）：HMYS_TEST=1 时独立
-        // 包名 com.hongmeng.yingshi + 应用名「鸿蒙影视」，与正式版
-        // 鸿蒙视界共存；不带此环境变量正式版零变化。
+        // 测试版身份（2026-12-15 用户令整树覆盖）：HMYS_TEST=1 时
+        // 独立包名 com.hongmeng.yingshi + 应用名「鸿蒙影视」免鉴权
+        // 共存；不带此变量正式版包名 com.hongmeng.shijie + 应用名
+        // 「鸿蒙视界」不变（覆盖装数据不丢），界面功能与测试版全同、
+        // 鉴权保留（Dart 侧 kHmysUi/kHmysTest 拆分，见 app_variant）。
         val hmysTest = System.getenv("HMYS_TEST") == "1"
         applicationId = if (hmysTest) "com.hongmeng.yingshi" else "com.hongmeng.shijie"
         manifestPlaceholders["appLabel"] = if (hmysTest) "鸿蒙影视" else "鸿蒙视界"
@@ -160,9 +162,14 @@ android {
                 keyPassword = releaseKeyPassword
                 // minSdk is 24, so V2 alone installs on every supported device;
                 // V1 stays enabled because some OEM installers on Android 7
-                // still verify it.
+                // still verify it. V3 on for the 2026-12-15 certificate
+                // rotation: CI re-signs with old+new lineage dual-sign
+                // (v2 old key, v3.1 new key) so the new-certificate
+                // package overwrite-installs the old one, data kept.
                 enableV1Signing = true
                 enableV2Signing = true
+                enableV3Signing = true
+                enableV4Signing = false
             }
         }
     }

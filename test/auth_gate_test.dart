@@ -14,9 +14,14 @@ const cloudSig =
 const localSig =
     'b32c4f7af924c3c974fdaa109d7b5b8796907313f0b2c7a0f8f731c10743a290';
 
-/// 12.85 新钥：core_1285.bin 按这把钥生成，12.87 起单签这把钥。
+/// 12.85 钥：core_1285.bin 按这把钥生成，2026-12-15 轮换旧钥。
 const rotationSig =
     '125853244920f7ae668c78858530c306cfc1e5e75dde9a69be60033da9ba8125';
+
+/// 2026-12-15 轮换新钥：core_v2.bin 按这把钥生成，lineage 双签
+/// v3.1 段（API 33+ 当前签名者），覆盖装旧版数据不丢。
+const rotationV2Sig =
+    'a3444e93cc3e672e3beb03a050f5fa9193587135943e259644f5bd7ebd10ebf5';
 
 void main() {
   setUp(() => AuthGate.instance.resetBootForTest());
@@ -37,6 +42,22 @@ void main() {
       expect(decision.verdict, AuthVerdict.allowed);
       expect(decision.boot, isNotNull);
       expect(AuthGate.instance.requireBoot().seed.length, 64);
+    });
+
+    test('轮换新钥（v3.1 当前签名者）→ 放行', () async {
+      expect((await run(selfSig: rotationV2Sig)).allowed, isTrue);
+    });
+
+    test('lineage 历史多签名逐个试解：当前读数陌生、历史含官方钥 → 放行', () async {
+      final decision = await AuthGate.instance.enforce(
+        probe: () async => {
+          'packageName': kAuthOfficialPackage,
+          'signature': 'f' * 64,
+          'signatures': [rotationSig, rotationV2Sig],
+        },
+        android: true,
+      );
+      expect(decision.allowed, isTrue);
     });
 
     test('云端/本地钥各解各的核心 → 放行', () async {
@@ -67,10 +88,11 @@ void main() {
   });
 
   group('鉴权核心三路派生（自身签名+TG 公钥指纹+种子）', () {
-    test('三份核心各被对应签名解开，交叉解不开', () async {
+    test('四份核心各被对应签名解开，交叉解不开', () async {
       final cases = {
         'assets/auth/core.bin': cloudSig,
         'assets/auth/core_1285.bin': rotationSig,
+        'assets/auth/core_v2.bin': rotationV2Sig,
         'assets/auth/core_local.bin': localSig,
       };
       for (final entry in cases.entries) {

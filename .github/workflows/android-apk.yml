@@ -73,11 +73,18 @@ env:
   # the old keystore this step aborts with "The signing secret does not
   # contain the expected release certificate".
   RELEASE_SIGNER_SHA256: '125853244920f7ae668c78858530c306cfc1e5e75dde9a69be60033da9ba8125'
+  # 2026-12-15 用户令更换签名证书覆盖安装：新钥 a3444e93…ebf5，
+  # CI 以旧钥+新钥 lineage 双签（v2 旧钥、v3.1 新钥），同包名
+  # 覆盖装旧版数据不丢。新钥材料走 RELEASE_V2_* 四件 Secret，
+  # 与旧钥 RELEASE_* 并存；缺新钥时签名步硬拦，不许旧钥单签冒充
+  # 轮换版。鉴权核心 assets/auth/core_v2.bin 按新钥指纹派生。
+  RELEASE_SIGNER_V2_SHA256: 'a3444e93cc3e672e3beb03a050f5fa9193587135943e259644f5bd7ebd10ebf5'
   FQAPP_USE_MAVEN_MIRRORS: 'false'
-  # 鸿蒙影视实验版（2026-12-14 用户定版）：新仓 hongmeng-yingshi
-  # 自动出实验版（独立包名 com.hongmeng.yingshi、应用名鸿蒙影视、
-  # 先免鉴权）；也可在仓库 Variables 设 HMYS_TEST=1 手动开。
-  # 正式仓不设此变量，构建零变化。
+  # 测试版身份（2026-12-15 用户令测试版整树覆盖鉴权版）：新仓
+  # hongmeng-yingshi 自动出测试版（独立包名 com.hongmeng.yingshi、
+  # 应用名鸿蒙影视、免鉴权）；也可在仓库 Variables 设 HMYS_TEST=1
+  # 手动开。正式仓不设此变量：界面功能与测试版全同（kHmysUi），
+  # 包名 com.hongmeng.shijie/应用名鸿蒙视界不变、鉴权全保留。
   HMYS_TEST_VAR: ${{ vars.HMYS_TEST }}
   # workers.max / CMAKE_BUILD_PARALLEL_LEVEL stay at 2. Raising them to 4 was
   # measured and made things WORSE on the 4-vCPU / 16 GB runner: the release APK
@@ -436,6 +443,10 @@ jobs:
           KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 || secrets.RELEASE_KEYSTORE_BASE }}
           STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEYSTORE_V2_BASE64: ${{ secrets.RELEASE_V2_KEYSTORE_BASE64 }}
+          STORE_V2_PASSWORD: ${{ secrets.RELEASE_V2_STORE_PASSWORD }}
+          KEY_V2_ALIAS: ${{ secrets.RELEASE_V2_KEY_ALIAS }}
+          KEY_V2_PASSWORD: ${{ secrets.RELEASE_V2_KEY_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
           missing=()
@@ -446,6 +457,7 @@ jobs:
             printf '::warning::No release signing secrets (%s); building an UNSIGNED package. It installs for inspection only and cannot be upgraded onto a signed build.\n' \
               "$(IFS=,; printf '%s' "${missing[*]}")"
             printf 'has_release_signing=false\n' >> "$GITHUB_OUTPUT"
+            printf 'has_rotation_signing=false\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           umask 077
@@ -471,6 +483,34 @@ jobs:
           # as an unsigned one, which is worse than either answer being wrong.
           printf 'has_release_signing=true\n' >> "$GITHUB_OUTPUT"
           printf 'Verified release signing certificate: %s\n' "$actual_signer"
+          # 轮换新钥（2026-12-15 用户令更换签名证书）：旧钥在场时新钥
+          # 必须也在场，缺了硬拦——不许以旧钥单签冒充轮换版发出去，
+          # 那样证书没换、覆盖装口径与发版说明全对不上。
+          missing_v2=()
+          for name in KEYSTORE_V2_BASE64 STORE_V2_PASSWORD KEY_V2_ALIAS KEY_V2_PASSWORD; do
+            [[ -n "${!name}" ]] || missing_v2+=("$name")
+          done
+          if [ "${#missing_v2[@]}" -gt 0 ]; then
+            echo "::error::Rotation signing secrets missing (${missing_v2[*]}); set RELEASE_V2_* secrets before building." >&2
+            exit 1
+          fi
+          signing_v2_path="$RUNNER_TEMP/fqapp-release-v2.jks"
+          printf '%s' "$KEYSTORE_V2_BASE64" | base64 --decode > "$signing_v2_path"
+          actual_signer_v2="$(keytool -exportcert -keystore "$signing_v2_path" \
+            -storepass "$STORE_V2_PASSWORD" -alias "$KEY_V2_ALIAS" | sha256sum | cut -d ' ' -f 1)"
+          if [[ "$actual_signer_v2" != "$RELEASE_SIGNER_V2_SHA256" ]]; then
+            echo 'The rotation signing secret does not contain the expected new certificate.' >&2
+            echo "::error::Expected $RELEASE_SIGNER_V2_SHA256 but the secret holds $actual_signer_v2" >&2
+            exit 1
+          fi
+          {
+            printf 'RELEASE_V2_KEYSTORE_FILE=%s\n' "$signing_v2_path"
+            printf 'RELEASE_V2_STORE_PASSWORD=%s\n' "$STORE_V2_PASSWORD"
+            printf 'RELEASE_V2_KEY_ALIAS=%s\n' "$KEY_V2_ALIAS"
+            printf 'RELEASE_V2_KEY_PASSWORD=%s\n' "$KEY_V2_PASSWORD"
+          } >> "$GITHUB_ENV"
+          printf 'has_rotation_signing=true\n' >> "$GITHUB_OUTPUT"
+          printf 'Verified rotation signing certificate: %s\n' "$actual_signer_v2"
 
       # No CI test gate (user order 2026-12-09): this workflow only builds
       # and publishes the APK. The pub get below still has to run because
@@ -496,12 +536,15 @@ jobs:
         # abiFilters list in android/app/build.gradle.kts.
         # Keep pub enabled to regenerate the release plugin registrant.
         run: |
-          # 实验版判定：仓库名 hongmeng-yingshi 或 Variables HMYS_TEST=1。
+          # 测试版身份判定：仓库名 hongmeng-yingshi 或 Variables
+          # HMYS_TEST=1。正式版不带 define，界面功能与测试版全同
+          # （kHmysUi 代码内恒开），包名/应用名/鉴权保留正式口径。
           if [ "${GITHUB_REPOSITORY##*/}" = "hongmeng-yingshi" ] || [ "$HMYS_TEST_VAR" = "1" ]; then
             export HMYS_TEST=1
-            echo "鸿蒙影视实验版构建（免鉴权，独立包名）"
+            echo "鸿蒙影视测试版构建（免鉴权，独立包名）"
             flutter build apk --release --target-platform android-arm64 --dart-define=HMYS_TEST=true
           else
+            echo "鸿蒙视界正式版构建（测试版整树界面，保留鉴权）"
             flutter build apk --release --target-platform android-arm64
           fi
           # Normalize the output name: a single-ABI build normally yields
@@ -510,6 +553,44 @@ jobs:
           if [ ! -f build/app/outputs/flutter-apk/app-arm64-v8a-release.apk ] && [ -f build/app/outputs/flutter-apk/app-release.apk ]; then
             cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
           fi
+
+      # 签名轮换重签（2026-12-15 用户令更换签名证书覆盖安装）：
+      # Gradle 先以旧钥签名，这里现生成 lineage（旧->新，不入仓）
+      # 再双签重签同一 APK：v2 段旧钥（API 24-32 认旧身份）、
+      # v3.1 段新钥（API 33+ 认新证书），同包名覆盖装旧版数据不丢。
+      - name: Rotate signing certificate (lineage dual-sign)
+        if: steps.signing.outputs.has_rotation_signing == 'true'
+        run: |
+          apksigner="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner"
+          lineage="$RUNNER_TEMP/fqapp-lineage.bin"
+          "$apksigner" rotate --out "$lineage" \
+            --old-signer --ks "$RELEASE_KEYSTORE_FILE" \
+              --ks-key-alias "$RELEASE_KEY_ALIAS" \
+              --ks-pass env:RELEASE_STORE_PASSWORD \
+              --key-pass env:RELEASE_KEY_PASSWORD \
+            --new-signer --ks "$RELEASE_V2_KEYSTORE_FILE" \
+              --ks-key-alias "$RELEASE_V2_KEY_ALIAS" \
+              --ks-pass env:RELEASE_V2_STORE_PASSWORD \
+              --key-pass env:RELEASE_V2_KEY_PASSWORD
+          apk="build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
+          "$apksigner" sign \
+            --ks "$RELEASE_KEYSTORE_FILE" \
+            --ks-key-alias "$RELEASE_KEY_ALIAS" \
+            --ks-pass env:RELEASE_STORE_PASSWORD \
+            --key-pass env:RELEASE_KEY_PASSWORD \
+            --next-signer --ks "$RELEASE_V2_KEYSTORE_FILE" \
+            --ks-key-alias "$RELEASE_V2_KEY_ALIAS" \
+            --ks-pass env:RELEASE_V2_STORE_PASSWORD \
+            --key-pass env:RELEASE_V2_KEY_PASSWORD \
+            --lineage "$lineage" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v4-signing-enabled false \
+            --alignment-preserved true \
+            "$apk"
+          "$apksigner" verify --verbose --print-certs "$apk" | grep -E 'Verified using|Signer .*certificate SHA-256'
+          echo "Rotation lineage dual-sign done: old $RELEASE_SIGNER_SHA256 -> new $RELEASE_SIGNER_V2_SHA256"
 
       - name: Test Android runtime boundaries
         working-directory: app/android
@@ -524,7 +605,7 @@ jobs:
           # reading that as "no signature" would quietly relax the gate on a
           # release build.
           case "$HAS_RELEASE_SIGNING" in
-            true)  signer_args=(--expected-signer-sha256 "$RELEASE_SIGNER_SHA256") ;;
+            true)  signer_args=(--expected-signers-sha256 "$RELEASE_SIGNER_SHA256,$RELEASE_SIGNER_V2_SHA256") ;;
             false) signer_args=(--allow-unsigned) ;;
             *)
               echo "::error::The signing step did not report has_release_signing (got '$HAS_RELEASE_SIGNING')" >&2
@@ -578,7 +659,8 @@ jobs:
               sha256sum "android/app/src/main/jniLibs/$abi/libfqapi_core.so"
             done
             if [ "$HAS_RELEASE_SIGNING" = "true" ]; then
-              printf 'Release signer SHA-256: %s\n' "$RELEASE_SIGNER_SHA256"
+              printf 'Release signer SHA-256 (rotation old): %s\n' "$RELEASE_SIGNER_SHA256"
+              printf 'Release signer SHA-256 (rotation new): %s\n' "$RELEASE_SIGNER_V2_SHA256"
             else
               printf 'Release signer: none (UNSIGNED build -- inspection only)\n'
             fi
@@ -666,7 +748,7 @@ jobs:
               "$release_dir/build-info.txt"
           else
             notes_file="$RUNNER_TEMP/release-notes.md"
-            if [ -f ./RELEASE_NOTES.md ]; then cp ./RELEASE_NOTES.md "$notes_file"; else printf 'App commit: %s. 与前轮同一签名，可覆盖安装。\n' "$GITHUB_SHA" > "$notes_file"; fi
+            if [ -f ./RELEASE_NOTES.md ]; then cp ./RELEASE_NOTES.md "$notes_file"; else printf 'App commit: %s. 签名证书已轮换（lineage 双签），可覆盖安装旧版，数据不丢。\n' "$GITHUB_SHA" > "$notes_file"; fi
             gh release create "$GITHUB_REF_NAME" \
               --title "$release_title" \
               --notes-file "$notes_file" \
@@ -706,8 +788,9 @@ jobs:
             # formal-signature fingerprint, and warn it cannot upgrade a
             # signed install.
             if [ "$HAS_RELEASE_SIGNING" = "true" ]; then
-              printf 'Release signer SHA-256: `%s`\n\n' "$RELEASE_SIGNER_SHA256"
-              printf '使用正式 release 签名。已验证 Rust 核心库与 APK ZIP 的 16 KiB 对齐；设备播放仍需实测。\n'
+              printf 'Release signer SHA-256 (rotation old): `%s`\n\n' "$RELEASE_SIGNER_SHA256"
+              printf 'Release signer SHA-256 (rotation new): `%s`\n\n' "$RELEASE_SIGNER_V2_SHA256"
+              printf '使用正式 release 签名轮换双签（lineage），可覆盖安装旧版数据不丢。已验证 Rust 核心库与 APK ZIP 的 16 KiB 对齐；设备播放仍需实测。\n'
             else
               printf '未签名（UNSIGNED）构建，仅供检查。\n\n'
               printf '未使用正式 release 签名，不可覆盖安装到已签名版本；如需安装请先卸载已签名版本。\n\n'
@@ -717,4 +800,4 @@ jobs:
 
       - name: Remove temporary signing file
         if: always()
-        run: rm -f -- "$RUNNER_TEMP/fqapp-release.jks"
+        run: rm -f -- "$RUNNER_TEMP/fqapp-release.jks" "$RUNNER_TEMP/fqapp-release-v2.jks" "$RUNNER_TEMP/fqapp-lineage.bin"

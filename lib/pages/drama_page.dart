@@ -604,7 +604,7 @@ class _DramaPageState extends ConsumerState<DramaPage>
   /// 实验版双形态：false=短剧页签（头像行+当前站点分类列表），
   /// true=中间圆钮全屏流（成人+原始短剧+最近+收藏）。
   bool _hmysFullscreen = false;
-  bool get _hmys => widget.hmysTestOverride ?? kHmysTest;
+  bool get _hmys => widget.hmysTestOverride ?? kHmysUi;
   String _hmysSiteId = DramaSitePreferences.selectedId;
   List<DramaSiteCategory>? _hmysEngineCategories;
   String _hmysEngineCategoriesSiteId = '';
@@ -3613,7 +3613,7 @@ class _DramaFeedCard extends StatelessWidget {
         // 居中播放/暂停微动效反馈。实验版中间短剧全屏流换大
         // 播放按钮（88dp 圆盘，播放显暂停双杠半透明、暂停显
         // 大三角，点按切换）；正式版原微动效不变。
-        if (playback != null && kHmysTest)
+        if (playback != null && kHmysUi)
           Positioned.fill(
             child: Center(
               child: AnimatedBuilder(

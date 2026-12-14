@@ -4,12 +4,16 @@ import 'package:fqapp/services/bottom_nav_prefs.dart';
 import 'package:fqapp/widgets/editable_bottom_nav_bar.dart';
 
 void main() {
-  group('鸿蒙影视实验版变体', () {
-    test('正式构建（无 define）零变化', () {
+  group('测试版整树覆盖鉴权版（2026-12-15）', () {
+    test('正式构建（无 define）：测试版界面全开、身份鉴权保留', () {
+      // 身份开关关 = 正式版鸿蒙视界（包名不变覆盖装、鉴权不休眠）；
+      // 界面开关开 = 分组底栏序/默认隐藏集与测试版全同。
       expect(kHmysTest, isFalse);
+      expect(kHmysUi, isTrue);
       expect(kAppDisplayName, '鸿蒙视界');
-      expect(kBottomNavDefaultOrder, kBottomNavFormalOrder);
-      expect(kBottomNavDefaultHidden, isEmpty);
+      expect(kFormalPackage, 'com.hongmeng.shijie');
+      expect(kBottomNavDefaultOrder, kBottomNavHmysOrder);
+      expect(kBottomNavDefaultHidden, {'actress', 'live', 'library'});
     });
 
     test('实验包名与分区页签对位', () {
@@ -39,9 +43,16 @@ void main() {
         bottomNavVisibleIdsFor(state, adultEnabled: true, hmysTest: true),
         ['home', 'novel', 'drama', 'film', 'comic', 'listen', 'cloud', 'mine'],
       );
-      // 正式口径守卫不变：直播常驻、18 开演员库必显。
+      // 默认口径已是测试版界面（正式版同）：隐藏集照单全收。
       final formal = bottomNavVisibleIdsFor(state, adultEnabled: true);
-      expect(formal, containsAll(['live', 'actress']));
+      expect(formal, isNot(contains('live')));
+      // 空壳口径守卫不变：直播常驻、18 开演员库必显。
+      final shell = bottomNavVisibleIdsFor(
+        state,
+        adultEnabled: true,
+        hmysTest: false,
+      );
+      expect(shell, containsAll(['live', 'actress']));
     });
 
     test('分区页签展示名', () {

@@ -10,12 +10,21 @@ void main() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
   });
 
-  test('无键时是默认态：默认顺序、无隐藏、可见为全量', () async {
+  test('无键时是默认态：测试版界面默认序、默认隐藏演员库/直播/书架', () async {
     final prefs = BottomNavPrefs();
     final state = await prefs.load();
     expect(state.order, kBottomNavDefaultOrder);
-    expect(state.hidden, isEmpty);
-    expect(prefs.visibleIds, kBottomNavDefaultOrder);
+    expect(state.hidden, {'actress', 'live', 'library'});
+    expect(prefs.visibleIds, [
+      'home',
+      'novel',
+      'drama',
+      'film',
+      'comic',
+      'listen',
+      'cloud',
+      'mine',
+    ]);
   });
 
   test('order/hidden 落盘后新实例重载一致', () async {
@@ -24,7 +33,7 @@ void main() {
     await prefs.hide('live');
     await prefs.move('mine', 0);
     final raw = await SharedPreferences.getInstance();
-    expect(raw.getStringList(kBottomNavHiddenKey), ['live']);
+    expect(raw.getStringList(kBottomNavHiddenKey), ['actress', 'live', 'library']);
 
     final reloaded = BottomNavPrefs();
     final state = await reloaded.load();
@@ -39,16 +48,26 @@ void main() {
     expect(await prefs.hide('drama'), isTrue);
     expect(prefs.visibleIds, [
       'home',
-      'actress',
-      'live',
-      'library',
+      'novel',
+      'film',
+      'comic',
+      'listen',
       'cloud',
       'mine',
     ]);
     await prefs.restore('drama');
-    expect(prefs.visibleIds, kBottomNavDefaultOrder);
+    expect(prefs.visibleIds, [
+      'home',
+      'novel',
+      'drama',
+      'film',
+      'comic',
+      'listen',
+      'cloud',
+      'mine',
+    ]);
     expect(prefs.state.order, kBottomNavDefaultOrder);
-    expect(prefs.state.hidden, isEmpty);
+    expect(prefs.state.hidden, {'actress', 'live', 'library'});
   });
 
   test('reset 回默认并清掉两键', () async {
@@ -66,14 +85,22 @@ void main() {
   test('hide 最后一个可见页签被守卫拦住且不落盘', () async {
     final prefs = BottomNavPrefs();
     await prefs.load();
-    for (final id in ['home', 'drama', 'actress', 'live', 'library', 'cloud']) {
+    for (final id in [
+      'home',
+      'novel',
+      'drama',
+      'film',
+      'comic',
+      'listen',
+      'cloud',
+    ]) {
       expect(await prefs.hide(id), isTrue);
     }
     expect(prefs.visibleIds, ['mine']);
     expect(await prefs.hide('mine'), isFalse);
     expect(prefs.visibleIds, ['mine']);
     final raw = await SharedPreferences.getInstance();
-    expect(raw.getStringList(kBottomNavHiddenKey), hasLength(6));
+    expect(raw.getStringList(kBottomNavHiddenKey), hasLength(10));
   });
 
   test('resolve 合并：缺失 id 补末尾、未知 id 丢弃', () async {
@@ -83,9 +110,14 @@ void main() {
     });
     final prefs = BottomNavPrefs();
     final state = await prefs.load();
+    // 覆盖装旧正式序存量：新页签按默认槽位补齐，旧相对序不动。
     expect(state.order, [
       'home',
+      'novel',
       'drama',
+      'film',
+      'comic',
+      'listen',
       'actress',
       'live',
       'library',
@@ -95,7 +127,11 @@ void main() {
     expect(state.hidden, {'live'});
     expect(prefs.visibleIds, [
       'home',
+      'novel',
       'drama',
+      'film',
+      'comic',
+      'listen',
       'actress',
       'library',
       'cloud',
@@ -108,24 +144,28 @@ void main() {
     await prefs.load();
     await prefs.hide('drama');
     await prefs.move('mine', 0);
-    // 可见序列 [home, actress, live, library, mine] 把 mine
-    // 移到首位后按旧槽位填回，drama 仍占原位（第 1 个槽位）。
+    // 可见序列把 mine 移到首位后按旧槽位填回，drama 仍占原位。
     expect(prefs.state.order, [
       'mine',
-      'drama',
       'home',
+      'drama',
+      'novel',
+      'film',
+      'comic',
       'actress',
       'live',
       'library',
+      'listen',
       'cloud',
     ]);
-    expect(prefs.state.order.indexOf('drama'), 1);
+    expect(prefs.state.order.indexOf('drama'), 2);
     expect(prefs.visibleIds, [
       'mine',
       'home',
-      'actress',
-      'live',
-      'library',
+      'novel',
+      'film',
+      'comic',
+      'listen',
       'cloud',
     ]);
   });

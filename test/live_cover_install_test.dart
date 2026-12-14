@@ -166,10 +166,10 @@ void main() {
       hidden: {'live', 'actress', 'drama'},
     );
     expect(
-      bottomNavVisibleIdsFor(state, adultEnabled: true),
+      bottomNavVisibleIdsFor(state, adultEnabled: true, hmysTest: false),
       containsAll(['live', 'actress']),
     );
-    final adultOff = bottomNavVisibleIdsFor(state, adultEnabled: false);
+    final adultOff = bottomNavVisibleIdsFor(state, adultEnabled: false, hmysTest: false);
     expect(adultOff, contains('live'));
     expect(adultOff, isNot(contains('actress')));
     expect(adultOff, isNot(contains('drama')));

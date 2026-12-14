@@ -74,9 +74,31 @@ object AuthChannel {
         }
         val first = signers?.firstOrNull()
         val sha256 = first?.let { sha256Hex(it.toByteArray()) }
+        // 签名轮换 lineage 历史（旧钥 -> 新钥）：不同 API 读到的当前
+        // 签名者不同，Dart 鉴权门逐个试解核心，任一官方钥命中放行。
+        val history = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signing = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(
+                    pkg,
+                    PackageManager.PackageInfoFlags.of(
+                        PackageManager.GET_SIGNING_CERTIFICATES.toLong(),
+                    ),
+                ).signingInfo
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES).signingInfo
+            }
+            signing?.signingCertificateHistory
+        } else {
+            null
+        }
+        val signatures = (history?.toList() ?: signers?.toList() ?: emptyList())
+            .map { sha256Hex(it.toByteArray()) }
+            .distinct()
         return mapOf(
             "packageName" to pkg,
             "signature" to sha256,
+            "signatures" to signatures,
             "signerCount" to (signers?.size ?: 0),
             "versionName" to (info.versionName ?: ""),
             "versionCode" to if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {

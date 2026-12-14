@@ -19,8 +19,10 @@ const String kAuthOfficialPackage = 'com.hongmeng.shijie';
 
 /// 鉴权核心候选文件：按自身签名命中哪把钥各自解密。
 /// core.bin = 云端发布钥；core_local.bin = 本地构建钥；
-/// core_1285.bin = 12.85 新钥（12.87 起单签新钥）。
+/// core_1285.bin = 12.85 钥（轮换旧钥，v2 段）；
+/// core_v2.bin = 2026-12-15 轮换新钥（v3.1 段，lineage 覆盖装）。
 const List<String> kAuthCoreAssets = <String>[
+  'assets/auth/core_v2.bin',
   'assets/auth/core.bin',
   'assets/auth/core_1285.bin',
   'assets/auth/core_local.bin',
@@ -115,8 +117,9 @@ class AuthGate {
     Future<Map<String, dynamic>?> Function()? probe,
     bool? android,
   }) async {
-    // 鸿蒙影视实验版先免鉴权（用户 2026-12-14 定版，测试完等通知
-    // 再加）：包名/签名自检休眠直接放行，内置源照常装载。
+    // 测试版免鉴权（身份开关 kHmysTest）：包名/签名自检休眠
+    // 直接放行。正式版已整树换测试版界面（kHmysUi）但不带此
+    // define，鉴权全保留照常走下面的自检（2026-12-15 用户令）。
     if (kHmysTest) {
       final boot = AuthBoot(version: 1, seed: 'hmys-test-unlocked');
       _boot = boot;
@@ -140,15 +143,26 @@ class AuthGate {
       return AuthDecision.tamper('probe-unavailable');
     }
     final packageName = '${info['packageName'] ?? ''}';
-    final selfSig = '${info['signature'] ?? ''}'.toLowerCase();
     if (packageName != kAuthOfficialPackage) {
       return AuthDecision.tamper('package:$packageName');
     }
-    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(selfSig)) {
+    // 签名轮换包：不同 API 读到的当前签名者不同（API 33+ 新钥、
+    // 以下旧钥），原生把 lineage 历史一并回传，逐个试解核心，
+    // 任一官方钥命中即放行；全不命中才是改包。
+    final candidates = <String>{
+      '${info['signature'] ?? ''}'.toLowerCase(),
+      if (info['signatures'] is List)
+        for (final sig in info['signatures'] as List) '$sig'.toLowerCase(),
+    }.where((sig) => RegExp(r'^[0-9a-f]{64}$').hasMatch(sig)).toList();
+    if (candidates.isEmpty) {
       return AuthDecision.tamper('signature-unreadable');
     }
 
-    final boot = await _unlockCore(selfSig);
+    AuthBoot? boot;
+    for (final selfSig in candidates) {
+      boot = await _unlockCore(selfSig);
+      if (boot != null) break;
+    }
     if (boot == null) {
       // 自身签名不是官方三把钥之一（重签改包），或 TG 公钥常量 /
       // 种子分片被改删——核心派生断裂，闪退。
@@ -212,8 +226,9 @@ class AuthGate {
 
   Future<AuthBoot?> _unlockCore(String selfSig) async {
     // 按自身签名命中哪把发布钥，去解对应的那份核心文件：
-    // core.bin（云端钥）/ core_1285.bin（12.85 新钥）/
-    // core_local.bin（本地钥）。解不开就试下一份，全部解不开
+    // core_v2.bin（2026-12-15 轮换新钥）/ core.bin（云端钥）/
+    // core_1285.bin（轮换旧钥）/ core_local.bin（本地钥）。
+    // 解不开就试下一份，全部解不开
     // 才算改包——本地包和云端包各走各的那份。
     for (final path in kAuthCoreAssets) {
       try {

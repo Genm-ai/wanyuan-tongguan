@@ -21,10 +21,10 @@ const List<String> kBottomNavFormalOrder = <String>[
   'mine',
 ];
 
-/// 鸿蒙影视实验版底栏（用户 2026-12-14 定版）：小说/短剧/影视/
-/// 漫画/听书进底部导航，打开哪个顶部只显哪个区的站点分类；
-/// 演员库/直播/书架默认隐藏（长按编辑/管理页可恢复），网盘/
-/// 我的保留。正式版不用此序，零变化。
+/// 测试版底栏序（用户 2026-12-14 定版，2026-12-15 整树覆盖
+/// 正式版同序）：小说/短剧/影视/漫画/听书进底部导航，打开哪个
+/// 顶部只显哪个区的站点分类；演员库/直播/书架默认隐藏（分组
+/// 底栏组内仍可达），网盘/我的保留。空壳版仍用正式序。
 const List<String> kBottomNavHmysOrder = <String>[
   'home',
   'novel',
@@ -40,11 +40,11 @@ const List<String> kBottomNavHmysOrder = <String>[
 ];
 
 const List<String> kBottomNavDefaultOrder =
-    kHmysTest ? kBottomNavHmysOrder : kBottomNavFormalOrder;
+    kHmysUi ? kBottomNavHmysOrder : kBottomNavFormalOrder;
 
-/// 实验版默认隐藏集（正式版为空）。
+/// 默认隐藏集（测试版界面口径，正式版同；空壳版为空）。
 const Set<String> kBottomNavDefaultHidden =
-    kHmysTest ? <String>{'actress', 'live', 'library'} : <String>{};
+    kHmysUi ? <String>{'actress', 'live', 'library'} : <String>{};
 
 const String kBottomNavOrderKey = 'bottom_nav_order_v1';
 const String kBottomNavHiddenKey = 'bottom_nav_hidden_v1';
@@ -117,10 +117,11 @@ List<String> visibleBottomNavIds(BottomNavState state) => <String>[
 List<String> bottomNavVisibleIdsFor(
   BottomNavState state, {
   required bool adultEnabled,
-  bool hmysTest = kHmysTest,
+  bool hmysTest = kHmysUi,
 }) {
-  // 实验版独立包名无覆盖装残留，隐藏集照单全收（演员库/直播
-  // 默认隐藏靠它）；正式版守卫不变：直播常驻、18 开演员库必显。
+  // 测试版界面口径（正式版同）：隐藏集照单全收（演员库/直播
+  // 默认隐藏靠它，分组底栏组内入口不受此影响）；空壳版守卫
+  // 不变：直播常驻、18 开演员库必显。
   if (hmysTest) {
     return [
       for (final id in state.order)
@@ -238,10 +239,10 @@ class BottomNavPrefs extends ChangeNotifier {
   }
 }
 
-/// 鸿蒙影视实验版底栏分组（2026-12-14 用户定版）：多媒体包括
-/// 短剧/点播/演员库/网盘，阅读包括小说/漫画/听书，中间是
-/// 短剧全屏视频流直达。直播随多媒体、书架随阅读（不丢入口，
-/// 排在组尾）；正式版不用分组，零变化。
+/// 底栏分组（2026-12-14 用户定版，2026-12-15 正式版同分组）：
+/// 多媒体包括短剧/点播/演员库/网盘，阅读包括小说/漫画/听书，
+/// 中间是短剧全屏视频流直达。直播随多媒体、书架随阅读（不丢
+/// 入口，排在组尾）。
 class BottomNavGroup {
   const BottomNavGroup({
     required this.id,

@@ -1250,7 +1250,7 @@ class _HomePageState extends ConsumerState<HomePage> {
   /// 实验版首页不用顶部头像行（用户 2026-12-14 20:43 令整行删除）；
   /// 各区锁区页的头像切站行保留，正式版零变化。
   bool get _hideHeroRow =>
-      (widget.hmysTestOverride ?? kHmysTest) &&
+      (widget.hmysTestOverride ?? kHmysUi) &&
       widget.lockedZoneLabel == '推荐';
 
   @override

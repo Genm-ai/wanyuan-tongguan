@@ -86,11 +86,11 @@ void main() {
       hidden: {'actress'},
     );
     expect(
-      bottomNavVisibleIdsFor(state, adultEnabled: true),
+      bottomNavVisibleIdsFor(state, adultEnabled: true, hmysTest: false),
       contains('actress'),
     );
     expect(
-      bottomNavVisibleIdsFor(state, adultEnabled: false),
+      bottomNavVisibleIdsFor(state, adultEnabled: false, hmysTest: false),
       isNot(contains('actress')),
     );
   });

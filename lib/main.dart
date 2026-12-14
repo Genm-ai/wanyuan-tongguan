@@ -955,9 +955,9 @@ class _RootShellState extends State<RootShell>
         _pageTabIds[_index] == 'actress') {
       _index = 0;
     }
-    // 开 18 演员库必显：清覆盖装残留的隐藏集（实验版默认隐藏
-    // 演员库是用户定版底栏，不自动恢复）。
-    if (!kHmysTest && MidnightGate.activated.value) {
+    // 开 18 演员库必显：清覆盖装残留的隐藏集（测试版界面默认
+    // 隐藏演员库是用户定版底栏，正式版同口径不自动恢复）。
+    if (!kHmysUi && MidnightGate.activated.value) {
       unawaited(_bottomNavPrefs.restore('actress'));
     }
     setState(() {});
@@ -1009,15 +1009,15 @@ class _RootShellState extends State<RootShell>
     // 返回选择页签（实验版）：各区顶部/页内入口点开选择面板，
     // 选中即切底栏页签；可选序列与底栏可见序列同口径。
     // 分组底栏后可选序列 = 两组子页签全集 + 首页/我的。
-    final tabPickerIds = kHmysTest ? kHmysTabPickerIds : const <String>[];
+    final tabPickerIds = kHmysUi ? kHmysTabPickerIds : const <String>[];
     void pickTab(String picked) {
       // 选择页签里的短剧是短剧区列表，全屏流只走中间圆钮。
-      if (kHmysTest && picked == 'drama') {
+      if (kHmysUi && picked == 'drama') {
         requestDramaEntry(fullscreenFeed: false);
       }
       _selectTab(_pageTabIds.indexOf(picked));
     }
-    final zoneLabel = kHmysTest ? kHmysZoneTabLabels[id] : null;
+    final zoneLabel = kHmysUi ? kHmysZoneTabLabels[id] : null;
     if (zoneLabel != null) {
       return HomePage(
         scrollController: id == 'home' ? _homeScroll : null,
@@ -1045,7 +1045,7 @@ class _RootShellState extends State<RootShell>
       // 网盘底部页签：顶部只显网盘分类（多媒体/自动化离线/账号管理）。
       'cloud' => CloudTabPage(
         tabPickerIds: tabPickerIds,
-        onPickTab: kHmysTest ? pickTab : null,
+        onPickTab: kHmysUi ? pickTab : null,
       ),
       _ => const MinePage(),
     };
@@ -1280,7 +1280,7 @@ class _RootShellState extends State<RootShell>
           ? BorderRadius.circular(28)
           : BorderRadius.vertical(top: Radius.circular(navTokens.navRadius));
       // 实验版分组底栏：首页|多媒体|短剧(中间全屏流)|阅读|我的。
-      final Widget navBar = kHmysTest
+      final Widget navBar = kHmysUi
           ? GroupedBottomNavBar(
               selectedId: _pageTabIds[_index],
               selectedColor: eink ? Colors.black : HomePalette.accent,
@@ -1543,7 +1543,7 @@ class _RootShellState extends State<RootShell>
                             // 正式版口径不变：墨水屏实色；短剧 tab 背后是每帧
                             // 变化的视频流，BackdropFilter 每帧重算模糊 GPU
                             // 满负荷，改同色静态半透明底，切出后恢复毛玻璃。
-                            child: kHmysTest
+                            child: kHmysUi
                                 ? GroupedGlassNavShell(
                                     borderRadius: navRadius,
                                     bottomInset: restingBottomInset,

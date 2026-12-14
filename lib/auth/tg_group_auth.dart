@@ -63,8 +63,9 @@ class TgGroupAuth {
   final ValueNotifier<int?> remainingSeconds = ValueNotifier(null);
 
   /// 只对内置版 Android 生效：空壳版不鉴权，桌面/测试无包签名概念。
-  /// 鸿蒙影视实验版先免鉴权休眠（用户 2026-12-14 定版）：TG 群
-  /// 鉴权/签到门/内置源装载门全不锁，等通知再加。
+  /// 测试版免鉴权休眠（身份开关 kHmysTest）：TG 群鉴权/签到门/
+  /// 内置源装载门全不锁。正式版整树换测试版界面后鉴权保留，
+  /// 不带此 define 照常锁（2026-12-15 用户令）。
   bool get enforced =>
       _debugEnforcedOverride ??
       (!kShellOnly && !kHmysTest && Platform.isAndroid);
