@@ -181,6 +181,14 @@ void main() {
     );
     expect(brandIndex, greaterThanOrEqualTo(0));
     expect(categoryIndex, brandIndex + 1);
+    // 胶卷轮播与视频列表之间一条美化分隔线（用户 2026-12-14
+    // 18:28 令）：排在分类行与胶卷带之后、视频网格之前，
+    // 渲染出一件。
+    final dividerIndex = indexOfChild(
+      (child) => child.key == const Key('film_strip_divider'),
+    );
+    expect(dividerIndex, greaterThan(categoryIndex));
+    expect(find.byKey(const Key('film_strip_divider')), findsOneWidget);
     expect(tester.takeException(), isNull);
     // 冲掉页面里 10 秒的待处理定时器，免得用例尾巴报 pending。
     await tester.pump(const Duration(seconds: 11));

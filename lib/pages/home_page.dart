@@ -61,7 +61,6 @@ import '../widgets/home_shuffle_rail.dart';
 import '../widgets/home/home_skeleton.dart';
 import '../widgets/home/home_tab_bar.dart';
 import '../widgets/home/pinned_sliver_header.dart';
-import '../widgets/tab_picker_return_bar.dart';
 import '../widgets/tab_swipe_area.dart';
 import 'adult_novels_page.dart';
 import 'cached_book_reader.dart';
@@ -120,8 +119,8 @@ class HomePage extends ConsumerStatefulWidget {
   final bool active;
 
   /// 返回选择页签（实验版）：本页底栏页签 id + 可选页签序列 +
-  /// 选中回调；三者齐备且锁区时顶部常驻返回入口（点播/影视
-  /// 区除外，用户令删黑条、返回走底栏首槽）。正式版恒空。
+  /// 选中回调；顶部黑底返回条已全删（用户 2026-12-14 令），
+  /// 返回走底栏首槽，此三参保留供壳层传参口径不变。正式版恒空。
   final String? tabId;
   final List<String> tabPickerIds;
   final ValueChanged<String>? onPickTab;
@@ -1323,23 +1322,12 @@ class _HomePageState extends ConsumerState<HomePage> {
                             parent: AlwaysScrollableScrollPhysics(),
                           ),
                           slivers: [
-                            // 返回选择页签（实验版锁区页）：顶部常驻，
-                            // 点开页签选择面板，不被锁在本区出不来。
-                            // 点播（影视）区例外（用户 2026-12-14
-                            // 18:27 令）：顶部黑底白字条删掉，头像
-                            // 品牌行上移顶到最上，返回走底栏首槽。
-                            if (widget.lockedZoneLabel != null &&
-                                widget.lockedZoneLabel != '影视' &&
-                                widget.tabId != null &&
-                                widget.onPickTab != null)
-                              PinnedSliverHeader(
-                                extent: TabPickerReturnBar.height,
-                                child: TabPickerReturnBar(
-                                  currentId: widget.tabId!,
-                                  tabIds: widget.tabPickerIds,
-                                  onSelect: widget.onPickTab!,
-                                ),
-                              ),
+                            // 各锁区顶部黑底白字「返回选择页签」条
+                            // 全删（用户 2026-12-14 18:27 点播区令、
+                            // 18:33 扩到其他区域，演员库不用）：头像
+                            // 品牌行上移顶到最上，各区分类行紧跟
+                            // 品牌行、占头像行原来的位置，返回走
+                            // 底栏首槽返回按钮。
                             // 影视区固定区（2026-12-09 用户令）：分类胶囊行
                             // 及以上（品牌行/顶部分类/胶卷带/分类行）全部
                             // 固定，只有下方视频网格滚动。
@@ -1393,6 +1381,15 @@ class _HomePageState extends ConsumerState<HomePage> {
                                     : kFilmStripPreviewHeight,
                                 child: _filmStripChild(state),
                               ),
+                            // 点播（影视）锁区（用户 2026-12-14
+                            // 18:28 令）：胶卷轮播与下方视频列表
+                            // 之间一条美化线条分开。分类已上移到
+                            // 胶卷带之前，胶卷带正下方就是视频
+                            // 网格。正式版胶卷带下方是分类行，
+                            // 不加线零变化。
+                            if (_isFilmTab(state) &&
+                                widget.lockedZoneLabel == '影视')
+                              _filmStripDividerSliver(),
                             if (_isFilmTab(state) &&
                                 widget.lockedZoneLabel != '影视')
                               _filmCategorySliver(),
@@ -1773,6 +1770,51 @@ class _HomePageState extends ConsumerState<HomePage> {
     child: KeyedSubtree(
       key: const Key('film_category_row'),
       child: _filmCategoryChild(),
+    ),
+  );
+
+  /// 胶卷轮播与视频列表之间的美化分隔线（点播锁区，用户
+  /// 2026-12-14 18:28 令）：金色渐变细线两端淡出、中央一颗
+  /// 小菱形，跟品牌行金字同色系；随固定区常驻，视频网格在
+  /// 线下方滚动，分界不跟着滚走。
+  Widget _filmStripDividerSliver() => PinnedSliverHeader(
+    extent: 18,
+    child: KeyedSubtree(
+      key: const Key('film_strip_divider'),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Row(
+          children: [
+            Expanded(child: _filmStripDividerLine(toCenter: true)),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Transform.rotate(
+                angle: math.pi / 4,
+                child: Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: moyiGold,
+                    borderRadius: BorderRadius.circular(1.5),
+                  ),
+                ),
+              ),
+            ),
+            Expanded(child: _filmStripDividerLine(toCenter: false)),
+          ],
+        ),
+      ),
+    ),
+  );
+
+  Widget _filmStripDividerLine({required bool toCenter}) => Container(
+    height: 1.2,
+    decoration: BoxDecoration(
+      gradient: LinearGradient(
+        colors: toCenter
+            ? [moyiGold.withValues(alpha: 0), moyiGold.withValues(alpha: 0.85)]
+            : [moyiGold.withValues(alpha: 0.85), moyiGold.withValues(alpha: 0)],
+      ),
     ),
   );
 
