@@ -267,9 +267,29 @@ class _LivePageState extends State<LivePage> {
       unawaited(_player?.pause());
     } else {
       _sleepTimer.pausePlayback = _pauseInlineHandler;
+      // 切回直播页自愈：装完插件回来内置源不许消失——强制
+      // 复验抽齐与落盘文件，当前源频道空/报错时换同 id
+      // 内置源或默认内置源重载（页保活 initState 只跑一次，
+      // 此前装插件后回来没人再验）。
+      unawaited(_recoverBuiltinOnVisible());
       if (!_fullscreenOpened) {
         _resumeInline();
       }
+    }
+  }
+
+  Future<void> _recoverBuiltinOnVisible() async {
+    await LiveSources.ensureBuiltinLoaded(force: true);
+    if (!mounted || _loading) return;
+    if (_channels.isNotEmpty && _error == null) return;
+    final sameId = LiveSources.byId(_source.id);
+    if (sameId != null && !identical(sameId, _source)) {
+      unawaited(_loadSource(sameId));
+    } else if (_source.id == 'bilibili' &&
+        LiveSources.defaultSource.id != 'bilibili') {
+      unawaited(_loadSource(LiveSources.defaultSource));
+    } else if (_channels.isEmpty) {
+      unawaited(_loadSource(_source));
     }
   }
 
@@ -807,7 +827,7 @@ class _LivePageState extends State<LivePage> {
     // 有人快有人慢（2026-12-13 定根）。已齐时 3 秒足够。
     // 内置 26 源直读随包资产，不再等站点库装载；站点库只补
     // 额外行，最多等 3 秒。
-    await LiveSources.ensureBuiltinLoaded().timeout(
+    await LiveSources.ensureBuiltinLoaded(force: true).timeout(
       const Duration(seconds: 30),
       onTimeout: () {},
     );

@@ -243,6 +243,7 @@ class LiveSubscriptionStore extends ChangeNotifier {
 
   List<LiveSubscription> _items = const [];
   bool _loaded = false;
+  Future<List<LiveSubscription>>? _loadFlight;
 
   List<LiveSubscription> get items => List.unmodifiable(_items);
 
@@ -257,13 +258,21 @@ class LiveSubscriptionStore extends ChangeNotifier {
   void resetForTest() {
     _items = const [];
     _loaded = false;
+    _loadFlight = null;
     fetchTextForTest = null;
   }
 
   /// 读盘（进程内只读一次，后续靠内存 + 每次写盘同步）；
   /// 首次读时顺带把老单槽导入迁成一条订阅（见文件头注释）。
-  Future<List<LiveSubscription>> load() async {
-    if (_loaded) return items;
+  Future<List<LiveSubscription>> load() {
+    if (_loaded) return Future.value(items);
+    // 单飞：此前先置 _loaded 再 await 读盘，装直播包的
+    // upsertMarket 并发调 load 会拿到空表先落盘，随后读盘
+    // 那程回来把 _items 覆回旧表——刚装的直播源当场消失。
+    return _loadFlight ??= _loadInner().whenComplete(() => _loadFlight = null);
+  }
+
+  Future<List<LiveSubscription>> _loadInner() async {
     _loaded = true;
     try {
       final preferences = await SharedPreferences.getInstance();

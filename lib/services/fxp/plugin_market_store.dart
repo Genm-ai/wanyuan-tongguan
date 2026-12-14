@@ -532,7 +532,23 @@ class PluginMarketStore {
   }
 
   /// 安装一个条目：下载 → 校验 → 解包 → 按载荷类型落进本树。
+  /// 装完任何插件（合集/单站/直播包/idj/enc）都强制复验
+  /// 随包内置直播 28 源：装插件不许把内置源弄没（2026-12-14
+  /// 用户报装完插件直播源消失，此前只有合集路验齐）。
   Future<MarketInstallOutcome> install(
+    MarketPluginEntry entry, {
+    MarketProgress? onProgress,
+  }) async {
+    final outcome = await _installInner(entry, onProgress: onProgress);
+    if (outcome.ok) {
+      try {
+        await LiveSources.ensureBuiltinLoaded(force: true);
+      } catch (_) {}
+    }
+    return outcome;
+  }
+
+  Future<MarketInstallOutcome> _installInner(
     MarketPluginEntry entry, {
     MarketProgress? onProgress,
   }) async {

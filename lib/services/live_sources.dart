@@ -707,13 +707,39 @@ class LiveSources {
     Future<String> Function(String asset)? assetTextLoader,
     Future<List<int>> Function(String asset)? assetBytesLoader,
     Future<Directory> Function()? supportDirProvider,
-  }) {
-    if (assetBuiltinComplete) return Future.value();
+
+    /// 强制复验（装完插件/进直播页时用）：绕过 30 秒节流，
+    /// 已抽齐也要验落盘 m3u 文件还在——装插件期间文件被
+    /// 覆盖/清掉时内存里「抽齐」是假的，频道恒空看起来
+    /// 就是内置源没了（2026-12-14 用户报装完插件直播源
+    /// 消失）。文件缺失/为空即清内存态重抽。
+    bool force = false,
+  }) async {
+    if (assetBuiltinComplete) {
+      if (!force) return;
+      var intact = true;
+      for (final src in assetBuiltin) {
+        if (src.protocol != LiveProtocol.list) continue;
+        try {
+          final file = File(src.endpoint);
+          if (!await file.exists() || await file.length() == 0) {
+            intact = false;
+            break;
+          }
+        } catch (_) {
+          intact = false;
+          break;
+        }
+      }
+      if (intact) return;
+      assetBuiltin = <LiveSource>[];
+    }
     final last = _lastBuiltinAttemptAt;
-    if (assetBuiltin.isNotEmpty &&
+    if (!force &&
+        assetBuiltin.isNotEmpty &&
         last != null &&
         DateTime.now().difference(last) < const Duration(seconds: 30)) {
-      return Future.value();
+      return;
     }
     _lastBuiltinAttemptAt = DateTime.now();
     return _ensureBuiltinFlight ??= _ensureBuiltinLoadedInner(
