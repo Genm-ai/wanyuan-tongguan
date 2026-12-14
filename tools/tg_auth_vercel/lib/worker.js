@@ -58,6 +58,10 @@
 //                    管理员 /bugs 拉清单派工改善；每人每天限 5 条防刷。
 //   feedback:pending:<tg_id> → {exp}  点了反馈按钮/发了空 /feedback 后
 //                    10 分钟内下一条私聊文字/截图按反馈收。
+//   checkin:pending_delete → [{chat_id, message_id, delete_at, bot}]
+//                    签到战绩卡待删队列（2026-12-14 用户令「签到
+//                    信息发群里停留60秒自动消失」）：发卡即落队列，
+//                    waitUntil 延时删 + 后续请求顺带清过期双保险。
 
 const REG_TTL_SECONDS = 24 * 3600; // 未绑定 ID 有效期 24 小时（2026-12-13 用户令），过期作废；一号只领一个，换 ID 旧报废
 // KV 多留 1 小时：过期码能明示 expired、已用码能幂等回放/明示 used，
@@ -488,6 +492,11 @@ async function unbindTg(env, tgId) {
 //   同一份存储，签到记录只有一份、按天幂等不双记）；任一路限流/
 //   连不上时壳签到门不锁人（状态未知不盖页，凭证有效期内放行）；
 //   整天签不了漏签 1 天自动补签不断连签（见 checkinStreakAliveDay）。
+// - 战绩卡停留 60 秒自动消失（2026-12-14 用户令）：只删签到信息，
+//   新版通知/注册邀请等其他群通知不自动删。服务端无长驻进程，
+//   双保险：发卡先落待删队列（防函数回收丢删），waitUntil 延时
+//   60 秒删；waitUntil 被平台回收/额度满落不了队列时，后续任意
+//   请求顺带清过期队列补删。删失败不重试、不刷屏。
 // ---------------------------------------------------------------------------
 
 const CHECKIN_TZ_OFFSET_SECONDS = 8 * 3600; // 按北京时间算「今天」。
@@ -718,9 +727,123 @@ function checkinCardText(user, card) {
     '签到后才能进软件界面。';
 }
 
+// 战绩卡 60 秒自动消失：待删队列落存储 + waitUntil 延时删 +
+// 后续请求顺带清过期。队列只装签到卡，其他群通知不进队列。
+const CHECKIN_CARD_DELETE_SECONDS = 60;
+const CHECKIN_PENDING_DELETE_KEY = 'checkin:pending_delete';
+const CHECKIN_PENDING_DELETE_MAX = 500;
+// 顺带清节流：同一 isolate 10 秒内只查一次队列，/check 等高频
+// 请求不被拖慢；群里签到高峰请求密，过期卡最迟多停几秒。
+const CHECKIN_SWEEP_THROTTLE_SECONDS = 10;
+const checkinSweepAt = new WeakMap();
+// 队列读写串行化（同 isolate 内）：入队与清队列并发不互相覆写丢条。
+const checkinQueueLocks = new WeakMap();
+function withCheckinQueueLock(env, fn) {
+  const prev = checkinQueueLocks.get(env.TG_AUTH) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  checkinQueueLocks.set(env.TG_AUTH, run.catch(() => {}));
+  return run;
+}
+
+async function checkinPendingDeletes(env) {
+  const raw = await safeGet(env, CHECKIN_PENDING_DELETE_KEY);
+  if (!raw) return [];
+  try {
+    const list = JSON.parse(raw);
+    return Array.isArray(list)
+      ? list.filter((e) => e && e.chat_id != null && e.message_id != null)
+      : [];
+  } catch (_) { return []; }
+}
+
+// 发卡的机器人是哪台：删消息必须用发卡那台的 token（机器人删
+// 自己消息不用管理员权限，跨机器人删要管理员且易失败）。
+function checkinCardBotSlot(env) {
+  return env.BOT_TOKEN_2 && env.BOT_TOKEN === env.BOT_TOKEN_2 ? '2' : '1';
+}
+function checkinDeleteEnv(env, entry) {
+  const token = entry.bot === '2'
+    ? (env.BOT_TOKEN_2 || env.BOT_TOKEN)
+    : env.BOT_TOKEN;
+  return token ? { ...env, BOT_TOKEN: token } : null;
+}
+
+async function deleteCheckinCard(env, fetchImpl, entry) {
+  const denv = checkinDeleteEnv(env, entry);
+  if (!denv) return false;
+  try {
+    const res = await tgApi(denv, 'deleteMessage', {
+      chat_id: entry.chat_id,
+      message_id: entry.message_id,
+    }, fetchImpl);
+    return res?.ok === true;
+  } catch (_) { return false; }
+}
+
+// 清过期队列：到期的逐条删，成败都出队不重试（消息已被手动删/
+// 超 48 小时删不掉时重试只会刷 API）。返回本轮处理过的 message_id
+// 集合，供 waitUntil 路判断要不要直删兜底。
+async function sweepCheckinCardDeletes(env, fetchImpl, now) {
+  return withCheckinQueueLock(env, async () => {
+    const queue = await checkinPendingDeletes(env);
+    const due = queue.filter((e) => (e.delete_at ?? 0) <= now());
+    if (!due.length) return new Set();
+    const keep = queue.filter((e) => (e.delete_at ?? 0) > now());
+    for (const entry of due) {
+      await deleteCheckinCard(env, fetchImpl, entry);
+    }
+    if (keep.length) {
+      await safePut(env, CHECKIN_PENDING_DELETE_KEY, JSON.stringify(keep));
+    } else {
+      await safeDelete(env, CHECKIN_PENDING_DELETE_KEY);
+    }
+    return new Set(due.map((e) => String(e.message_id)));
+  });
+}
+
+// 后续请求顺带清：节流后查队列，过期即删。waitUntil 延时删被
+// 平台回收时靠这条补删，群越活跃删得越准时。
+async function maybeSweepCheckinCardDeletes(env, fetchImpl, now) {
+  const last = checkinSweepAt.get(env.TG_AUTH) ?? 0;
+  if (now() - last < CHECKIN_SWEEP_THROTTLE_SECONDS) return;
+  checkinSweepAt.set(env.TG_AUTH, now());
+  await sweepCheckinCardDeletes(env, fetchImpl, now).catch(() => {});
+}
+
+// 发卡后登记 60 秒自动删：先落队列（函数回收也不丢），再用
+// waitUntil 延时删（平台支持时准时消失）；落队列失败（额度满）
+// 仍靠 waitUntil 直删兜底，两条都丢才留卡，不假装已删。
+async function scheduleCheckinCardDelete(env, fetchImpl, now, entry,
+  { waitUntil = null, delay = null } = {}) {
+  const queued = await withCheckinQueueLock(env, async () => {
+    const queue = await checkinPendingDeletes(env);
+    if (!queue.some((e) => String(e.message_id) === String(entry.message_id) &&
+        String(e.chat_id) === String(entry.chat_id))) {
+      queue.push(entry);
+    }
+    const trimmed = queue.slice(-CHECKIN_PENDING_DELETE_MAX);
+    return safePut(env, CHECKIN_PENDING_DELETE_KEY, JSON.stringify(trimmed));
+  }).catch(() => false);
+  if (typeof waitUntil === 'function') {
+    const wait = delay ??
+      ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    try {
+      waitUntil((async () => {
+        await wait(CHECKIN_CARD_DELETE_SECONDS * 1000);
+        const done = await sweepCheckinCardDeletes(env, fetchImpl, now)
+          .catch(() => new Set());
+        if (!done.has(String(entry.message_id))) {
+          await deleteCheckinCard(env, fetchImpl, entry);
+        }
+      })());
+    } catch (_) {}
+  }
+  return queued;
+}
+
 async function sendCheckinCardToGroup(env, fetchImpl, user, card) {
   const chatId = await groupChatId(env);
-  if (!chatId) return false;
+  if (!chatId) return null;
   const res = await tgApi(env, 'sendMessage', {
     chat_id: chatId,
     parse_mode: 'HTML',
@@ -731,13 +854,21 @@ async function sendCheckinCardToGroup(env, fetchImpl, user, card) {
       { text: '直接签到', callback_data: 'checkin' },
     ]] },
   }, fetchImpl);
-  return res?.ok === true;
+  if (res?.ok !== true) return null;
+  return {
+    chat_id: res.result?.chat?.id ?? chatId,
+    message_id: res.result?.message_id ?? null,
+  };
 }
 
 // 签到主路：面板 /api/checkin 与机器人「直接签到」按钮共用。
 // 返回 {ok, already, ...战绩卡} / {error}。
 async function doCheckin(env, fetchImpl, now, user,
-  { member: prefetched = null } = {}) {
+  { member: prefetched = null, waitUntil = null, delay = null } = {}) {
+  // waitUntil/delay 由入口经 deps 注入 env（CF ctx / Vercel
+  // request-context），面板与机器人两路签到共用。
+  waitUntil = waitUntil ?? env.WAIT_UNTIL ?? null;
+  delay = delay ?? env.BG_DELAY ?? null;
   const tgId = user.id;
   const today = checkinDay(now());
   let perKv = checkinCache.get(env.TG_AUTH);
@@ -794,9 +925,20 @@ async function doCheckin(env, fetchImpl, now, user,
   if (!perKv) { perKv = new Map(); checkinCache.set(env.TG_AUTH, perKv); }
   perKv.set(String(tgId), card);
   // 签到完成显示在群里（用户令）；发群失败不回滚签到，
-  // 重复签到不重发防刷屏。
-  card.group_sent = await sendCheckinCardToGroup(env, fetchImpl, user, card)
-    .catch(() => false);
+  // 重复签到不重发防刷屏。战绩卡停留 60 秒自动消失（用户令）：
+  // 发卡拿到 message_id 即登记待删，拿不到 id 不登记不假装。
+  const sentCard = await sendCheckinCardToGroup(env, fetchImpl, user, card)
+    .catch(() => null);
+  card.group_sent = Boolean(sentCard);
+  if (sentCard?.message_id != null) {
+    card.group_delete_at = now() + CHECKIN_CARD_DELETE_SECONDS;
+    await scheduleCheckinCardDelete(env, fetchImpl, now, {
+      chat_id: sentCard.chat_id,
+      message_id: sentCard.message_id,
+      delete_at: card.group_delete_at,
+      bot: checkinCardBotSlot(env),
+    }, { waitUntil, delay }).catch(() => false);
+  }
   return card;
 }
 
@@ -1782,6 +1924,12 @@ async function handleRequestInner(request, env, deps = {}) {
   const fetchImpl = deps.fetch ?? fetch;
   const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
   const url = new URL(request.url);
+  // 后台延时任务通道（签到卡 60 秒自动删）：入口注入 deps.waitUntil
+  // 后挂 env 透传到签到主路；没有也不挡功能，靠顺带清队列补删。
+  if (deps.waitUntil || deps.delay) {
+    env = { ...env, WAIT_UNTIL: deps.waitUntil ?? null,
+      BG_DELAY: deps.delay ?? null };
+  }
 
   // 2026-12-13 迁 Vercel：CF 令牌无 DNS 权限改不了 tgauth 解析，
   // CF 版退为反向代理（只转发不写 KV，Workers 请求额度远未满），
@@ -1798,6 +1946,10 @@ async function handleRequestInner(request, env, deps = {}) {
       body: body || undefined,
     });
   }
+
+  // 签到卡待删队列顺带清（节流 10 秒/isolate）：waitUntil 延时删
+  // 被平台回收时，后续任意请求到点补删，卡不长期留在群里。
+  await maybeSweepCheckinCardDeletes(env, fetchImpl, now);
 
   if (request.method === 'GET') {
     if (url.pathname === '/panel') {
@@ -2383,8 +2535,10 @@ async function handleRequestInner(request, env, deps = {}) {
 }
 
 export default {
-  fetch(request, env) {
-    return handleRequest(request, env);
+  fetch(request, env, ctx) {
+    return handleRequest(request, env, {
+      waitUntil: ctx?.waitUntil ? ctx.waitUntil.bind(ctx) : null,
+    });
   },
 };
 

@@ -1306,3 +1306,93 @@ test('段德收反馈：私聊/群里/面板收存+回执+管理员清单+限流
   assert.match(html, /反馈问题/);
   assert.match(html, /doFeedback/);
 });
+
+test('签到卡 60 秒自动消失：waitUntil 延时删 + 队列落盘', async () => {
+  const { env } = await makeEnv();
+  const sent = [];
+  let now = 1_700_000_000;
+  let nextId = 700;
+  const fetchImpl = async (url, init = {}) => {
+    const payload = JSON.parse(init.body);
+    sent.push({ url, payload });
+    if (url.endsWith('/getChatMember')) {
+      return { json: async () => ({ ok: true, result: { status: 'member' } }) };
+    }
+    if (url.endsWith('/sendMessage')) {
+      return { json: async () => ({ ok: true, result: {
+        message_id: ++nextId, chat: { id: payload.chat_id } } }) };
+    }
+    return { json: async () => ({ ok: true, result: true }) };
+  };
+  const bg = [];
+  const delays = [];
+  let releaseDelay;
+  const deps = { fetch: fetchImpl, now: () => now,
+    waitUntil: (p) => bg.push(p),
+    delay: (ms) => { delays.push(ms);
+      return new Promise((resolve) => { releaseDelay = resolve; }); } };
+  const initData = await makeInitData('test-bot-token',
+    { id: 42, first_name: '小明' }, now);
+  const res = await (await handleRequest(
+    req('/api/checkin', { initData }), env, deps)).json();
+  assert.equal(res.checkin.group_sent, true);
+  assert.equal(res.checkin.group_delete_at, 1_700_000_000 + 60);
+  // 发卡即落待删队列（函数回收也不丢），只装签到卡一条。
+  const queue = JSON.parse(env.TG_AUTH.map.get('checkin:pending_delete'));
+  assert.equal(queue.length, 1);
+  assert.equal(queue[0].message_id, 701);
+  assert.equal(String(queue[0].chat_id), '-1004456248152');
+  assert.equal(queue[0].delete_at, 1_700_000_060);
+  // waitUntil 延时 60 秒后删卡、清队列。
+  assert.equal(bg.length, 1);
+  now += 60;
+  releaseDelay();
+  await bg[0];
+  assert.deepEqual(delays, [60_000]);
+  const deletes = sent.filter((m) => m.url.endsWith('/deleteMessage'));
+  assert.equal(deletes.length, 1);
+  assert.equal(deletes[0].payload.message_id, 701);
+  assert.equal(String(deletes[0].payload.chat_id), '-1004456248152');
+  assert.equal(env.TG_AUTH.map.has('checkin:pending_delete'), false);
+});
+
+test('签到卡自动消失兜底：无 waitUntil 靠后续请求顺带清，删失败不重试', async () => {
+  const { env } = await makeEnv();
+  const sent = [];
+  let now = 1_700_000_000;
+  const fetchImpl = async (url, init = {}) => {
+    const payload = JSON.parse(init.body);
+    sent.push({ url, payload });
+    if (url.endsWith('/getChatMember')) {
+      return { json: async () => ({ ok: true, result: { status: 'member' } }) };
+    }
+    if (url.endsWith('/sendMessage')) {
+      return { json: async () => ({ ok: true, result: {
+        message_id: 888, chat: { id: payload.chat_id } } }) };
+    }
+    if (url.endsWith('/deleteMessage')) {
+      // 删失败（已被手动删等）：出队不重试、不刷屏。
+      return { json: async () => ({ ok: false,
+        description: 'message to delete not found' }) };
+    }
+    return { json: async () => ({ ok: true, result: true }) };
+  };
+  const deps = { fetch: fetchImpl, now: () => now };
+  const initData = await makeInitData('test-bot-token',
+    { id: 42, first_name: '小明' }, now);
+  await handleRequest(req('/api/checkin', { initData }), env, deps);
+  assert.equal(JSON.parse(
+    env.TG_AUTH.map.get('checkin:pending_delete')).length, 1);
+  // 60 秒内后续请求不删（还没到点）。
+  now += 30;
+  await handleRequest(get('/api/ping'), env, deps);
+  assert.equal(sent.filter((m) => m.url.endsWith('/deleteMessage')).length, 0);
+  // 过 60 秒后任意请求顺带清：删一次、失败也出队。
+  now += 31;
+  await handleRequest(get('/api/ping'), env, deps);
+  assert.equal(sent.filter((m) => m.url.endsWith('/deleteMessage')).length, 1);
+  assert.equal(env.TG_AUTH.map.has('checkin:pending_delete'), false);
+  now += 3600;
+  await handleRequest(get('/api/ping'), env, deps);
+  assert.equal(sent.filter((m) => m.url.endsWith('/deleteMessage')).length, 1);
+});

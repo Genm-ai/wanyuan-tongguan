@@ -56,7 +56,14 @@ export default async function handler(req, res) {
     headers,
     body: body && body.length ? body : undefined,
   });
-  const response = await handleRequest(request, buildEnv());
+  // 签到卡 60 秒自动删的后台通道：Vercel request-context 的
+  // waitUntil（@vercel/functions 同款入口，不引新依赖）；拿不到
+  // 就传 null，worker 靠待删队列+后续请求顺带清补删。
+  const waitUntil = globalThis[Symbol.for('@vercel/request-context')]
+    ?.get?.()?.waitUntil;
+  const response = await handleRequest(request, buildEnv(), {
+    waitUntil: typeof waitUntil === 'function' ? waitUntil : null,
+  });
   res.statusCode = response.status;
   response.headers.forEach((v, k) => res.setHeader(k, v));
   res.end(Buffer.from(await response.arrayBuffer()));
