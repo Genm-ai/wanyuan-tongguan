@@ -1715,21 +1715,39 @@ class _LivePageState extends State<LivePage> {
     );
   }
 
-  /// 悬浮导入钮：紫色圆钮 48×48，点开导入菜单（本地文件 / 远程
-  /// 链接）。key、颜色、尺寸、回调与旧落法一致，只换锚点。
+  /// 悬浮导入钮：药丸钮「+ 站点」（2026-12-14 用户令：换站点
+  /// 按钮加字、字叫「站点」），点开导入菜单（本地文件 / 远程
+  /// 链接）。底色 moyiPurple 在红色主题是黄色，图标与字走
+  /// onAccent 深色，黄底白字看不清（同批截图）。
   Widget _importButton() {
     return Material(
       key: const ValueKey('live-import-add'),
       color: moyiPurple,
-      shape: const CircleBorder(),
+      shape: const StadiumBorder(),
       elevation: 4,
       child: InkWell(
-        customBorder: const CircleBorder(),
+        customBorder: const StadiumBorder(),
         onTap: () => unawaited(_showImportMenu()),
-        child: const SizedBox(
-          width: 48,
+        child: SizedBox(
           height: 48,
-          child: Icon(Icons.add, color: Colors.white),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.add, color: moyiOnAccentNow),
+                const SizedBox(width: 2),
+                Text(
+                  '站点',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    color: moyiOnAccentNow,
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -1771,8 +1789,9 @@ class _LivePageState extends State<LivePage> {
   /// 三列胶囊（魔蚁定版版式）：分组 / 频道 / 线路三列同排、同一
   /// 个 ListView 一起滚、占满全宽（flex 25 / 44 / 26，按修仙版
   /// 页面宽度适配），格高 48、圆角 10；行数取三列最长，短的列
-  /// 空着。选中格底走修仙版主题令牌渐变、字变金（moyiGold，
-  /// 不写死魔蚁黄字色值）。频道列随同一个 ListView 上下滑动；
+  /// 空着。选中格底走主题令牌渐变、字走 onAccent 深色
+  /// （黄底黄字看不见，2026-12-14 用户截图定根）。
+  /// 频道列随同一个 ListView 上下滑动；
   /// 滑到底续载（本地翻页 + 片库远端续页，触发点随列表迁移到
   /// 这里）。线路列是当前频道的线路：只有直连型源（pingtai /
   /// list）可点，点按即切播当前频道该线路；api 型源只展示。
@@ -1838,10 +1857,14 @@ class _LivePageState extends State<LivePage> {
         child: child,
       );
 
+  // 选中格底是 selected→accent 渐变，字色必须走 onAccent
+  // （2026-12-14 用户截图：红色主题选中底黄、字也金黄，
+  // 黄底黄字看不见）。moyiGold 与 accent 同源，压选中底
+  // 必然同色，禁止再用。
   TextStyle _gridCellText(bool selected) => TextStyle(
     fontSize: 13,
-    fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-    color: selected ? moyiGold : moyiBodyOnDark,
+    fontWeight: selected ? FontWeight.w700 : FontWeight.w400,
+    color: selected ? moyiOnAccentNow : moyiBodyOnDark,
   );
 
   Widget _groupCell(
@@ -1897,7 +1920,12 @@ class _LivePageState extends State<LivePage> {
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             if (favourite) ...[
-              Icon(Icons.star_rounded, size: 13, color: moyiGold),
+              Icon(
+                Icons.star_rounded,
+                size: 13,
+                // 选中格黄底上金星同色看不见，随字走 onAccent。
+                color: selected ? moyiOnAccentNow : moyiGold,
+              ),
               const SizedBox(width: 2),
             ],
             Flexible(
