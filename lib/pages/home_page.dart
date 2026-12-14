@@ -120,7 +120,8 @@ class HomePage extends ConsumerStatefulWidget {
   final bool active;
 
   /// 返回选择页签（实验版）：本页底栏页签 id + 可选页签序列 +
-  /// 选中回调；三者齐备且锁区时顶部常驻返回入口。正式版恒空。
+  /// 选中回调；三者齐备且锁区时顶部常驻返回入口（点播/影视
+  /// 区除外，用户令删黑条、返回走底栏首槽）。正式版恒空。
   final String? tabId;
   final List<String> tabPickerIds;
   final ValueChanged<String>? onPickTab;
@@ -1324,7 +1325,11 @@ class _HomePageState extends ConsumerState<HomePage> {
                           slivers: [
                             // 返回选择页签（实验版锁区页）：顶部常驻，
                             // 点开页签选择面板，不被锁在本区出不来。
+                            // 点播（影视）区例外（用户 2026-12-14
+                            // 18:27 令）：顶部黑底白字条删掉，头像
+                            // 品牌行上移顶到最上，返回走底栏首槽。
                             if (widget.lockedZoneLabel != null &&
+                                widget.lockedZoneLabel != '影视' &&
                                 widget.tabId != null &&
                                 widget.onPickTab != null)
                               PinnedSliverHeader(
@@ -1367,6 +1372,14 @@ class _HomePageState extends ConsumerState<HomePage> {
                                 state.tabIndex < homeCategories.length &&
                                 homeCategories[state.tabIndex].label == '短剧')
                               _dramaCategoryStrip(),
+                            // 点播（影视）锁区（用户 2026-12-14
+                            // 18:27 令）：黑条删掉后头像品牌行上移
+                            // 顶替，分类胶囊行放到头像行原来的位置
+                            // ——紧跟品牌行、排在胶卷带之前。正式版
+                            // 影视页签顺序不变（胶卷带在分类行上方）。
+                            if (_isFilmTab(state) &&
+                                widget.lockedZoneLabel == '影视')
+                              _filmCategorySliver(),
                             // 胶片轮播带（2026-12-08 用户令）：影视区分类
                             // 导航行正上方，从右到左滚动、可见卡静音
                             // 预览播放。数据 = 当前站首页推荐前 8 张
@@ -1380,13 +1393,9 @@ class _HomePageState extends ConsumerState<HomePage> {
                                     : kFilmStripPreviewHeight,
                                 child: _filmStripChild(state),
                               ),
-                            if (state.tabIndex >= 0 &&
-                                state.tabIndex < homeCategories.length &&
-                                homeCategories[state.tabIndex].label == '影视')
-                              PinnedSliverHeader(
-                                extent: _filmCategoryExtent(),
-                                child: _filmCategoryChild(),
-                              ),
+                            if (_isFilmTab(state) &&
+                                widget.lockedZoneLabel != '影视')
+                              _filmCategorySliver(),
                             if (state.tabIndex >= 0 &&
                                 state.tabIndex < homeCategories.length &&
                                 homeCategories[state.tabIndex].label == '小说')
@@ -1756,6 +1765,16 @@ class _HomePageState extends ConsumerState<HomePage> {
       categoryId: _filmCategoryId,
     );
   }
+
+  /// 影视分类胶囊行 sliver：正式版排胶卷带下方，点播锁区排
+  /// 品牌行正下方（头像行原位），两处共用同一行不分叉。
+  Widget _filmCategorySliver() => PinnedSliverHeader(
+    extent: _filmCategoryExtent(),
+    child: KeyedSubtree(
+      key: const Key('film_category_row'),
+      child: _filmCategoryChild(),
+    ),
+  );
 
   double _filmCategoryExtent() {
     if (_filmSiteId == null) return 0;

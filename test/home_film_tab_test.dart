@@ -9,6 +9,8 @@ import 'package:fqapp/pages/home_page.dart';
 import 'package:fqapp/pages/home_provider.dart';
 import 'package:fqapp/services/api_client.dart';
 import 'package:fqapp/widgets/home/home_hero.dart';
+import 'package:fqapp/widgets/home/pinned_sliver_header.dart';
+import 'package:fqapp/widgets/tab_swipe_area.dart';
 import 'package:fqapp/widgets/home/home_tab_bar.dart';
 
 /// 首页顶部「影视」tab：短剧与漫剧之间多一个影视 tab，点进去左上角
@@ -120,5 +122,67 @@ void main() {
     expect(find.text('选择站点'), findsOneWidget);
     expect(find.text('测试影视'), findsWidgets);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('点播锁区：无黑底返回条，头像行贴顶，分类行在头像原位', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(400, 850));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    addTearDown(() => tester.pumpWidget(const SizedBox.shrink()));
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [homeProvider.overrideWith(testNotifier)],
+        child: MaterialApp(
+          home: HomePage(
+            lockedZoneLabel: '影视',
+            tabId: 'film',
+            tabPickerIds: const ['home', 'film'],
+            onPickTab: (_) {},
+          ),
+        ),
+      ),
+    );
+    // 站点装载在测试环境不落地（既有影视 tab 用例同因失败），
+    // 只泵几帧让锁区对位生效，不等 settle。
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    // 顶部黑底白字「返回选择页签 当前：影视」条已删。
+    expect(find.byKey(const Key('tab_picker_return')), findsNothing);
+    expect(find.text('返回选择页签'), findsNothing);
+    expect(find.text('当前：影视'), findsNothing);
+    // 头像品牌行上移顶替黑条位置（贴页面顶）。
+    final heroTop = tester.getTopLeft(find.byType(HomeHero)).dy;
+    expect(heroTop, lessThan(1));
+    // 分类胶囊行放到头像行原来的位置：sliver 顺序里紧跟品牌行、
+    // 排在胶卷带之前（站点未装载时行高为 0 不建子件，故查
+    // sliver 列表顺序而不是渲染位置）。
+    final scrollView = tester.widget<CustomScrollView>(
+      find.byKey(const Key('home_feed')),
+    );
+    final slivers = scrollView.slivers;
+    int indexOfChild(bool Function(Widget) test) => slivers.indexWhere(
+      (sliver) => sliver is PinnedSliverHeader && test(sliver.child),
+    );
+    final brandIndex = indexOfChild(
+      (child) =>
+          child is SwipeStationary ||
+          find
+              .descendant(
+                of: find.byWidget(child),
+                matching: find.byType(HomeHero),
+              )
+              .evaluate()
+              .isNotEmpty,
+    );
+    final categoryIndex = indexOfChild(
+      (child) => child.key == const Key('film_category_row'),
+    );
+    expect(brandIndex, greaterThanOrEqualTo(0));
+    expect(categoryIndex, brandIndex + 1);
+    expect(tester.takeException(), isNull);
+    // 冲掉页面里 10 秒的待处理定时器，免得用例尾巴报 pending。
+    await tester.pump(const Duration(seconds: 11));
   });
 }
