@@ -20,6 +20,8 @@ import '../services/drama_adult_channel.dart';
 import '../services/drama_channel_preferences.dart';
 import '../services/drama_feed_adult_mix.dart';
 import '../services/drama_mute_preferences.dart';
+import '../services/drama_sites.dart';
+import '../services/source_registry.dart';
 import '../services/drama_site_play.dart';
 import '../services/episode_source_cache.dart';
 import '../services/inline_video_playback.dart';
@@ -43,6 +45,9 @@ import '../widgets/cover_preview.dart';
 import '../widgets/film_strip/drama_film_strip.dart';
 import '../widgets/film_strip/film_strip_preview.dart';
 import '../widgets/home/home_design.dart';
+import '../widgets/home/drama_site_grid.dart';
+import '../widgets/home/home_hero.dart';
+import '../widgets/site_grid_dialog.dart';
 import '../services/app_theme.dart';
 import '../widgets/series_detail/moyi_detail_theme.dart';
 import '../widgets/home/home_media_card.dart';
@@ -92,7 +97,7 @@ import '../widgets/xp/xp_window_kit.dart';
 ///
 /// Note: 频道映射与取证的完整理由 — 见
 /// .agents/notes/implemented/feature/2026-09-20-official-drama-tab.md
-enum DramaChannelSource { feed, history, shelf, adult }
+enum DramaChannelSource { feed, history, shelf, adult, site }
 
 /// 「成人」频道的本地类型值：官方 `BookstoreTabType` 里没有这一档，
 /// 负数避开官方值域（2/4/8/16/18/24/30），只作频道身份与 SP 记忆用；
@@ -116,12 +121,16 @@ class DramaChannel {
   /// `SeriesMallVM` 行为）。
   final int? serverType;
 
+  /// 实验版短剧页签站点分类 id（source=site 时）。
+  final String? siteCategoryId;
+
   const DramaChannel({
     required this.label,
     required this.tabIndex,
     required this.kind,
     this.source = DramaChannelSource.feed,
     this.serverType,
+    this.siteCategoryId,
   });
 
   bool get isFeed => source == DramaChannelSource.feed;
@@ -223,13 +232,53 @@ int dramaEntryChannelIndex(
   }
   var i = channels.indexWhere(
     (c) =>
-        c.serverType == kChannelVideoEpisode ||
-        c.serverType == kChannelVideo,
+        c.serverType == kChannelVideoEpisode || c.serverType == kChannelVideo,
   );
   if (i < 0) i = channels.indexWhere((c) => !c.playsInline);
   return i < 0 ? 0 : i;
 }
 
+/// 实验版全屏流频道条（2026-12-14 19:36 定版）：没有看剧/漫剧，
+/// 只有成人短剧全屏流（随机随站点刷）+ 最近 + 收藏。成人档复用
+/// 推荐 feed 的内联播放与成人混入取数，内容只出成人条目
+/// （见 _visibleItems 实验版分支），标签显「成人」。
+List<DramaChannel> hmysFullscreenChannels() => [
+  DramaChannel(
+    label: '成人',
+    tabIndex: HomeNotifier.tabs.indexOf('视频'),
+    kind: 'video',
+    serverType: kChannelVideoFeed,
+  ),
+  const DramaChannel(
+    label: '最近',
+    tabIndex: 0,
+    kind: 'video',
+    source: DramaChannelSource.history,
+    serverType: kChannelRecent,
+  ),
+  const DramaChannel(
+    label: '收藏',
+    tabIndex: 0,
+    kind: 'video',
+    source: DramaChannelSource.shelf,
+    serverType: kChannelFollow,
+  ),
+];
+
+/// 实验版短剧页签频道条：当前站点的分类（随站点变化），
+/// 不再是推荐/看剧/漫剧那套全屏流分类。
+List<DramaChannel> hmysSiteCategoryChannels(
+  List<DramaSiteCategory> categories,
+) => [
+  for (final category in categories)
+    DramaChannel(
+      label: category.displayName,
+      tabIndex: 0,
+      kind: 'video',
+      source: DramaChannelSource.site,
+      siteCategoryId: category.id,
+    ),
+];
 
 /// 服务端 `tab_type` -> 本地频道（F08：频道表由服务端下发）。
 ///
@@ -426,6 +475,7 @@ class DramaPage extends ConsumerStatefulWidget {
     this.adultDramaLoader,
     this.bottomInset,
     this.active = true,
+    this.hmysTestOverride,
   });
 
   /// Test seams. The official feed plays the on-screen card inline and still
@@ -477,6 +527,9 @@ class DramaPage extends ConsumerStatefulWidget {
   /// 只能靠这个由假变真的那一刻触发——见 [_DramaPageState._shuffleOnEnter]。
   /// 孤立使用（测试、桌面单独挂载）时缺省为 true，永远算可见。
   final bool active;
+
+  /// 测试注入实验版判定（真机走编译期 kHmysTest）。
+  final bool? hmysTestOverride;
 
   @override
   ConsumerState<DramaPage> createState() => _DramaPageState();
@@ -539,6 +592,22 @@ class _DramaPageState extends ConsumerState<DramaPage>
 
   /// 是否已经尝试过服务端频道表（避免重复请求）。
   bool _channelsRequested = false;
+
+  /// 实验版双形态：false=短剧页签（头像行+当前站点分类列表），
+  /// true=中间圆钮全屏流（成人随机+最近+收藏）。
+  bool _hmysFullscreen = false;
+  bool get _hmys => widget.hmysTestOverride ?? kHmysTest;
+  String _hmysSiteId = DramaSitePreferences.selectedId;
+  List<DramaSiteCategory>? _hmysEngineCategories;
+  String _hmysEngineCategoriesSiteId = '';
+  int _hmysGridRefreshSeq = 0;
+
+  List<DramaSiteCategory> get _hmysCategories =>
+      (_hmysEngineCategories != null &&
+          _hmysEngineCategoriesSiteId == _hmysSiteId &&
+          _hmysEngineCategories!.isNotEmpty)
+      ? _hmysEngineCategories!
+      : dramaSiteById(_hmysSiteId).categories;
 
   /// Index of the page the viewer is on, the only card that may mount a
   /// texture.
@@ -692,15 +761,26 @@ class _DramaPageState extends ConsumerState<DramaPage>
     _channels = adultGatedChannels(_channels, _adultPoolHasSites());
     // 频道必须在首帧前定下来：顶栏高亮、dock 肤色和首屏加载都读 `_current`。
     _channel = _restoredChannelIndex();
-    // 实验版双入口：页还没建时发的请求（懒加载栈）首帧前先落频道，
-    // 组内短剧落看剧列表、中间圆钮落推荐全屏流。
+    // 实验版双入口：页还没建时发的请求（懒加载栈）首帧前先落形态，
+    // 组内短剧落站点分类列表、中间圆钮落成人全屏流。
     final pendingEntry = dramaEntryRequestNotifier.value;
     if (pendingEntry != null && pendingEntry.seq > _dramaEntryAppliedSeq) {
       _dramaEntryAppliedSeq = pendingEntry.seq;
-      _channel = dramaEntryChannelIndex(
-        _channels,
-        fullscreenFeed: pendingEntry.fullscreenFeed,
-      );
+      if (_hmys) {
+        _hmysFullscreen = pendingEntry.fullscreenFeed;
+      } else {
+        _channel = dramaEntryChannelIndex(
+          _channels,
+          fullscreenFeed: pendingEntry.fullscreenFeed,
+        );
+      }
+    }
+    if (_hmys) {
+      _hmysSiteId = DramaSitePreferences.selectedId;
+      _channels = _hmysFullscreen
+          ? hmysFullscreenChannels()
+          : hmysSiteCategoryChannels(_hmysCategories);
+      _channel = 0;
     }
     dramaEntryRequestNotifier.addListener(_onDramaEntryRequest);
     // 重进页面时先把壳层的 dock 肤色对齐到当前频道（默认是推荐，黑）。
@@ -763,9 +843,12 @@ class _DramaPageState extends ConsumerState<DramaPage>
       if (mounted) unawaited(_loadAdultMix());
       // 站表这时多半已加载完，成人档去留再算一遍（initState 那次
       // 导入站可能还没进表）；落点直达成人档时顺带把首轮取数起掉。
-      if (mounted) _refreshAdultGate();
+      if (mounted && !_hmys) _refreshAdultGate();
       if (mounted) unawaited(_loadAdultDrama());
-      if (mounted) unawaited(_loadChannels());
+      if (mounted && !_hmys) unawaited(_loadChannels());
+      if (mounted && _hmys && !_hmysFullscreen) {
+        unawaited(_loadHmysSiteCategories());
+      }
       if (mounted) _showGuide();
     });
   }
@@ -789,6 +872,8 @@ class _DramaPageState extends ConsumerState<DramaPage>
     if (_pages.hasClients) _pages.jumpToPage(0);
     unawaited(_inline.releaseAll());
     unawaited(_loadAdultMix(force: true));
+    // 实验版全屏流只有成人随机条目，不拉番茄流。
+    if (_hmys && _hmysFullscreen) return;
     unawaited(ref.read(dramaProvider.notifier).load(manualRefresh: true));
   }
 
@@ -1015,6 +1100,8 @@ class _DramaPageState extends ConsumerState<DramaPage>
         .toList(growable: false);
     // 推荐 feed 才混入成人站点推荐；其余频道（看剧/漫剧/最近/收藏）不动。
     if (!_isRecommendFeed) return items;
+    // 实验版全屏流：只有成人短剧随机条目，不混番茄短剧。
+    if (_hmys && _hmysFullscreen) return _adultMixItems;
     return interleaveAdultMix(items, _adultMixItems);
   }
 
@@ -1097,7 +1184,7 @@ class _DramaPageState extends ConsumerState<DramaPage>
   /// `force` 为 false 时只取首轮（已取过/正在取都是 no-op）；下拉刷新
   /// 传 `force: true` 重挑一轮（随机换站换片），在飞的旧一轮回来时按
   /// 代次丢弃。取不到（池子空/全站失败）时混入列表为空，feed 回落纯短剧。
-  Future<void> _loadAdultMix({bool force = false}) async {
+  Future<void> _loadAdultMix({bool force = false, bool append = false}) async {
     if (!_isRecommendFeed) return;
     if (_adultMixLoading && !force) return;
     if (_adultMixLoaded && !force) return;
@@ -1108,8 +1195,22 @@ class _DramaPageState extends ConsumerState<DramaPage>
     setState(() {
       _adultMixLoading = false;
       _adultMixLoaded = true;
-      _adultMixItems = [for (final entry in entries) entry.item];
-      _adultMixById = {for (final entry in entries) entry.item.id: entry};
+      if (append && _adultMixItems.isNotEmpty) {
+        // 全屏流滑到尾续一批随机站条目，去重后接在后面不跳位。
+        final seen = {for (final item in _adultMixItems) item.id};
+        _adultMixItems = [
+          ..._adultMixItems,
+          for (final entry in entries)
+            if (seen.add(entry.item.id)) entry.item,
+        ];
+        _adultMixById = {
+          ..._adultMixById,
+          for (final entry in entries) entry.item.id: entry,
+        };
+      } else {
+        _adultMixItems = [for (final entry in entries) entry.item];
+        _adultMixById = {for (final entry in entries) entry.item.id: entry};
+      }
     });
   }
 
@@ -1182,22 +1283,152 @@ class _DramaPageState extends ConsumerState<DramaPage>
     ref.read(dramaProvider.notifier).noteCurrentVid(item.id);
   }
 
-  /// 实验版双入口请求到达：切到对应频道（已在该频道不动）。
+  /// 实验版双入口请求到达：组内短剧=站点分类列表，
+  /// 中间圆钮=成人全屏流（+最近/收藏）。重复点全屏流刷新随机站。
   void _onDramaEntryRequest() {
     final request = dramaEntryRequestNotifier.value;
     if (request == null || request.seq <= _dramaEntryAppliedSeq) return;
     _dramaEntryAppliedSeq = request.seq;
     if (!mounted) return;
-    _selectChannel(
-      dramaEntryChannelIndex(
-        _channels,
-        fullscreenFeed: request.fullscreenFeed,
+    if (!_hmys) {
+      _selectChannel(
+        dramaEntryChannelIndex(
+          _channels,
+          fullscreenFeed: request.fullscreenFeed,
+        ),
+      );
+      return;
+    }
+    _hideGuide();
+    setState(() {
+      _hmysFullscreen = request.fullscreenFeed;
+      // 切回短剧页签重读本区站选择（各区各显各的，不串站）。
+      if (!_hmysFullscreen) _hmysSiteId = DramaSitePreferences.selectedId;
+      _channels = _hmysFullscreen
+          ? hmysFullscreenChannels()
+          : hmysSiteCategoryChannels(_hmysCategories);
+      _channel = 0;
+      _screenIndex = 0;
+      _channelSnapshots.clear();
+    });
+    dramaLightPageNotifier.value = !_current.playsInline;
+    if (_pages.hasClients) _pages.jumpToPage(0);
+    if (_hmysFullscreen) {
+      unawaited(_loadAdultMix(force: true));
+    } else {
+      unawaited(_inline.releaseAll());
+      unawaited(_loadHmysSiteCategories());
+    }
+  }
+
+  /// 当前短剧站真实分类：引擎导入站从蜘蛛 class 取，取到替换
+  /// 登记分类；核心站用登记分类。换站后分类条随站变。
+  Future<void> _loadHmysSiteCategories() async {
+    final siteId = _hmysSiteId;
+    if (_hmysEngineCategoriesSiteId == siteId &&
+        _hmysEngineCategories != null) {
+      return;
+    }
+    final custom = SourceRegistry.instance.customById(siteId);
+    if (custom == null) return;
+    try {
+      final client = await SourceRegistry.instance.clientFor(siteId);
+      if (!mounted || client == null || _hmysSiteId != siteId) return;
+      final categories = await client.categories();
+      if (!mounted || _hmysSiteId != siteId || categories.isEmpty) return;
+      setState(() {
+        _hmysEngineCategories = categories;
+        _hmysEngineCategoriesSiteId = siteId;
+        if (!_hmysFullscreen) {
+          _channels = hmysSiteCategoryChannels(categories);
+          _channel = 0;
+          _channelSnapshots.clear();
+        }
+      });
+    } catch (_) {}
+  }
+
+  /// 头像切短剧站：与首页短剧分类同弹窗同站表，选完分类与
+  /// 内容随新站变，只记短剧区自己的选择。
+  Future<void> _openHmysSiteList() async {
+    await SourceRegistry.instance.load();
+    if (!mounted) return;
+    final sites = SourceRegistry.instance.visibleShortDramaSites(
+      types: {ContentType.video, ContentType.mixed},
+    );
+    final builtinIds = {for (final site in allDramaSites) site.id};
+    final picked = await showSiteGridDialog(
+      context: context,
+      sites: [
+        for (final site in sites)
+          (
+            id: site.id,
+            name: site.name,
+            zone: builtinIds.contains(site.id)
+                ? SiteGridZone.builtin
+                : SiteGridZone.import,
+            group: SiteGridGroup.shortDrama,
+          ),
+      ],
+      selectedId: _hmysSiteId,
+      enablePluginZone: true,
+      onDeleteSite: deleteSiteGridEntry,
+    );
+    if (!mounted || picked == null) return;
+    await DramaSitePreferences.save(picked);
+    if (!mounted) return;
+    setState(() {
+      _hmysSiteId = picked;
+      _hmysEngineCategories = null;
+      _hmysEngineCategoriesSiteId = '';
+      _channels = hmysSiteCategoryChannels(_hmysCategories);
+      _channel = 0;
+      _screenIndex = 0;
+      _channelSnapshots.clear();
+    });
+    unawaited(_loadHmysSiteCategories());
+  }
+
+  /// 头像行宫格钮：当前站全部分类摊开选，点一项切分类。
+  Future<void> _openHmysCategoryGrid() async {
+    final categories = _hmysCategories;
+    final picked = await showDialog<int>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('${dramaSiteById(_hmysSiteId).name} · 分类'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: GridView.builder(
+            shrinkWrap: true,
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 4,
+              mainAxisSpacing: 8,
+              crossAxisSpacing: 8,
+              childAspectRatio: 1.6,
+            ),
+            itemCount: categories.length,
+            itemBuilder: (_, index) => OutlinedButton(
+              onPressed: () => Navigator.pop(dialogContext, index),
+              child: Text(
+                categories[index].displayName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ),
+        ),
       ),
     );
+    if (!mounted || picked == null) return;
+    _selectChannel(picked);
   }
 
   void _selectChannel(int index) {
-    if (index == _channel) return;
+    if (index == _channel) {
+      // 全屏流再点「成人」刷新随机换站。
+      if (_hmys && _hmysFullscreen && index == 0) unawaited(_refresh());
+      return;
+    }
     final channel = _channels[index];
     // 官方横向频道 pager 一滚动就收起引导（`onPageScrolled` → `pp3.f.m()`）；
     // 这里的等价动作是切频道。
@@ -1279,6 +1510,11 @@ class _DramaPageState extends ConsumerState<DramaPage>
   Future<void> _refresh() {
     // 下拉刷新重挑一轮混入（随机换站换片）；非推荐频道是 no-op。
     unawaited(_loadAdultMix(force: true));
+    if (_hmys && _hmysFullscreen) {
+      setState(() => _screenIndex = 0);
+      if (_pages.hasClients) _pages.jumpToPage(0);
+      return Future<void>.value();
+    }
     return ref.read(dramaProvider.notifier).load(manualRefresh: true);
   }
 
@@ -1937,6 +2173,18 @@ class _DramaPageState extends ConsumerState<DramaPage>
                           : '请输入短剧名或主演名',
                       // 官方浅色页（看剧/漫剧）的顶栏换浅肤：深色字 + 浅灰搜索框。
                       light: lightPage,
+                      // 实验版短剧页签：首页头像行整行搬来（头像切站+
+                      // 鸿蒙影视+站名+搜索/刷新/宫格全功能按键）。
+                      hero: (_hmys && !_hmysFullscreen)
+                          ? HomeHero(
+                              onSearch: _openSearch,
+                              onRefresh: () =>
+                                  setState(() => _hmysGridRefreshSeq++),
+                              onCategory: _openHmysCategoryGrid,
+                              brandSubtitle: dramaSiteById(_hmysSiteId).name,
+                              onSiteTap: _openHmysSiteList,
+                            )
+                          : null,
                     ),
                   ),
                 // 「上滑查看更多视频」：官方挂在全屏容器上、`gravity=bottom|center`
@@ -1984,6 +2232,32 @@ class _DramaPageState extends ConsumerState<DramaPage>
     HomeState state,
     List<MediaItem> items,
   ) {
+    if (channel.source == DramaChannelSource.site) {
+      // 实验版短剧页签：当前站当前分类的站点目录（与首页短剧
+      // 分类同网格同详情链），分类随头像切站变化。
+      return Column(
+        children: [
+          SizedBox(
+            height: MediaQuery.paddingOf(context).top + _topChromeHeight,
+          ),
+          Expanded(
+            child: CustomScrollView(
+              slivers: [
+                DramaSiteGrid(
+                  key: ValueKey(
+                    'hmys-drama-$_hmysSiteId-${channel.siteCategoryId}-$_hmysGridRefreshSeq',
+                  ),
+                  siteId: _hmysSiteId,
+                  categoryId: channel.siteCategoryId ?? 'all',
+                  gridWidth: MediaQuery.sizeOf(context).width,
+                  sectionCacheScope: 'drama',
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+    }
     final grid = _gridShape(channel);
     if (grid != null) {
       // 固定区（2026-12-09 用户令「短剧区也加」+分类以上固定）：
@@ -2204,6 +2478,17 @@ class _DramaPageState extends ConsumerState<DramaPage>
       );
     }
     if (items.isEmpty) {
+      if (_hmys && _hmysFullscreen) {
+        if (_adultMixLoading || !_adultMixLoaded) {
+          return const _FeedMessage(message: '正在随机挑成人短剧站', showSpinner: true);
+        }
+        return _FeedMessage(
+          key: const Key('drama_adult_empty'),
+          message: '成人短剧站暂时没挑到能播的，刷新换一批',
+          actionLabel: '刷新',
+          onAction: _refresh,
+        );
+      }
       if (state.isLoading || state.hasMore) {
         return const _GridMessage(message: '正在刷新内容', showSpinner: true);
       }
@@ -2394,7 +2679,11 @@ class _DramaPageState extends ConsumerState<DramaPage>
 
           // Two cards of runway, so a swipe never lands on an empty page.
           if (index >= items.length - 2) {
-            ref.read(dramaProvider.notifier).loadMore();
+            if (_hmys && _hmysFullscreen) {
+              unawaited(_loadAdultMix(force: true, append: true));
+            } else {
+              ref.read(dramaProvider.notifier).loadMore();
+            }
           }
           // Only after the drag settles: starting mid-swipe would overlap the
           // episode the finger is still covering.
@@ -2839,6 +3128,9 @@ class _TopBar extends StatefulWidget {
   /// 黑底视频流的浅色字顶栏（书城/短剧语境）。
   final bool light;
 
+  /// 实验版短剧页签的头像行（替代搜索行，整行功能按键）。
+  final Widget? hero;
+
   const _TopBar({
     required this.channels,
     required this.selected,
@@ -2846,6 +3138,7 @@ class _TopBar extends StatefulWidget {
     required this.onSearch,
     required this.hint,
     this.light = false,
+    this.hero,
   });
 
   @override
@@ -2927,7 +3220,9 @@ class _TopBarState extends State<_TopBar> {
           // 搜索框（2026-10-25 用户反馈）。
           // 桌面端不渲染这一行：分区搜索只留频道条右端的搜索图标一处
           // 入口（与 _DramaPageState._topChromeHeight 的桌面高度一致）。
-          if (!isWindowsDesktop)
+          if (widget.hero != null)
+            SizedBox(height: _dramaSearchRowHeight, child: widget.hero)
+          else if (!isWindowsDesktop)
             SizedBox(
               height: _dramaSearchRowHeight,
               child: Padding(
