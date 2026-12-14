@@ -272,6 +272,9 @@ test('Mini App：/panel 页面路由四页签', async () => {
   for (const tab of ['订阅中心', '站点大厅', '软件下载', '个人中心', '鸿蒙视界 · 鉴权助手']) {
     assert.ok(html.includes(tab), tab);
   }
+  // 皇帝频道入口卡（订阅中心）：文案+频道链接齐。
+  assert.ok(html.includes('皇帝频道 · 写源成品推送'));
+  assert.ok(html.includes('https://t.me/+Id3ju1lRw14xMDA1'));
   const ping = await (await handleRequest(get('/api/ping'), env,
     { now: () => 123 })).json();
   assert.deepEqual(ping, { ok: true, ts: 123 });

@@ -3339,6 +3339,18 @@ export const PANEL_HTML = `<!DOCTYPE html>
       </div>
     </div>
     <div class="card">
+      <div class="card-title">👑 皇帝频道</div>
+      <div class="app-row">
+        <div class="app-ic">📢</div>
+        <div style="flex:1;min-width:0">
+          <div class="app-name">皇帝频道<span class="tag">频道</span></div>
+          <div class="app-desc">皇帝频道 · 写源成品推送，新源成品第一时间发频道</div>
+        </div>
+        <a class="btn small" href="https://t.me/+Id3ju1lRw14xMDA1"
+          onclick="return openTgLink(this.href)">打开</a>
+      </div>
+    </div>
+    <div class="card">
       <div class="row"><span>鸿蒙群状态</span><b id="u-channel">-</b></div>
       <div class="row"><span>鉴权状态</span><b id="u-bound">-</b></div>
       <div class="row hide" id="dev-row"><span>绑定设备</span><b id="u-device">-</b></div>
