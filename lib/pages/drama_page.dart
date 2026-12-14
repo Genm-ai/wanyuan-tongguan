@@ -37,6 +37,7 @@ import '../services/swipe_guide_store.dart';
 import '../services/user_facing_error.dart';
 import '../services/media_history_store.dart';
 import '../widgets/drama_pull_refresh_hint.dart';
+import '../widgets/tab_picker_return_bar.dart';
 import '../widgets/cover_preview.dart';
 import '../widgets/film_strip/drama_film_strip.dart';
 import '../widgets/film_strip/film_strip_preview.dart';
@@ -380,6 +381,8 @@ class DramaPage extends ConsumerStatefulWidget {
     this.adultDramaLoader,
     this.bottomInset,
     this.active = true,
+    this.tabPickerIds = const [],
+    this.onPickTab,
   });
 
   /// Test seams. The official feed plays the on-screen card inline and still
@@ -431,6 +434,11 @@ class DramaPage extends ConsumerStatefulWidget {
   /// 只能靠这个由假变真的那一刻触发——见 [_DramaPageState._shuffleOnEnter]。
   /// 孤立使用（测试、桌面单独挂载）时缺省为 true，永远算可见。
   final bool active;
+
+  /// 返回选择页签（实验版）：可选页签序列 + 选中回调，齐备时
+  /// 页内左上悬浮返回入口。正式版恒空。
+  final List<String> tabPickerIds;
+  final ValueChanged<String>? onPickTab;
 
   @override
   ConsumerState<DramaPage> createState() => _DramaPageState();
@@ -1814,6 +1822,22 @@ class _DramaPageState extends ConsumerState<DramaPage>
                     color: Colors.white,
                   ),
                 ),
+                // 返回选择页签（实验版）：顶栏下方左上悬浮药丸，
+                // 点开页签选择面板，不被锁在短剧区出不来。
+                if (widget.onPickTab != null)
+                  Positioned(
+                    top:
+                        MediaQuery.paddingOf(context).top +
+                        _topChromeHeight +
+                        12,
+                    left: 12,
+                    child: TabPickerReturnBar(
+                      currentId: 'drama',
+                      tabIds: widget.tabPickerIds,
+                      onSelect: widget.onPickTab!,
+                      compact: true,
+                    ),
+                  ),
                 // 浅色页的顶栏背板：官方上滑时卡片从一条奶白渐变后面穿过，
                 // 搜索框/频道条不会和海报叠在一起（黑页保持透明压在视频上）。
                 // 最近频道进编辑后与官方一致：顶栏整个隐藏（`af()` gone）。

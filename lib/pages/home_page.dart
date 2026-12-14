@@ -61,6 +61,7 @@ import '../widgets/home_shuffle_rail.dart';
 import '../widgets/home/home_skeleton.dart';
 import '../widgets/home/home_tab_bar.dart';
 import '../widgets/home/pinned_sliver_header.dart';
+import '../widgets/tab_picker_return_bar.dart';
 import '../widgets/tab_swipe_area.dart';
 import 'adult_novels_page.dart';
 import 'cached_book_reader.dart';
@@ -105,6 +106,9 @@ class HomePage extends ConsumerStatefulWidget {
     this.scrollController,
     this.lockedZoneLabel,
     this.active = true,
+    this.tabId,
+    this.tabPickerIds = const [],
+    this.onPickTab,
   });
 
   /// 鸿蒙影视实验版分区锁（用户 2026-12-14 定版）：底栏小说/影视/
@@ -114,6 +118,12 @@ class HomePage extends ConsumerStatefulWidget {
 
   /// 本页是否当前底栏页签（锁区页切回时重新对位本区）。
   final bool active;
+
+  /// 返回选择页签（实验版）：本页底栏页签 id + 可选页签序列 +
+  /// 选中回调；三者齐备且锁区时顶部常驻返回入口。正式版恒空。
+  final String? tabId;
+  final List<String> tabPickerIds;
+  final ValueChanged<String>? onPickTab;
 
   final ChapterCache? cacheStore;
   final ReaderStore? readerStore;
@@ -1301,6 +1311,19 @@ class _HomePageState extends ConsumerState<HomePage> {
                             parent: AlwaysScrollableScrollPhysics(),
                           ),
                           slivers: [
+                            // 返回选择页签（实验版锁区页）：顶部常驻，
+                            // 点开页签选择面板，不被锁在本区出不来。
+                            if (widget.lockedZoneLabel != null &&
+                                widget.tabId != null &&
+                                widget.onPickTab != null)
+                              PinnedSliverHeader(
+                                extent: TabPickerReturnBar.height,
+                                child: TabPickerReturnBar(
+                                  currentId: widget.tabId!,
+                                  tabIds: widget.tabPickerIds,
+                                  onSelect: widget.onPickTab!,
+                                ),
+                              ),
                             // 影视区固定区（2026-12-09 用户令）：分类胶囊行
                             // 及以上（品牌行/顶部分类/胶卷带/分类行）全部
                             // 固定，只有下方视频网格滚动。

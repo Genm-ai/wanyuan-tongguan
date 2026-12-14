@@ -1005,17 +1005,33 @@ class _RootShellState extends State<RootShell>
   /// 各开锁区首页：顶部只显本区站点分类；短剧/网盘等各显自己
   /// 分类（2026-12-14 用户定版，各底部页签独立顶部分类）。
   Widget _pageForTab(String id) {
+    // 返回选择页签（实验版）：各区顶部/页内入口点开选择面板，
+    // 选中即切底栏页签；可选序列与底栏可见序列同口径。
+    final tabPickerIds = kHmysTest
+        ? bottomNavVisibleIdsFor(
+            _bottomNavPrefs.state,
+            adultEnabled: MidnightGate.activated.value,
+          )
+        : const <String>[];
+    void pickTab(String picked) => _selectTab(_pageTabIds.indexOf(picked));
     final zoneLabel = kHmysTest ? kHmysZoneTabLabels[id] : null;
     if (zoneLabel != null) {
       return HomePage(
         scrollController: id == 'home' ? _homeScroll : null,
         lockedZoneLabel: zoneLabel,
         active: _pageTabIds[_index] == id,
+        tabId: id,
+        tabPickerIds: tabPickerIds,
+        onPickTab: pickTab,
       );
     }
     return switch (id) {
       'home' => HomePage(scrollController: _homeScroll),
-      'drama' => DramaPage(active: _pageTabIds[_index] == 'drama'),
+      'drama' => DramaPage(
+        active: _pageTabIds[_index] == 'drama',
+        tabPickerIds: tabPickerIds,
+        onPickTab: kHmysTest ? pickTab : null,
+      ),
       'actress' => _actressLibraryTab(),
       'live' => const LivePage(),
       // 空书架上的「去书城找书」切回首页 tab；收藏空态的「找短剧」
@@ -1026,7 +1042,10 @@ class _RootShellState extends State<RootShell>
             setState(() => _index = _pageTabIds.indexOf('drama')),
       ),
       // 网盘底部页签：顶部只显网盘分类（多媒体/自动化离线/账号管理）。
-      'cloud' => const CloudTabPage(),
+      'cloud' => CloudTabPage(
+        tabPickerIds: tabPickerIds,
+        onPickTab: kHmysTest ? pickTab : null,
+      ),
       _ => const MinePage(),
     };
   }
