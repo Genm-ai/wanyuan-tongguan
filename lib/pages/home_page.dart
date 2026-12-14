@@ -707,7 +707,12 @@ class _HomePageState extends ConsumerState<HomePage> {
   /// 之后走站表索引缓存，几百毫秒即回。
   Future<void> _awaitSiteLibraryReady() async {
     final library = SiteLibraryService.instance;
-    if (library.imported && library.stations.isNotEmpty) return;
+    // 站表已在就直接出选择弹窗：直播源自愈/完整性补齐转后台，
+    // 不许本地数据库导入后选数据源还被装载窗卡住（2026-12-14 群反馈）。
+    if (library.stations.isNotEmpty) {
+      unawaited(library.ensureLoadedForRead().catchError((_) {}));
+      return;
+    }
     var closed = false;
     final startedAt = DateTime.now();
     final dialog = showDialog<void>(
@@ -760,12 +765,12 @@ class _HomePageState extends ConsumerState<HomePage> {
     try {
       // 60 秒上限：超时关窗不卡死，装载单飞后台继续，
       // 装完下次读点自动刷新（2026-12-13 合集反馈）。
-      await library.ensureLoadedForRead().timeout(const Duration(seconds: 60));
+      await library.ensureLoadedForRead().timeout(const Duration(seconds: 25));
     } catch (_) {
       // 超时/失败都不挡后续（弹窗会带装载失败原因出来）。
     } finally {
       final waited = DateTime.now().difference(startedAt).inSeconds;
-      if (waited >= 60 && mounted) {
+      if (waited >= 25 && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('站点库装载较慢，已转后台继续；稍后回首页自动刷新，仍无内容可重启重试'),
