@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 
-import '../widgets/tab_picker_return_bar.dart';
 import 'cloud_drive_screen.dart';
 import 'cloud_multimedia_body.dart';
 import 'mp_auto_offline_page.dart';
@@ -16,8 +15,9 @@ class CloudTabPage extends StatefulWidget {
     this.onPickTab,
   });
 
-  /// 返回选择页签（实验版）：可选页签序列 + 选中回调，
-  /// 齐备时网盘分类上方常驻返回入口。正式版恒空。
+  /// 返回选择页签（实验版）：可选页签序列 + 选中回调；顶部
+  /// 黑底返回条已删（用户 2026-12-14 18:33 令，其他区域同
+  /// 点播口径），分类行上移贴顶，返回走底栏首槽。正式版恒空。
   final List<String> tabPickerIds;
   final ValueChanged<String>? onPickTab;
 
@@ -37,12 +37,6 @@ class _CloudTabPageState extends State<CloudTabPage> {
       bottom: false,
       child: Column(
         children: [
-          if (widget.onPickTab != null)
-            TabPickerReturnBar(
-              currentId: 'cloud',
-              tabIds: widget.tabPickerIds,
-              onSelect: widget.onPickTab!,
-            ),
           SizedBox(
             height: 46,
             child: ListView.separated(
