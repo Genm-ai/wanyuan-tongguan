@@ -44,6 +44,7 @@ import 'pan_scrape_move_executor.dart';
 import 'pan_scrape_organize.dart';
 import 'pan_scrape_service.dart';
 import 'pan_scrape_settings.dart';
+import 'pan_scrape_tg_notify.dart';
 
 /// 条目键：与多媒体页 _PanEntry.key 同形（providerId|<网盘>:<文件id>），
 /// 刮削缓存双索引才对得上。
@@ -1841,6 +1842,25 @@ class PanScrapeAutoQueue {
     unawaited(
       _service.cache.markLocation(job.itemKey, job.folderId, job.folderPath),
     );
+    // 新入库群通知（2026-12-14 用户令「发群里」）：只报真
+    // 新刮成（缓存命中不报），开关关不报；收集器攒批合并
+    // 防刷屏、已报记账去重，未绑定服务端不发。
+    if (!outcome.fromCache && _service.settings.tgNotifyGroup) {
+      unawaited(
+        PanScrapeTgNotify.instance.offer(
+          PanScrapeNotifyItem(
+            itemKey: job.itemKey,
+            title: meta.title,
+            code: meta.code.isNotEmpty
+                ? meta.code
+                : (outcome.identity.code ?? ''),
+            actresses: meta.actresses,
+            cover: meta.cover.isNotEmpty ? meta.cover : meta.poster,
+            panName: panNotifyPanName(job.providerId),
+          ),
+        ),
+      );
+    }
     if (!_organizeEnabled || _organizeMover == null) return;
     if (kindFromExtension(job.name) != CloudFileKind.video) return;
     final code = meta.code.isNotEmpty

@@ -42,6 +42,7 @@ class PanScrapeSettings {
     required this.archiveViewEnabled,
     required this.realMoveEnabled,
     this.autoOrganize = true,
+    this.tgNotifyGroup = true,
     // 2026-12-11 手动启动批：启动开关版本标记（见
     // [scrapeStartVersion]），新档默认 1。
     this.scrapeStartVersion = 1,
@@ -167,6 +168,11 @@ class PanScrapeSettings {
   /// 互不替代。老存档缺此键按开处理。
   final bool autoOrganize;
 
+  /// 刮削新入库发鸿蒙群通知（2026-12-14 用户令「网盘+刮削
+  /// 做 tg 机器人通知入库」「发群里」）：默认开，批量合并
+  /// 一条汇总防刷屏；关掉不发。未绑定 TG 身份不发。
+  final bool tgNotifyGroup;
+
   List<String> chainFor(String kind) => [
     for (final site in chains[kind] ?? const <String>[])
       if (enabledSites.contains(site)) site,
@@ -189,6 +195,7 @@ class PanScrapeSettings {
     bool? archiveViewEnabled,
     bool? realMoveEnabled,
     bool? autoOrganize,
+    bool? tgNotifyGroup,
     int? scrapeStartVersion,
   }) {
     return PanScrapeSettings(
@@ -213,6 +220,7 @@ class PanScrapeSettings {
       archiveViewEnabled: archiveViewEnabled ?? this.archiveViewEnabled,
       realMoveEnabled: realMoveEnabled ?? this.realMoveEnabled,
       autoOrganize: autoOrganize ?? this.autoOrganize,
+      tgNotifyGroup: tgNotifyGroup ?? this.tgNotifyGroup,
       scrapeStartVersion: scrapeStartVersion ?? this.scrapeStartVersion,
     );
   }
@@ -229,6 +237,7 @@ class PanScrapeSettings {
     'archiveViewEnabled': archiveViewEnabled,
     'realMoveEnabled': realMoveEnabled,
     'autoOrganize': autoOrganize,
+    'tgNotifyGroup': tgNotifyGroup,
   };
 
   factory PanScrapeSettings.fromJson(
@@ -290,6 +299,7 @@ class PanScrapeSettings {
       realMoveEnabled:
           json['realMoveEnabled'] as bool? ?? defaults.realMoveEnabled,
       autoOrganize: json['autoOrganize'] as bool? ?? defaults.autoOrganize,
+      tgNotifyGroup: json['tgNotifyGroup'] as bool? ?? defaults.tgNotifyGroup,
     );
   }
 }

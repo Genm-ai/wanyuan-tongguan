@@ -27,6 +27,8 @@
 //   POST /api/reg    {initData}          → 面板内要注册 ID
 //   POST /api/checkin {initData}         → 面板签到保活（连签/积分/等级/榜）
 //   POST /api/feedback {initData,text,version?} → 面板个人中心反馈
+//   POST /api/scrape-notify {device_id,credential,items} → 网盘刮削
+//        新入库群通知（验绑定凭证，机器人发鸿蒙群，批量汇总）
 //   POST /api/feedback-list {initData?,limit?,since?} → 管理员只读反馈清单
 //        （管理员 initData，或 x-feedback-admin-token=FEEDBACK_ADMIN_TOKEN）
 //   POST /api/task     {initData,action,...}   → 今日任务/补签/关注/主题
@@ -62,6 +64,7 @@
 //                    管理员 /bugs 拉清单派工改善；每人每天限 5 条防刷。
 //   feedback:pending:<tg_id> → {exp}  点了反馈按钮/发了空 /feedback 后
 //                    10 分钟内下一条私聊文字/截图按反馈收。
+//   scrape_notify:<tg_id> → {day, count} 入库群通知日限流账
 //   checkin:pending_delete → [{chat_id, message_id, delete_at, bot}]
 //                    签到战绩卡待删队列（2026-12-14 用户令「签到
 //                    信息发群里停留60秒自动消失」）：发卡即落队列，
@@ -2371,6 +2374,164 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
 // 500，壳重试+Telegram webhook 重投把请求/KV 读越打越多。
 // 改回 200 明示 quota_exceeded 止重试风暴；webhook 回 ok 止重投。
 // 鉴权不放行：失败仍是失败，只是不再用 500 制造风暴。
+
+// 网盘刮削新入库群通知（2026-12-14 用户令「网盘+刮削做
+// tg 机器人通知入库」「发群里」）：壳带绑定凭证上报新入库
+// 作品，服务端验凭证签名（双公钥，与壳内嵌同源，公钥
+// 公开不怕泄）+ 绑定对账 + 查在群，三关全过才由机器人
+// 发鸿蒙群。伪造凭证/未绑定/退群一律不发。批量一条汇总
+// 防刷屏：单部带封面图、多部清单；每人每天限发批数。
+const CREDENTIAL_PUBLIC_KEYS = [
+  { kty: 'EC', crv: 'P-256',
+    x: '9fM-vePdGIqX-JrG-_sN3CE8q6_wnyZOi4VJ176aF58',
+    y: 'nhGsbXoFGJXphcoQjqGqQrn6LTKxU0Fq1MaaGV8z1Yw' },
+  { kty: 'EC', crv: 'P-256',
+    x: 'wtk-gK4fGSAxLnilRllOZw4uVZpmZMroY51zYHr-8QI',
+    y: 've1Tr8jNVkWCE06yfCYPkvegU27oqORHf5EKWkcrSUc' },
+];
+const SCRAPE_NOTIFY_DAILY_CAP = 30;
+
+function b64urlDecode(text) {
+  const b64 = text.replace(/-/g, '+').replace(/_/g, '/') +
+    '='.repeat((4 - (text.length % 4)) % 4);
+  const bin = atob(b64);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+// 验绑定凭证：签名过 + 未过期 + 设备对得上才回 payload。
+async function verifyCredential(env, credential, deviceId, now) {
+  if (typeof credential !== 'string') return null;
+  const dot = credential.lastIndexOf('.');
+  if (dot <= 0) return null;
+  const bodyPart = credential.slice(0, dot);
+  let payload;
+  let sig;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(b64urlDecode(bodyPart)));
+    sig = b64urlDecode(credential.slice(dot + 1));
+  } catch (_) { return null; }
+  if (!payload?.tg_id || payload.device_id !== deviceId) return null;
+  if (!(payload.exp > now())) return null;
+  // 测试/轮换注入：env 可覆盖公钥表（JSON 数组）。
+  let keys = CREDENTIAL_PUBLIC_KEYS;
+  if (env.CREDENTIAL_PUBLIC_KEYS_JWK) {
+    try { keys = JSON.parse(env.CREDENTIAL_PUBLIC_KEYS_JWK); } catch (_) {}
+  }
+  for (const jwk of keys) {
+    try {
+      const key = await crypto.subtle.importKey(
+        'jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+      const ok = await crypto.subtle.verify(
+        { name: 'ECDSA', hash: 'SHA-256' }, key, sig,
+        new TextEncoder().encode(bodyPart));
+      if (ok) return payload;
+    } catch (_) {}
+  }
+  return null;
+}
+
+const scrapeEsc = (v) => String(v ?? '').replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+function cleanScrapeItems(raw) {
+  if (!Array.isArray(raw)) return [];
+  const items = [];
+  for (const e of raw.slice(0, 20)) {
+    if (!e || typeof e !== 'object') continue;
+    const title = String(e.title ?? '').trim().slice(0, 120);
+    const code = String(e.code ?? '').trim().slice(0, 40);
+    if (!title && !code) continue;
+    const cover = String(e.cover ?? '').trim();
+    items.push({
+      title: title || code,
+      code,
+      actresses: (Array.isArray(e.actresses) ? e.actresses : [])
+        .map((a) => String(a).trim().slice(0, 30)).filter(Boolean).slice(0, 6),
+      cover: /^https:\/\//.test(cover) && cover.length <= 600 ? cover : '',
+      pan: String(e.pan ?? '').trim().slice(0, 20),
+    });
+  }
+  return items;
+}
+
+async function scrapeNotify(env, fetchImpl, now, body) {
+  if (!validDeviceId(body.device_id)) {
+    return { ok: false, reason: 'bad_credential' };
+  }
+  const payload = await verifyCredential(
+    env, body.credential, body.device_id, now);
+  if (!payload) return { ok: false, reason: 'bad_credential' };
+  const tgId = payload.tg_id;
+  // 绑定对账：服务端绑定记录须指向本机，换绑后旧凭证不发。
+  const bound = await boundRecord(env, tgId);
+  if (!bound || bound.device_id !== body.device_id) {
+    return { ok: false, reason: 'unbound' };
+  }
+  const member = await checkMember(env, tgId, fetchImpl,
+    { cachePositive: true });
+  if (!member.ok) return { ok: false, reason: 'lookup_failed' };
+  if (!member.inGroup) return { ok: false, reason: 'not_member' };
+  const items = cleanScrapeItems(body.items);
+  if (items.length === 0) return { ok: false, reason: 'empty' };
+  const chatId = await groupChatId(env);
+  if (!chatId) return { ok: false, reason: 'no_group' };
+  // 日限流：防刷屏/防滥用，超限明示不发。
+  const day = checkinDay(now());
+  const rateKey = `scrape_notify:${tgId}`;
+  let rate = { day, count: 0 };
+  try {
+    const rawRate = await safeGet(env, rateKey);
+    if (rawRate) {
+      const parsed = JSON.parse(rawRate);
+      if (parsed.day === day) rate = parsed;
+    }
+  } catch (_) {}
+  if (rate.count >= SCRAPE_NOTIFY_DAILY_CAP) {
+    return { ok: false, reason: 'rate_limited' };
+  }
+  const who = `<a href="tg://user?id=${tgId}">群友</a>`;
+  const line = (it) => {
+    const parts = [`<b>${scrapeEsc(it.title)}</b>`];
+    if (it.code && it.code !== it.title) parts.push(scrapeEsc(it.code));
+    if (it.actresses.length) parts.push(scrapeEsc(it.actresses.join(' / ')));
+    if (it.pan) parts.push(scrapeEsc(it.pan));
+    return parts.join(' · ');
+  };
+  const buttons = {
+    inline_keyboard: [[
+      { text: '🏠 打开面板', url: `https://t.me/${botUsernameOf(env)}` },
+    ]],
+  };
+  let sent = null;
+  if (items.length === 1 && items[0].cover) {
+    sent = await tgApi(env, 'sendPhoto', {
+      chat_id: chatId,
+      photo: items[0].cover,
+      caption: `📥 网盘刮削新入库\n${line(items[0])}\n入库人：${who}`,
+      parse_mode: 'HTML',
+      reply_markup: buttons,
+    }, fetchImpl).catch(() => null);
+    // 封面拉不到退回纯文字，不丢通知。
+    if (!sent?.ok) sent = null;
+  }
+  if (!sent) {
+    const head = items.length === 1
+      ? '📥 网盘刮削新入库'
+      : `📥 网盘刮削新入库 ${items.length} 部`;
+    sent = await tgApi(env, 'sendMessage', {
+      chat_id: chatId,
+      text: `${head}\n${items.map((it) => `• ${line(it)}`).join('\n')}` +
+        `\n入库人：${who}`,
+      parse_mode: 'HTML',
+      reply_markup: buttons,
+    }, fetchImpl).catch(() => null);
+  }
+  if (!sent?.ok) return { ok: false, reason: 'send_failed' };
+  rate.count += 1;
+  await safePut(env, rateKey, JSON.stringify(rate));
+  return { ok: true, count: items.length };
+}
+
 export async function handleRequest(request, env, deps = {}) {
   try {
     return await handleRequestInner(request, env, deps);
@@ -2459,6 +2620,10 @@ async function handleRequestInner(request, env, deps = {}) {
     // 防代理环：CF 侧永不再往外代理。
     const localEnv = { ...env, SIGN_PROXY_URL: undefined };
     return json(await issueUnlock(localEnv, body.device_id, body.tg_id, now, fetchImpl));
+  }
+
+  if (url.pathname === '/api/scrape-notify') {
+    return json(await scrapeNotify(env, fetchImpl, now, body));
   }
 
   if (url.pathname === '/bind/claim') {

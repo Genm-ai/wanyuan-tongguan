@@ -268,6 +268,17 @@ class _PanScrapeSettingsPageState extends State<PanScrapeSettingsPage> {
                   _apply(_settings.copyWith(autoOrganize: v ?? true)),
             ),
             CheckboxListTile(
+              key: const ValueKey('pan-setting-tg-notify'),
+              title: const Text('入库通知发鸿蒙群'),
+              subtitle: const Text(
+                '网盘刮削新入库的作品由机器人发到鸿蒙群'
+                '（封面+标题+番号+女优），批量合并一条汇总防刷屏',
+              ),
+              value: _settings.tgNotifyGroup,
+              onChanged: (v) =>
+                  _apply(_settings.copyWith(tgNotifyGroup: v ?? true)),
+            ),
+            CheckboxListTile(
               key: const ValueKey('pan-setting-cdn-rewrite'),
               title: const Text('JavDB 无水印图通道'),
               subtitle: const Text('封面图走 tp.spfcas.com（未实证，默认关）'),

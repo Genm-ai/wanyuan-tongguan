@@ -126,6 +126,28 @@ class TgGroupAuth {
 
   /// 鉴权页/签到页打开时查一次新版（未绑定老版本也提示更新）：
   /// GET /api/latest 三路兜底，失败静默不挡鉴权。
+  /// 网盘刮削新入库群通知（2026-12-14 用户令）：带本机
+  /// 绑定凭证报服务端，服务端验签+查绑定+查在群后由机器
+  /// 人发鸿蒙群。未绑定（无凭证/哈希路无 TG 身份）直接
+  /// 不发回 false；失败静默不挡刮削。
+  Future<bool> notifyScrapeIngest(List<Map<String, dynamic>> items) async {
+    if (items.isEmpty) return false;
+    var credential = _credentialRaw;
+    if (credential == null || credential.isEmpty) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        credential = prefs.getString(_kCredential);
+      } catch (_) {}
+    }
+    if (credential == null || credential.isEmpty) return false;
+    final res = await _post('/api/scrape-notify', {
+      'device_id': await deviceId(),
+      'credential': credential,
+      'items': items,
+    }, continueReasons: const {'bad_credential', 'unbound', 'not_member'});
+    return res?['ok'] == true;
+  }
+
   Future<void> fetchLatestUpdate() async {
     if (debugPostOverride != null) return;
     for (final base in kTgAuthServerUrls) {

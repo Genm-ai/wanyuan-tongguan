@@ -1743,3 +1743,70 @@ test('双机器人底部按键：签到/注册等按键同路，pending 不吞�
   }
   assert.equal(sentOut.filter((s) => s.url.endsWith('/sendMessage')).length, 0);
 });
+
+test('刮削入库群通知：验凭证发群，批量汇总，伪造/未绑定不发', async () => {
+  const { env, publicKey } = await makeEnv();
+  const pubJwk = await crypto.subtle.exportKey('jwk', publicKey);
+  env.CREDENTIAL_PUBLIC_KEYS_JWK = JSON.stringify([
+    { kty: 'EC', crv: 'P-256', x: pubJwk.x, y: pubJwk.y }]);
+  const sent = [];
+  const now = () => 1_700_000_000;
+  const deps = { fetch: makeFetch({ sent }), now };
+  const device = 'device-1234567890abcdef';
+  await env.TG_AUTH.put('reg:ABCDEFGHJK',
+    JSON.stringify({ tg_id: 42, exp: 1_700_000_600 }));
+  const claim = await (await handleRequest(req('/bind/claim',
+    { device_id: device, reg_id: 'ABCDEFGHJK' }), env, deps)).json();
+  assert.equal(claim.in_group, true);
+  sent.length = 0;
+
+  // 单部带封面 → sendPhoto 发鸿蒙群。
+  const one = await (await handleRequest(req('/api/scrape-notify', {
+    device_id: device, credential: claim.credential,
+    items: [{ title: '测试片', code: 'ABC-123', actresses: ['女优甲'],
+      cover: 'https://example.com/c.jpg', pan: '115网盘' }],
+  }), env, deps)).json();
+  assert.equal(one.ok, true);
+  const photo = sent.find((s) => s.url.endsWith('/sendPhoto'));
+  assert.ok(photo);
+  assert.equal(String(photo.payload.chat_id), '-1004456248152');
+  assert.match(photo.payload.caption, /ABC-123/);
+  assert.match(photo.payload.caption, /女优甲/);
+  assert.match(photo.payload.caption, /115网盘/);
+
+  // 批量 → 一条汇总清单。
+  sent.length = 0;
+  const many = await (await handleRequest(req('/api/scrape-notify', {
+    device_id: device, credential: claim.credential,
+    items: [
+      { title: '片一', code: 'AAA-001', pan: '115网盘' },
+      { title: '片二<b>', code: 'BBB-002', actresses: ['女优乙'], pan: 'PikPak网盘' },
+    ],
+  }), env, deps)).json();
+  assert.equal(many.ok, true);
+  assert.equal(many.count, 2);
+  const msgs = sent.filter((s) => s.url.endsWith('/sendMessage'));
+  assert.equal(msgs.length, 1);
+  assert.match(msgs[0].payload.text, /新入库 2 部/);
+  assert.match(msgs[0].payload.text, /片二&lt;b&gt;/);
+
+  // 伪造凭证不发。
+  sent.length = 0;
+  const forged = await (await handleRequest(req('/api/scrape-notify', {
+    device_id: device, credential: 'AAAA.BBBB',
+    items: [{ title: '假片' }],
+  }), env, deps)).json();
+  assert.equal(forged.ok, false);
+  assert.equal(forged.reason, 'bad_credential');
+  assert.equal(sent.length, 0);
+
+  // 换绑后旧设备凭证不发（绑定对账）。
+  await env.TG_AUTH.put('tg:42', JSON.stringify(
+    { device_id: 'device-other0000000000', bound_at: 1, last_seen: 1 }));
+  const unbound = await (await handleRequest(req('/api/scrape-notify', {
+    device_id: device, credential: claim.credential,
+    items: [{ title: '旧机片' }],
+  }), env, deps)).json();
+  assert.equal(unbound.reason, 'unbound');
+  assert.equal(sent.length, 0);
+});
