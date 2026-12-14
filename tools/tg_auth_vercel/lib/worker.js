@@ -1323,7 +1323,7 @@ async function maybeNotifyRelease(env, fetchImpl, now, release) {
     if (!marked) return false;
     notifiedMemCache.set(env.TG_AUTH, release.tag);
     const lines = [
-      `📦 万源同观新版本 ${release.tag} 已发布`,
+      `📦 鸿蒙视界新版本 ${release.tag} 已发布`,
     ];
     if (release.notes) lines.push('', '更新要点：', release.notes);
     lines.push('',
@@ -1563,7 +1563,7 @@ function levelProgress(points) {
 
 // 每日答题题库（自有题目，讲咱们软件用法；按天轮换 3 题）。
 const QUIZ_POOL = [
-  { q: '万源同观注册要在哪个群里？', options: ['鸿蒙群', '任意群', '不用进群', '频道评论区'], answer: 0 },
+  { q: '鸿蒙视界注册要在哪个群里？', options: ['鸿蒙群', '任意群', '不用进群', '频道评论区'], answer: 0 },
   { q: '每天签到保活在哪里签？', options: ['软件设置', '机器人面板个人中心', '插件市场', '直播页'], answer: 1 },
   { q: '没签到打开软件会怎样？', options: ['直接进界面', '提示去群里签到', '自动卸载', '锁死账号'], answer: 1 },
   { q: '换手机重新绑定后旧设备凭证会怎样？', options: ['继续能用', '作废', '自动同步', '变成注册 ID'], answer: 1 },
@@ -1725,7 +1725,7 @@ async function probeLines(env, fetchImpl, now, release) {
       env.LINE_VERCEL_URL || 'https://hongmeng-tg-auth.vercel.app/api/ping'],
     ['cf', 'CF 兜底路',
       env.LINE_CF_URL || 'https://tgauth.ystv.top/api/ping'],
-    ['panel', '万源面板', panelUrlOf(env)],
+    ['panel', '鸿蒙面板', panelUrlOf(env)],
     ['download', '下载分发',
       env.LINE_DOWNLOAD_URL || release?.page_url ||
       'https://github.com/hoyittvggfh45/wanyuan-tongguan/releases/latest'],
@@ -2022,7 +2022,7 @@ function panelKeyboard(env) {
       { text: '查绑定状态', callback_data: 'status' },
       { text: '🐞 反馈问题', callback_data: 'feedback' },
     ],
-    [{ text: '打开万源同观面板', web_app: { url: panelUrl } }],
+    [{ text: '打开鸿蒙视界面板', web_app: { url: panelUrl } }],
     [{ text: '使用说明', callback_data: 'help' }],
   ];
   rows[3].push({ text: '进鸿蒙群', url: env.CHANNEL_URL || DEFAULT_GROUP_URL });
@@ -2049,7 +2049,7 @@ function groupKeyboard(env) {
 }
 
 const MENU_TEXT =
-  '万源同观 · 鸿蒙群菜单\n' +
+  '鸿蒙视界 · 鸿蒙群菜单\n' +
   '点「打开面板」自动注册/签到/下载最新版；' +
   '点「直接注册」注册 ID 私发本人；每天签到保活鉴权 ID，' +
   '没签到软件提示去群里签到。\n' +
@@ -2288,7 +2288,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
   }
   if (action === 'panel') {
     await botReply(env, fetchImpl, chatId,
-      '点下面「打开万源同观面板」进面板：订阅中心 / 站点大厅 / 软件下载 / 个人中心。');
+      '点下面「打开鸿蒙视界面板」进面板：订阅中心 / 站点大厅 / 软件下载 / 个人中心。');
     return true;
   }
   if (action === 'channel') {
@@ -2300,7 +2300,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
   await botReply(env, fetchImpl, chatId,
     '欢迎使用鸿蒙视界鉴权机器人（鸿蒙群鉴权）。\n' +
     '点「直接注册」：在鸿蒙群内直接发注册 ID，回软件填好验证即可；不在群先点「进鸿蒙群」；' +
-    '点「打开万源同观面板」看绑定状态、站点大厅和最新版下载。');
+    '点「打开鸿蒙视界面板」看绑定状态、站点大厅和最新版下载。');
   return true;
 }
 
@@ -2926,11 +2926,11 @@ async function handleRequestInner(request, env, deps = {}) {
         }
         await tgApi(benv, 'sendMessage', {
           chat_id: chatId,
-          text: reply.text + '\n\n点下面「打开万源同观面板」看绑定状态和下载'
+          text: reply.text + '\n\n点下面「打开鸿蒙视界面板」看绑定状态和下载'
             + '（也可以点聊天底部菜单按钮打开）。',
           reply_markup: {
             inline_keyboard: [[{
-              text: '打开万源同观面板',
+              text: '打开鸿蒙视界面板',
               web_app: { url: panelUrlOf(benv) },
             }]],
           },
@@ -3012,7 +3012,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>万源同观 · 鉴权助手</title>
+<title>鸿蒙视界 · 鉴权助手</title>
 <!-- 身份不依赖此 CDN：initData 先从 location.hash 自解析（见下方脚本），
      telegram.org 被墙/慢时异步加载不堵页面，tg 对象只作 ready/expand/
      openTelegramLink 等 UI 增强，加载成败记进诊断行显因。 -->
@@ -3241,17 +3241,17 @@ export const PANEL_HTML = `<!DOCTYPE html>
 </head>
 <body data-theme="rose">
 <header>
-  <div class="brand-dot">万</div>
+  <div class="brand-dot">鸿</div>
   <div>
-    <div class="title">万源同观</div>
-    <div class="hello" id="hello">你好，欢迎使用万源同观鉴权中心</div>
+    <div class="title">鸿蒙视界</div>
+    <div class="hello" id="hello">你好，欢迎使用鸿蒙视界鉴权中心</div>
   </div>
   <div class="head-tools">
     <button class="music" onclick="show('me')" title="个人中心">🎵</button>
     <button class="mode-pill" id="mode-btn" onclick="toggleDark()">☀️</button>
   </div>
 </header>
-<div class="notice">📣 <span>欢迎使用万源同观鉴权中心！在鸿蒙群内即可注册 · 每天签到保活 · 老版本装最新版面板自动注册 · 祝您观影愉快！</span></div>
+<div class="notice">📣 <span>欢迎使用鸿蒙视界鉴权中心！在鸿蒙群内即可注册 · 每天签到保活 · 老版本装最新版面板自动注册 · 祝您观影愉快！</span></div>
 <main>
   <section id="page-bind">
     <div class="card">
@@ -3270,7 +3270,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
       <div class="app-row">
         <div class="app-ic">📺</div>
         <div style="flex:1;min-width:0">
-          <div class="app-name">万源同观<span class="tag">安卓</span></div>
+          <div class="app-name">鸿蒙视界<span class="tag">安卓</span></div>
           <div class="app-desc">影视 · 短剧 · 直播 · 演员库，点击下载最新版</div>
         </div>
         <button class="btn small" onclick="show('dl')">获取</button>
@@ -3354,7 +3354,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
       <div class="app-row">
         <div class="app-ic">📺</div>
         <div style="flex:1;min-width:0">
-          <div class="app-name">万源同观<span class="tag">安卓</span></div>
+          <div class="app-name">鸿蒙视界<span class="tag">安卓</span></div>
           <div class="app-desc" id="dl-apk-desc">最新版安装包，点击下载安装</div>
         </div>
         <a class="btn small" id="dl-btn" href="#" target="_blank" rel="noopener">下载</a>
@@ -3400,7 +3400,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
   <section id="page-me" class="hide">
     <div class="card">
       <div class="profile-head">
-        <div class="avatar" id="p-avatar">万</div>
+        <div class="avatar" id="p-avatar">鸿</div>
         <div>
           <div class="profile-name" id="u-name">读取中…</div>
           <div class="profile-id">TG ID <span id="u-id">-</span></div>
@@ -3490,7 +3490,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
       <span class="muted" id="theme-name">玫瑰瓷</span>
     </div>
     <div class="pet" style="margin-bottom:14px">
-      <span class="pet-tag">🐱 万源小猫 · 晒太阳</span>
+      <span class="pet-tag">🐱 鸿蒙小猫 · 晒太阳</span>
       <div class="sun"></div><div class="cat">🐱</div>
     </div>
     <div class="card" id="checkin-card">
@@ -3834,7 +3834,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
   var SPEED_LINES = [
     ['Vercel 主路', 'https://hongmeng-tg-auth.vercel.app/api/ping'],
     ['CF 兜底路', 'https://tgauth.ystv.top/api/ping'],
-    ['万源面板', 'https://hongmeng-tg-auth.vercel.app/panel'],
+    ['鸿蒙面板', 'https://hongmeng-tg-auth.vercel.app/panel'],
   ];
   function speedTest() {
     var btn = document.getElementById('speed-btn');
@@ -4126,7 +4126,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
   function renderProfile(d) {
     var name = d.user.first_name || d.user.username || '群友';
     document.getElementById('hello').textContent =
-      '你好，' + name + ' · 欢迎使用万源同观鉴权中心';
+      '你好，' + name + ' · 欢迎使用鸿蒙视界鉴权中心';
     var av = document.getElementById('p-avatar');
     if (d.user.photo_url) {
       av.innerHTML = '';

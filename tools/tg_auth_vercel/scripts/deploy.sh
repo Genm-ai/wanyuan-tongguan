@@ -60,7 +60,7 @@ curl -fsS "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
 echo
 curl -fsS "https://api.telegram.org/bot${BOT_TOKEN}/setChatMenuButton" \
   -H 'content-type: application/json' \
-  -d "{\"menu_button\":{\"type\":\"web_app\",\"text\":\"万源同观面板\",\"web_app\":{\"url\":\"$PANEL_URL\"}}}"
+  -d "{\"menu_button\":{\"type\":\"web_app\",\"text\":\"鸿蒙视界面板\",\"web_app\":{\"url\":\"$PANEL_URL\"}}}"
 echo
 # 命令菜单（含群里 /menu 呼唤、/checkin 签到；群命令靠 webhook
 # message 更新，allowed_updates 已含 message）
@@ -78,7 +78,7 @@ if [ -n "${BOT_TOKEN_2:-}" ]; then
   echo
   curl -fsS "https://api.telegram.org/bot${BOT_TOKEN_2}/setChatMenuButton" \
     -H 'content-type: application/json' \
-    -d "{\"menu_button\":{\"type\":\"web_app\",\"text\":\"万源同观面板\",\"web_app\":{\"url\":\"$PANEL_URL\"}}}"
+    -d "{\"menu_button\":{\"type\":\"web_app\",\"text\":\"鸿蒙视界面板\",\"web_app\":{\"url\":\"$PANEL_URL\"}}}"
   echo
   echo "新机器人 webhook -> $AUTH_BASE_URL/bot2（记得拉进鸿蒙群设管理员）"
 fi

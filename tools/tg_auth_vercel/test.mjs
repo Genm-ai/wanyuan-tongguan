@@ -89,7 +89,7 @@ test('全链冒烟：/api/ping、/panel、未绑定 /check', async () => {
   assert.equal((await ping.json()).ok, true);
   const panel = await handleRequest(
     new Request('https://tgauth.example/panel'), env);
-  assert.match(await panel.text(), /万源同观 · 鉴权助手/);
+  assert.match(await panel.text(), /鸿蒙视界 · 鉴权助手/);
   const check = await handleRequest(new Request('https://tgauth.example/check', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
