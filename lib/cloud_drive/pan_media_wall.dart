@@ -440,7 +440,16 @@ PanMediaWallData buildPanMediaWall({
       year: meta == null ? '' : _yearOf(meta),
       atMs: record.atMs,
       scraped: meta != null,
-      isFolder: itemId.startsWith('folder:'),
+      // 文件夹判定：新记录认 isFolder；老记录没存——文件名
+      // 不是视频扩展名且无大小/时长的是刮削文件夹（夹内
+      // mp4 才是正片），此前只认 folder: 前缀、刮削键永不
+      // 带它，文件夹全被当文件种、详情无集不能播。
+      isFolder: record.isFolder ||
+          itemId.startsWith('folder:') ||
+          (record.fileName.isNotEmpty &&
+              kindFromExtension(record.fileName) != CloudFileKind.video &&
+              record.sizeBytes == 0 &&
+              record.durationSeconds == null),
       meta: meta,
       fileName: record.fileName,
       folderPath: record.folderPath,

@@ -819,7 +819,9 @@ class CloudDriveEngine {
   bool seedFileEntry(String providerId, CloudDriveFile file) {
     if (_provider(providerId) == null) return false;
     final key = dramaId(providerId, file.id);
-    if (_cache.containsKey(key)) return true;
+    final existing = _cache[key];
+    if (existing != null && existing.file.kind == file.kind) return true;
+    // 已有误判条目（文件夹种成 other）按新种子纠正，不留死条目。
     _remember(key, file, CloudCoverSource.placeholder);
     return true;
   }
@@ -2077,9 +2079,19 @@ class CloudDriveEngine {
           backdrop: drama.cover,
           tags: tags,
         );
-      case CloudFileKind.subtitle:
       case CloudFileKind.folder:
+        return _folderDetail(drama, file, providerIdOf(drama.source));
+      case CloudFileKind.subtitle:
       case CloudFileKind.other:
+        // 刮削文件夹曾被当文件种进缓存（类型 other、无集、
+        // 在线线接管也播不了）：按文件夹现列一遍，夹内有
+        // 视频就列集可播；列不到/没视频才报不可播放。
+        final asFolder = await _folderDetail(
+          drama,
+          file,
+          providerIdOf(drama.source),
+        );
+        if (asFolder.episodes.isNotEmpty) return asFolder;
         return DramaDetail(
           drama,
           const [],
@@ -2287,11 +2299,15 @@ class CloudDriveEngine {
     if (entry == null) {
       throw AppFailure('找不到该文件的信息，请返回列表重新打开');
     }
-    final file = entry.file;
+    var file = entry.file;
     if (file.kind != CloudFileKind.video &&
         file.kind != CloudFileKind.audio &&
         file.kind != CloudFileKind.image) {
-      throw AppFailure('该文件类型不可播放');
+      // 文件夹/误判 other：现列夹内挑最大视频播（断链重取，
+      // 不让在线线拿番号去别站取流）。
+      final picked = await _pickFolderVideo(provider, providerId, file);
+      if (picked == null) throw AppFailure('该文件类型不可播放');
+      file = picked;
     }
     final credentials = _credentials(providerId);
     try {
@@ -2336,6 +2352,36 @@ class CloudDriveEngine {
       );
     } on CloudDriveException catch (e) {
       throw AppFailure(e.message);
+    }
+  }
+
+  /// 文件夹内挑正片：列一遍挑最大视频并记缓存；列不到回 null。
+  Future<CloudDriveFile?> _pickFolderVideo(
+    CloudDriveProvider provider,
+    String providerId,
+    CloudDriveFile folder,
+  ) async {
+    try {
+      final page = await provider.listFolder(
+        _httpClient,
+        _credentials(providerId),
+        folder.id,
+        1,
+      );
+      final videos = page.files
+          .where((f) => !f.isFolder && f.kind == CloudFileKind.video)
+          .toList()
+        ..sort((a, b) => b.sizeBytes.compareTo(a.sizeBytes));
+      if (videos.isEmpty) return null;
+      _remember(
+        dramaId(providerId, videos.first.id),
+        videos.first,
+        CloudCoverSource.placeholder,
+        parentFolderId: folder.id,
+      );
+      return videos.first;
+    } catch (_) {
+      return null;
     }
   }
 

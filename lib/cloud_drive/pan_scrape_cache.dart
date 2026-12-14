@@ -26,6 +26,7 @@ class PanScrapeCacheRecord {
     // 原始文件大小（字节；0 = 未知——老记录与没带大小的新记录
     // 都读 0，墙上大小口径只看 >0 的值，未知不拦）。
     this.sizeBytes = 0,
+    this.isFolder = false,
     // 原始文件时长（秒；null = 未知——老记录与没带时长的新记录
     // 都读 null，墙上时长口径只看非 null 的值，未知不拦）。
     this.durationSeconds,
@@ -37,6 +38,10 @@ class PanScrapeCacheRecord {
 
   /// 原始文件大小（字节），0 表示未知。
   final int sizeBytes;
+
+  /// 条目是文件夹（刮削夹内有 mp4，详情须列夹内视频当集；
+  /// 此前没存，墙把文件夹当文件种、类型 other、详情无集）。
+  final bool isFolder;
 
   /// 原始文件时长（秒），null 表示未知。
   final int? durationSeconds;
@@ -81,6 +86,7 @@ class PanScrapeCacheRecord {
         folderPath: folderPath,
         reason: reason,
         sizeBytes: sizeBytes,
+        isFolder: isFolder,
         durationSeconds: durationSeconds,
       );
 
@@ -95,6 +101,7 @@ class PanScrapeCacheRecord {
         folderPath: folderPath,
         reason: reason,
         sizeBytes: sizeBytes,
+        isFolder: isFolder,
         durationSeconds: durationSeconds,
       );
 
@@ -108,6 +115,7 @@ class PanScrapeCacheRecord {
     if (folderPath.isNotEmpty) 'fpath': folderPath,
     if (reason.isNotEmpty) 'rsn': reason,
     if (sizeBytes > 0) 'sz': sizeBytes,
+    if (isFolder) 'fo': 1,
     if (durationSeconds != null) 'dur': durationSeconds,
   };
 
@@ -125,6 +133,7 @@ class PanScrapeCacheRecord {
       folderPath: json['fpath']?.toString() ?? '',
       reason: json['rsn']?.toString() ?? '',
       sizeBytes: (json['sz'] as num?)?.toInt() ?? 0,
+      isFolder: json['fo'] == 1,
       durationSeconds: (json['dur'] as num?)?.toInt(),
     );
   }
@@ -160,6 +169,7 @@ abstract class PanScrapeCache {
     String reason = '',
     int sizeBytes = 0,
     int? durationSeconds,
+    bool? isFolder,
   });
 
   /// 给条目打归档标记（记录不存在时不动）。同一条目重复
@@ -386,6 +396,7 @@ class PanScrapePrefsCache implements PanScrapeCache {
     String reason = '',
     int sizeBytes = 0,
     int? durationSeconds,
+    bool? isFolder,
   }) async {
     await _ensureLoaded();
     final previous = _items![itemKey];
@@ -420,6 +431,10 @@ class PanScrapePrefsCache implements PanScrapeCache {
           (previous != null && previous.identityKey == identityKey
               ? previous.durationSeconds
               : null),
+      isFolder: isFolder ??
+          (previous != null && previous.identityKey == identityKey
+              ? previous.isFolder
+              : false),
       // 原因同口径：正记录清掉；负记录用新原因，没给新原因
       // 且钥匙没变时保留旧原因（调用方没算原因不等于没原因）。
       reason: meta != null
@@ -516,6 +531,7 @@ class PanScrapeMemoryCache implements PanScrapeCache {
     String reason = '',
     int sizeBytes = 0,
     int? durationSeconds,
+    bool? isFolder,
   }) async {
     final previous = _items[itemKey];
     _items[itemKey] = PanScrapeCacheRecord(
@@ -542,6 +558,10 @@ class PanScrapeMemoryCache implements PanScrapeCache {
           (previous != null && previous.identityKey == identityKey
               ? previous.durationSeconds
               : null),
+      isFolder: isFolder ??
+          (previous != null && previous.identityKey == identityKey
+              ? previous.isFolder
+              : false),
       // 原因同口径：正记录清掉；负记录用新原因，没给新原因
       // 且钥匙没变时保留旧原因。
       reason: meta != null

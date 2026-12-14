@@ -1603,6 +1603,7 @@ class PanScrapeAutoQueue {
             // 就没记录了（关键词/域名广告仍按 1284 口径入队跳过）。
             sizeBytes: job.sizeBytes,
             durationSeconds: job.durationSeconds,
+            isFolder: job.isFolder,
             // 首跑绕缓存：新指纹。链真跑过后的重试也绕：服务
             // 的负缓存只说明「上次没刮到」，队列的终局判定要
             // 的是链真跑的次数，不能被负缓存顶成无限等待。

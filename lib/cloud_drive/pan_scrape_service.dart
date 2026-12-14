@@ -196,6 +196,7 @@ class PanScrapeService {
     String parentFolderName = '',
     int sizeBytes = 0,
     int? durationSeconds,
+    bool? isFolder,
   }) async {
     try {
       final outcome = await _scrapeInternal(
@@ -206,6 +207,7 @@ class PanScrapeService {
         parentFolderName: parentFolderName,
         sizeBytes: sizeBytes,
         durationSeconds: durationSeconds,
+        isFolder: isFolder,
       );
       // 缓存命中不重复记账（12.92：同一条目日志出现 9 次，
       // 多是墙重建反复读缓存）——只记真跑链/手动强刮。
@@ -305,6 +307,7 @@ class PanScrapeService {
     // 保留口径处理，不清掉。
     int sizeBytes = 0,
     int? durationSeconds,
+    bool? isFolder,
   }) async {
     // 成人链总开关：关了就不刮成人型（不发请求、不写负
     // 缓存——开关重开后应能立即刮）。
@@ -396,6 +399,7 @@ class PanScrapeService {
               identity.stableKey,
               localMeta,
               fileName: identity.rawName,
+              isFolder: isFolder,
             );
             return _outcome(
               identity,
@@ -447,6 +451,7 @@ class PanScrapeService {
               identity.stableKey,
               localMeta,
               fileName: identity.rawName,
+              isFolder: isFolder,
             );
             return _outcome(
               identity,
@@ -468,6 +473,7 @@ class PanScrapeService {
           fileName: identity.rawName,
           sizeBytes: sizeBytes,
           durationSeconds: durationSeconds,
+          isFolder: isFolder,
         );
         return _outcome(
           identity,
@@ -623,6 +629,7 @@ class PanScrapeService {
       reason: reason,
       sizeBytes: sizeBytes,
       durationSeconds: durationSeconds,
+      isFolder: isFolder,
     );
     return _outcome(
       effective,

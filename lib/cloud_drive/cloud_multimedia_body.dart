@@ -849,7 +849,9 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
     final detailId = entry.isFolder
         ? CloudDriveEngine.dramaId(
             entry.providerId,
-            CloudDriveContentClient.folderCategoryOf(entry.itemId),
+            entry.itemId.startsWith('folder:')
+                ? CloudDriveContentClient.folderCategoryOf(entry.itemId)
+                : _wallFileIdOf(entry.itemId),
           )
         : entry.itemId;
     final panEntry = _PanEntry(
@@ -892,7 +894,7 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
     if (!mounted) return;
     if (client is CloudDriveContentClient) {
       final seeded = await client.seedFileEntry(
-        fileId: isFolder
+        fileId: isFolder && itemId.startsWith('folder:')
             ? CloudDriveContentClient.folderCategoryOf(itemId)
             : _wallFileIdOf(itemId),
         fileName: fileName,
