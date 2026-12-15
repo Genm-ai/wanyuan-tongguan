@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/widgets/arc_bottom_nav_bar.dart';
+import 'package:fqapp/widgets/editable_bottom_nav_bar.dart';
 
 void main() {
   test('弧上页签是底栏三页签之外的全部页签', () {
@@ -17,6 +18,14 @@ void main() {
     ]);
     expect(arcNavLabel('film'), '点播');
     expect(arcNavLabel('novel'), '小说');
+  });
+
+  test('每页签都有专属图标与图标色（用户令加图标美化）', () {
+    const all = ['home', ...kArcNavTabIds, 'mine'];
+    final icons = all.map((id) => bottomNavTabDef(id).icon).toSet();
+    final colors = all.map(arcNavTabColor).toSet();
+    expect(icons.length, all.length, reason: '每签图标不重样');
+    expect(colors.length, all.length, reason: '每签图标色不重样');
   });
 
   Widget host({

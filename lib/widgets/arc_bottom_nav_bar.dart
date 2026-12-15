@@ -35,6 +35,28 @@ const Map<String, String> kArcNavLabelOverrides = <String, String>{
 String arcNavLabel(String id) =>
     kArcNavLabelOverrides[id] ?? bottomNavTabDef(id).label;
 
+/// 每页签专属图标色（2026-12-15 用户令：每个页签加个图标
+/// 美化一下）：图标本身沿用底栏页签定义（首页房子/短剧场记板/
+/// 点播胶片/演员库人群/网盘云/直播电视/小说书/漫画图册/
+/// 听书耳机/书架书柜/我的头像），再给每签一色，弧上与底栏
+/// 三签同色认签，顶心光晕最亮。底仍全透明，只染图标与描边。
+const Map<String, Color> kArcNavTabColors = <String, Color>{
+  'home': Color(0xFFFFB020),
+  'drama': Color(0xFFFF4D6D),
+  'film': Color(0xFF4DA3FF),
+  'actress': Color(0xFFFF7AC6),
+  'cloud': Color(0xFF38C8D8),
+  'live': Color(0xFFFF7043),
+  'novel': Color(0xFF9B7BFF),
+  'comic': Color(0xFF4CD07D),
+  'listen': Color(0xFF26C6A2),
+  'library': Color(0xFFD9A45B),
+  'mine': Color(0xFF9FB4CC),
+};
+
+Color arcNavTabColor(String id) =>
+    kArcNavTabColors[id] ?? const Color(0xFFFFFFFF);
+
 /// 弧的纵向压扁比（2026-12-15 用户令：半圆弧度太高降低）。
 /// 横向展开不变，纵向半径只取横向的这个比例，弧变浅变低，
 /// 顶心不再顶到屏幕中部。
@@ -158,7 +180,21 @@ class _ArcBottomNavBarState extends State<ArcBottomNavBar> {
               color: selected ? widget.indicatorColor : Colors.transparent,
               borderRadius: BorderRadius.circular(16),
             ),
-            child: Icon(def.icon, size: 22, color: color),
+            child: Icon(
+              def.icon,
+              size: 23,
+              color: selected
+                  ? arcNavTabColor(id)
+                  : arcNavTabColor(id).withValues(alpha: 0.72),
+              shadows: selected
+                  ? [
+                      Shadow(
+                        color: arcNavTabColor(id).withValues(alpha: 0.65),
+                        blurRadius: 10,
+                      ),
+                    ]
+                  : null,
+            ),
           ),
           const SizedBox(height: 2),
           Text(
@@ -201,8 +237,17 @@ class _ArcBottomNavBarState extends State<ArcBottomNavBar> {
               height: 44,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: widget.selectedColor.withValues(
-                  alpha: selected || _arcOpen ? 0.55 : 0.35,
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    arcNavTabColor(
+                      'drama',
+                    ).withValues(alpha: selected || _arcOpen ? 0.85 : 0.6),
+                    const Color(
+                      0xFFFF8A3D,
+                    ).withValues(alpha: selected || _arcOpen ? 0.85 : 0.6),
+                  ],
                 ),
                 border: Border.all(
                   color: Colors.white.withValues(alpha: 0.45),
@@ -408,19 +453,53 @@ class _ArcDialState extends State<_ArcDial>
           Positioned(
             left: 0,
             right: 0,
-            top: center.dy - vRadius - 78,
+            top: center.dy - vRadius - 94,
             child: IgnorePointer(
               child: Column(
                 children: [
-                  Text(
-                    arcNavLabel(apexId),
-                    key: const Key('arc_dial_apex_label'),
-                    style: const TextStyle(
-                      fontSize: 30,
-                      fontWeight: FontWeight.w700,
-                      color: Colors.white,
-                      shadows: [Shadow(blurRadius: 12, color: Colors.black)],
-                    ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 40,
+                        height: 40,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: arcNavTabColor(apexId).withValues(alpha: 0.28),
+                          border: Border.all(
+                            color: arcNavTabColor(apexId),
+                            width: 1.4,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: arcNavTabColor(
+                                apexId,
+                              ).withValues(alpha: 0.55),
+                              blurRadius: 16,
+                            ),
+                          ],
+                        ),
+                        child: Icon(
+                          bottomNavTabDef(apexId).icon,
+                          size: 22,
+                          color: Colors.white,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Text(
+                        arcNavLabel(apexId),
+                        key: const Key('arc_dial_apex_label'),
+                        style: const TextStyle(
+                          fontSize: 30,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.white,
+                          shadows: [
+                            Shadow(blurRadius: 12, color: Colors.black),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 2),
                   Text(
@@ -478,21 +557,46 @@ class _ArcDialState extends State<_ArcDial>
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 Container(
-                  width: 40,
-                  height: 40,
+                  width: 42,
+                  height: 42,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
-                    // 全部透明：圆底不填实色，顶心只留一层极淡
-                    // 主题色标位置，其余全透，靠描边+图标认页签。
-                    color: apex
-                        ? widget.accent.withValues(alpha: 0.25)
-                        : Colors.transparent,
-                    border: Border.all(
-                      color: Colors.white.withValues(alpha: apex ? 0.9 : 0.35),
-                      width: apex ? 1.4 : 0.8,
+                    // 全部透明：圆底只染该签专属色的极淡一层
+                    // （顶心稍浓+光晕），底下页面仍清晰透出，
+                    // 靠彩色图标+同色描边认页签。
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        arcNavTabColor(id).withValues(alpha: apex ? 0.5 : 0.2),
+                        arcNavTabColor(
+                          id,
+                        ).withValues(alpha: apex ? 0.22 : 0.06),
+                      ],
                     ),
+                    border: Border.all(
+                      color: arcNavTabColor(
+                        id,
+                      ).withValues(alpha: apex ? 1 : 0.65),
+                      width: apex ? 1.6 : 1,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: arcNavTabColor(
+                          id,
+                        ).withValues(alpha: apex ? 0.6 : 0.28),
+                        blurRadius: apex ? 16 : 8,
+                      ),
+                    ],
                   ),
-                  child: Icon(def.icon, size: 20, color: Colors.white),
+                  child: Icon(
+                    def.icon,
+                    size: 21,
+                    color: apex ? Colors.white : arcNavTabColor(id),
+                    shadows: const [
+                      Shadow(blurRadius: 6, color: Colors.black54),
+                    ],
+                  ),
                 ),
                 const SizedBox(height: 2),
                 Text(
