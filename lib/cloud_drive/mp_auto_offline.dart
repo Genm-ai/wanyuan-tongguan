@@ -31,6 +31,7 @@ import 'auto_offline.dart';
 import 'cloud_115_offline.dart';
 import 'cloud_drive_factory.dart';
 import 'cloud_drive_types.dart';
+import 'cloud_provider_pikpak.dart' show PikPakOfflineTask;
 import 'magnet_offline.dart';
 import 'pan_scrape_auto_queue.dart';
 import 'pan_scrape_tg_notify.dart';
@@ -116,6 +117,7 @@ class MpAutoTask {
     this.cloudId = '',
     this.updatedMs = 0,
     this.adCleaned = 0,
+    this.failedLink = '',
   });
   final String id;
   final String code;
@@ -131,10 +133,15 @@ class MpAutoTask {
   final String cloudId;
   final int updatedMs;
   final int adCleaned;
+
+  /// 上次离线失败的那条链接：重试时优先换一条别的磁力，
+  /// 不拿死磁力反复交（2026-12-15 用户截图等待 29 条全是
+  /// 「离线失败，自动重试」）。
+  final String failedLink;
   String get codeKey => canonicalAvCodeKey(code);
   MpAutoTask copyWith({
     String? link, String? provider, MpTaskStatus? status, String? message,
-    int? retries, int? updatedMs, int? adCleaned,
+    int? retries, int? updatedMs, int? adCleaned, String? failedLink,
   }) => MpAutoTask(
     id: id, code: code, title: title, actress: actress, cover: cover,
     link: link ?? this.link, provider: provider ?? this.provider,
@@ -142,13 +149,14 @@ class MpAutoTask {
     retries: retries ?? this.retries, source: source, cloudId: cloudId,
     updatedMs: updatedMs ?? this.updatedMs,
     adCleaned: adCleaned ?? this.adCleaned,
+    failedLink: failedLink ?? this.failedLink,
   );
   Map<String, dynamic> toJson() => {
     'id': id, 'code': code, 'title': title, 'actress': actress,
     'cover': cover, 'link': link, 'provider': provider,
     'status': status.name, 'message': message, 'retries': retries,
     'source': source, 'cloudId': cloudId, 'updatedMs': updatedMs,
-    'adCleaned': adCleaned,
+    'adCleaned': adCleaned, 'failedLink': failedLink,
   };
   factory MpAutoTask.fromJson(Map<String, dynamic> j) => MpAutoTask(
     id: '${j['id'] ?? ''}', code: '${j['code'] ?? ''}',
@@ -163,6 +171,7 @@ class MpAutoTask {
     cloudId: '${j['cloudId'] ?? ''}',
     updatedMs: (j['updatedMs'] as num?)?.toInt() ?? 0,
     adCleaned: (j['adCleaned'] as num?)?.toInt() ?? 0,
+    failedLink: '${j['failedLink'] ?? ''}',
   );
 }
 
@@ -217,6 +226,26 @@ class MpRunResult {
   final int ingested;
   final int failed;
   final String message;
+}
+
+/// 等待任务的短周期重试间隔（2026-12-15 用户令订阅优化：
+/// 订阅 189、等待 29，不能等 30 分钟定时才动）：已有磁力
+/// 等提交的 5 分钟后再跑一轮；只等磁力出现的 15 分钟查
+/// 一次；额度已满的等也没用，不排。无等待回 null。
+Duration? mpWaitingRetryDelay(List<MpAutoTask> tasks) {
+  var waitingLink = false;
+  var waitingMagnet = false;
+  for (final t in tasks) {
+    if (t.status != MpTaskStatus.waiting) continue;
+    if (t.link.isEmpty) {
+      waitingMagnet = true;
+    } else if (!t.message.contains('额度已达上限')) {
+      waitingLink = true;
+    }
+  }
+  if (waitingLink) return const Duration(minutes: 5);
+  if (waitingMagnet) return const Duration(minutes: 15);
+  return null;
 }
 
 /// 自动化离线编排器：依赖全注入（生产见 [MpAutoOfflineService]，
@@ -291,6 +320,11 @@ class MpAutoOfflineEngine {
     // 看得到、进程被杀不丢。
     Future<void> persist() => saveState(subs, tasks, submittedTotal);
 
+    // 本轮已交过的任务不再重复交：一轮里 submitWaiting 会
+    // 被叫多次（先交存量、轮询失败重交、查新分批交），旧
+    // 口径同一任务一轮能交两次、重试次数一轮烧两格。
+    final attemptedThisRun = <String>{};
+
     // 提交等待任务（额度内、顺序交不并行轰）。已有磁力的
     // 等待任务先交，不许被订阅查新堵在后面。
     Future<void> submitWaiting() async {
@@ -299,6 +333,7 @@ class MpAutoOfflineEngine {
         var t = tasks[i];
         if (t.status != MpTaskStatus.waiting) continue;
         if (t.link.isEmpty) continue; // 等磁力，查新补链后再交
+        if (!attemptedThisRun.add(t.id)) continue;
         if (submittedTotal >= quotaCap) {
           tasks[i] = t.copyWith(
             message: '离线额度已达上限 $quotaCap，暂停提交',
@@ -382,9 +417,20 @@ class MpAutoOfflineEngine {
           } catch (_) {}
         } else if (poll == 'failed') {
           if (t.retries < maxRetries) {
+            // 有订阅的番号：失败多半是这条磁力死了，清掉链
+            // 让本轮查新换一条别的磁力再交（failedLink 记
+            // 住死链，补链时避开）；没订阅的任务无处换链，
+            // 保留原链本轮立即重交，不等下一轮定时。
+            final hasSub = subs.any((s) =>
+                s.enabled && s.kind == MpSubKind.code &&
+                canonicalAvCodeKey(s.code) == t.codeKey);
             tasks[i] = t.copyWith(
               status: MpTaskStatus.waiting, retries: t.retries + 1,
-              message: '离线失败，自动重试 ${t.retries + 1}/$maxRetries',
+              link: hasSub ? '' : t.link,
+              failedLink: hasSub ? t.link : t.failedLink,
+              message: hasSub
+                  ? '离线失败，自动换磁力重试 ${t.retries + 1}/$maxRetries'
+                  : '离线失败，自动重试 ${t.retries + 1}/$maxRetries',
               updatedMs: _now().millisecondsSinceEpoch,
             );
           } else {
@@ -399,82 +445,127 @@ class MpAutoOfflineEngine {
       }
     }
 
-    // 先交已有磁力的等待任务、再轮询，最后才订阅查新——
-    // 查新再慢也堵不住已备好磁力的提交。
+    // 先交已有磁力的等待任务、再轮询、轮询失败的本轮立即
+    // 重交，最后才订阅查新——查新再慢也堵不住等待队列
+    // （2026-12-15 用户截图订阅 189、等待 29 全卡重试）。
     await submitWaiting();
     await pollOfflining();
+    await submitWaiting();
 
     // 订阅查新（没登录网盘也先自动获取磁力建等待任务，
-    // 登录后自动提交）：各订阅并行查（上限 4 路，单号卡死
-    // 不拖全队），结果按订阅序合并、按番号去重，已有任务/
-    // 已离线跳过；磁力还没出的番号也建等待任务明示等磁力，
-    // 后台每轮查新、磁力一出现自动补链提交。
+    // 登录后自动提交）：只查真正需要查的——番号订阅已有
+    // 任务在离线中/已入库/等待且已有磁力时，再查磁力站
+    // 纯属空跑，189 个订阅每轮全查一遍正是等待队列被堵
+    // 的主因；只有没任务、等磁力、失败没链的才查。女优
+    // 订阅要查新作品，恒查。各订阅并行查（上限 4 路），
+    // 分批合并、每批合并完立即提交本批新建/补链任务，
+    // 不等全部订阅查完才交。
+    bool subNeedsCheck(MpSubscription sub) {
+      if (sub.kind != MpSubKind.code) return true;
+      final key = canonicalAvCodeKey(sub.code);
+      final related = [for (final t in tasks) if (t.codeKey == key) t];
+      if (related.isEmpty) return true;
+      return related.any((t) =>
+          (t.status == MpTaskStatus.waiting && t.link.isEmpty) ||
+          (t.status == MpTaskStatus.failed && t.link.isEmpty));
+    }
+
     final enabledIdx = [
       for (var i = 0; i < subs.length; i++)
-        if (subs[i].enabled) i,
+        if (subs[i].enabled && subNeedsCheck(subs[i])) i,
     ];
-    final candByIdx = <int, List<MpCandidate>>{};
-    var cursor = 0;
-    Future<void> worker() async {
-      while (cursor < enabledIdx.length) {
-        final i = enabledIdx[cursor++];
-        try {
-          candByIdx[i] = await candidatesFor(subs[i])
-              .timeout(const Duration(seconds: 90));
-        } catch (_) {
-          candByIdx[i] = const [];
-        }
-      }
-    }
-    await Future.wait([
-      for (var w = 0; w < 4 && w < enabledIdx.length; w++) worker(),
-    ]);
     final knownCodes = {
       for (final t in tasks)
         if (t.codeKey.isNotEmpty) t.codeKey,
     };
-    for (final i in enabledIdx) {
-      final sub = subs[i];
-      subs[i] = sub.copyWith(lastCheckMs: _now().millisecondsSinceEpoch);
-      for (final c in candByIdx[i] ?? const <MpCandidate>[]) {
-        final key = canonicalAvCodeKey(c.code);
-        if (key.isEmpty) continue;
-        final best = pickBestOfflineLink([
-          for (final l in c.links) (name: c.title, url: mpDecodeThunder(l)),
-        ]);
-        if (knownCodes.contains(key)) {
-          // 等磁力的等待任务：这轮查到磁力就补链，接下来提交。
-          if (best != null) {
+    // 每批 4 个与并行路数对齐：批内最慢的查完就合并提交，
+    // 不让后面几十个订阅的查新堵住本批已补好的磁力。
+    const batchSize = 4;
+    for (var start = 0; start < enabledIdx.length; start += batchSize) {
+      final batch = enabledIdx.sublist(
+          start,
+          start + batchSize > enabledIdx.length
+              ? enabledIdx.length
+              : start + batchSize);
+      final candByIdx = <int, List<MpCandidate>>{};
+      var cursor = 0;
+      Future<void> worker() async {
+        while (cursor < batch.length) {
+          final i = batch[cursor++];
+          try {
+            candByIdx[i] = await candidatesFor(subs[i])
+                .timeout(const Duration(seconds: 90));
+          } catch (_) {
+            candByIdx[i] = const [];
+          }
+        }
+      }
+
+      await Future.wait([
+        for (var w = 0; w < 4 && w < batch.length; w++) worker(),
+      ]);
+      for (final i in batch) {
+        final sub = subs[i];
+        subs[i] = sub.copyWith(lastCheckMs: _now().millisecondsSinceEpoch);
+        for (final c in candByIdx[i] ?? const <MpCandidate>[]) {
+          final key = canonicalAvCodeKey(c.code);
+          if (key.isEmpty) continue;
+          final links = [
+            for (final l in c.links)
+              (name: c.title, url: mpDecodeThunder(l)),
+          ];
+          if (knownCodes.contains(key)) {
+            // 等磁力的等待任务（或失败没链的）：这轮查到磁
+            // 力就补链，避开上次离线失败的死链换一条；只有
+            // 死链一条时也补回去交，不让任务永远等磁力。
             final ti = tasks.indexWhere((t) =>
                 t.codeKey == key &&
-                t.status == MpTaskStatus.waiting &&
-                t.link.isEmpty);
-            if (ti >= 0) {
-              tasks[ti] = tasks[ti].copyWith(
-                link: best.url, message: '磁力已获取，等待提交离线',
-                updatedMs: _now().millisecondsSinceEpoch,
-              );
+                t.link.isEmpty &&
+                (t.status == MpTaskStatus.waiting ||
+                    t.status == MpTaskStatus.failed));
+            if (ti >= 0 && links.isNotEmpty) {
+              final failedFp = tasks[ti].failedLink.isEmpty
+                  ? ''
+                  : offlineLinkFingerprint(tasks[ti].failedLink);
+              final best = pickBestOfflineLink([
+                    for (final l in links)
+                      if (offlineLinkFingerprint(l.url) != failedFp) l,
+                  ]) ??
+                  pickBestOfflineLink(links);
+              if (best != null) {
+                tasks[ti] = tasks[ti].copyWith(
+                  link: best.url, status: MpTaskStatus.waiting,
+                  retries: tasks[ti].status == MpTaskStatus.failed
+                      ? 0
+                      : tasks[ti].retries,
+                  message: '磁力已获取，等待提交离线',
+                  updatedMs: _now().millisecondsSinceEpoch,
+                );
+              }
             }
+            continue;
           }
-          continue;
-        }
-        if (best != null &&
-            wasSubmitted != null &&
-            await wasSubmitted!(offlineLinkFingerprint(best.url))) {
+          final best = pickBestOfflineLink(links);
+          if (best != null &&
+              wasSubmitted != null &&
+              await wasSubmitted!(offlineLinkFingerprint(best.url))) {
+            knownCodes.add(key);
+            continue;
+          }
           knownCodes.add(key);
-          continue;
+          tasks.insert(0, MpAutoTask(
+            id: 'mp_${key}_${_now().millisecondsSinceEpoch}',
+            code: c.code, title: c.title.isEmpty ? c.code : c.title,
+            actress: c.actress, cover: c.cover, link: best?.url ?? '',
+            message: best == null ? '磁力站暂无磁力，自动等磁力出现' : '',
+            updatedMs: _now().millisecondsSinceEpoch,
+          ));
+          newTasks++;
         }
-        knownCodes.add(key);
-        tasks.insert(0, MpAutoTask(
-          id: 'mp_${key}_${_now().millisecondsSinceEpoch}',
-          code: c.code, title: c.title.isEmpty ? c.code : c.title,
-          actress: c.actress, cover: c.cover, link: best?.url ?? '',
-          message: best == null ? '磁力站暂无磁力，自动等磁力出现' : '',
-          updatedMs: _now().millisecondsSinceEpoch,
-        ));
-        newTasks++;
+        await persist();
       }
-      await persist();
+      // 本批新建/补链的任务立即提交，不等后面批次查新。
+      await submitWaiting();
     }
 
     if (providers.isEmpty) {
@@ -489,7 +580,7 @@ class MpAutoOfflineEngine {
       return MpRunResult(newTasks: newTasks, message: msg);
     }
 
-    // 查新新建/补链的任务本轮就提交，不等下一轮。
+    // 兜底再交一次（本轮交过的不会重复交）。
     await submitWaiting();
 
     await persist();
@@ -596,6 +687,21 @@ class MpAutoOfflineStore extends ChangeNotifier {
     await save();
   }
 
+  /// 订阅落账即建等待任务（2026-12-15 订阅优化）：旧口径
+  /// 只记订阅、任务等查新扫到才建，订阅一大批时任务迟迟
+  /// 不出现、等待数对不上；现在订阅完立刻进等待队列，
+  /// 查新只负责补磁力。已有同番号任务不重复建。
+  void _ensureWaitingTask(String code, {String title = '', String cover = ''}) {
+    final key = canonicalAvCodeKey(code);
+    if (key.isEmpty || tasks.any((t) => t.codeKey == key)) return;
+    tasks.insert(0, MpAutoTask(
+      id: 'mp_${key}_${DateTime.now().millisecondsSinceEpoch}',
+      code: code, title: title.isEmpty ? code : title, cover: cover,
+      message: '已订阅，等待获取磁力自动离线',
+      updatedMs: DateTime.now().millisecondsSinceEpoch,
+    ));
+  }
+
   Future<void> toggleCode(String code, {String title = ''}) async {
     await ensureLoaded();
     final key = 'code:${canonicalAvCodeKey(code)}';
@@ -610,6 +716,9 @@ class MpAutoOfflineStore extends ChangeNotifier {
         name: title.isEmpty ? code : title, code: code,
         createdMs: DateTime.now().millisecondsSinceEpoch,
       ));
+    }
+    if (subs.firstWhere((s) => s.key == key).enabled) {
+      _ensureWaitingTask(code, title: title);
     }
     await save();
   }
@@ -647,6 +756,7 @@ class MpAutoOfflineStore extends ChangeNotifier {
         createdMs: DateTime.now().millisecondsSinceEpoch,
       ));
     }
+    _ensureWaitingTask(code, title: title, cover: cover);
     await save();
     return true;
   }
@@ -712,6 +822,7 @@ class MpAutoOfflineService {
   MpAutoOfflineService._();
   static final MpAutoOfflineService instance = MpAutoOfflineService._();
   Timer? _timer;
+  Timer? _retryTimer;
   bool _running = false;
   bool _rerunQueued = false;
   String lastMessage = '';
@@ -720,6 +831,20 @@ class MpAutoOfflineService {
     _timer ??= Timer.periodic(
       const Duration(minutes: 30), (_) => unawaited(runOnce()));
     unawaited(runOnce());
+  }
+
+  /// 一轮跑完还有等待任务：短周期排下一轮（已有磁力 5
+  /// 分钟、等磁力 15 分钟），不等 30 分钟定时；没登录网
+  /// 盘时放宽到 15 分钟免空跑查新。
+  void _scheduleWaitingRetry() {
+    _retryTimer?.cancel();
+    var delay = mpWaitingRetryDelay(MpAutoOfflineStore.instance.tasks);
+    if (delay == null) return;
+    if (lastMessage.contains('未登录网盘') &&
+        delay < const Duration(minutes: 15)) {
+      delay = const Duration(minutes: 15);
+    }
+    _retryTimer = Timer(delay, () => unawaited(runOnce()));
   }
 
   /// 取磁力：本地库与在线站并行竞速、任一源先出磁力即用，
@@ -932,6 +1057,11 @@ class MpAutoOfflineService {
       await store.ensureLoaded();
       // 云端任务（段德收磁力/面板/RSS/番号/同步）拉下来并入。
       final extra = await _pullCloudTasks();
+      // 轮询列表本轮只拉一次：旧口径每个离线中任务都重拉
+      // 一遍 115/PikPak 任务列表，任务一多轮询本身就拖长
+      // 整轮、等待队列跟着堵。
+      Future<List<Pan115OfflineTask>>? pan115TasksFuture;
+      Future<List<PikPakOfflineTask>>? pikPakTasksFuture;
       final engine = MpAutoOfflineEngine(
         loadState: () async => (
           subs: store.subs, tasks: store.tasks,
@@ -990,7 +1120,8 @@ class MpAutoOfflineService {
         pollDone: (task) async {
           final e = await CloudDriveFactory.engine();
           if (task.provider == 'pikpak') {
-            for (final t in await e.pikPakOfflineTasks()) {
+            pikPakTasksFuture ??= e.pikPakOfflineTasks();
+            for (final t in await pikPakTasksFuture!) {
               final extracted = pan115ExtractCode(t.name);
               if (extracted == null ||
                   canonicalAvCodeKey(extracted) != task.codeKey) {
@@ -1005,7 +1136,8 @@ class MpAutoOfflineService {
           final client = e.pan115OfflineClient();
           if (client == null) return 'unknown';
           final hash = pan115InfoHashOf(task.link);
-          for (final t in await client.listTasks()) {
+          pan115TasksFuture ??= client.listTasks();
+          for (final t in await pan115TasksFuture!) {
             final extracted = pan115ExtractCode(t.name);
             final hit = (hash.isNotEmpty && t.infoHash == hash) ||
                 (extracted != null &&
@@ -1015,8 +1147,12 @@ class MpAutoOfflineService {
             if (t.failed) return 'failed';
             return 'running';
           }
-          // 任务列表没有但盘里已有成品：算完成。
-          if (task.code.isNotEmpty) {
+          // 任务列表没有但盘里已有成品：算完成。刚提交的任
+          // 务列表还没刷出来属正常，不逐个搜盘（搜盘贵）；
+          // 提交已久还不在列表（被顶出第一页）才搜盘兜底。
+          if (task.code.isNotEmpty &&
+              DateTime.now().millisecondsSinceEpoch - task.updatedMs >
+                  const Duration(minutes: 5).inMilliseconds) {
             final files = await e.searchPan115Files(task.code);
             if (pan115FileForCode(files, task.code) != null) return 'done';
           }
@@ -1079,6 +1215,7 @@ class MpAutoOfflineService {
         }
       }
       lastMessage = result.message;
+      if (!_rerunQueued) _scheduleWaitingRetry();
       return result;
     } finally {
       _running = false;

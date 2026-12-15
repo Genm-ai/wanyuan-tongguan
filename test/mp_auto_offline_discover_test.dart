@@ -178,4 +178,78 @@ void main() {
     expect(find.text('✓ 已入库（离线成功）'), findsOneWidget);
     expect(find.byKey(const ValueKey('mp-detail-subscribe')), findsNothing);
   });
+  test('订阅落账即建等待任务不重复建', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = MpAutoOfflineStore();
+    expect(await store.subscribeCode('WAIT-001', title: '等待作'), isTrue);
+    expect(store.tasks.single.code, 'WAIT-001');
+    expect(store.tasks.single.status, MpTaskStatus.waiting);
+    expect(store.tasks.single.message, contains('等待获取磁力'));
+    expect(await store.subscribeCode('WAIT-001', title: '等待作'), isTrue);
+    expect(store.tasks.length, 1);
+  });
+
+  testWidgets('第一页订阅完自动翻页刷新', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(400, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final pages = <int>[];
+    await tester.pumpWidget(MaterialApp(
+      home: MpAutoOfflinePage(
+        runner: () async => const MpRunResult(message: '已查新'),
+        discoverLoader: (page) async {
+          pages.add(page);
+          return switch (page) {
+            1 => const [MpDiscoverItem(code: 'PAGE-001', title: '第一页作')],
+            2 => const [MpDiscoverItem(code: 'PAGE-002', title: '第二页作')],
+            _ => const <MpDiscoverItem>[],
+          };
+        },
+      ),
+    ));
+    await tester.pump(); await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('第一页作'), findsOneWidget);
+    expect(find.text('第二页作'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('mp-subscribe-PAGE-001')));
+    await tester.pump(); await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 100));
+    // 订完第一页自动翻到第二页刷新，不用手动点加载更多。
+    expect(pages, [1, 2]);
+    expect(find.text('第二页作'), findsOneWidget);
+    expect(find.byKey(const ValueKey('mp-subscribe-PAGE-002')),
+        findsOneWidget);
+    expect(find.text('已订阅完，自动翻页刷新'), findsOneWidget);
+  });
+
+  testWidgets('进页第一页全已订阅自动翻到新卡', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(400, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final store = MpAutoOfflineStore.instance;
+    await store.ensureLoaded();
+    await store.subscribeCode('OLD-001', title: '已订作');
+    final pages = <int>[];
+    await tester.pumpWidget(MaterialApp(
+      home: MpAutoOfflinePage(
+        runner: () async => const MpRunResult(message: '已查新'),
+        discoverLoader: (page) async {
+          pages.add(page);
+          return switch (page) {
+            1 => const [MpDiscoverItem(code: 'OLD-001', title: '已订作')],
+            2 => const [MpDiscoverItem(code: 'NEW-002', title: '新卡作')],
+            _ => const <MpDiscoverItem>[],
+          };
+        },
+      ),
+    ));
+    await tester.pump(); await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(pages, [1, 2]);
+    expect(find.text('新卡作'), findsOneWidget);
+    expect(find.byKey(const ValueKey('mp-subscribe-NEW-002')),
+        findsOneWidget);
+  });
+
 }

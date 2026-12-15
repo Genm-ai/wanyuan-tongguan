@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/cloud_drive/cloud_drive_types.dart';
 import 'package:fqapp/cloud_drive/mp_auto_offline.dart';
@@ -252,4 +254,155 @@ void main() {
       'https://example.com/a.mp4',
     );
   });
+  test('已有任务备好磁力的番号订阅不再空查磁力站', () async {
+    // 订阅 189 等待 29 的堵点：每轮把全部订阅查一遍。
+    // 只有等磁力的那个该查，其余（等待有链/离线中/已入
+    // 库）直接跳过。
+    final checked = <String>[];
+    List<MpAutoTask> saved = [];
+    MpSubscription codeSubOf(String code) => MpSubscription(
+        kind: MpSubKind.code, key: 'code:${code.replaceAll('-', '')}',
+        name: code, code: code);
+    final r = await engine(
+      subs: [
+        codeSubOf('AAA-001'), codeSubOf('BBB-002'),
+        codeSubOf('CCC-003'), codeSubOf('DDD-004'),
+      ],
+      tasks: const [
+        MpAutoTask(id: 'a', code: 'AAA-001', title: 'a',
+            link: 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'),
+        MpAutoTask(id: 'b', code: 'BBB-002', title: 'b',
+            status: MpTaskStatus.offlining,
+            link: 'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'),
+        MpAutoTask(id: 'c', code: 'CCC-003', title: 'c',
+            status: MpTaskStatus.ingested),
+        MpAutoTask(id: 'd', code: 'DDD-004', title: 'd'),
+      ],
+      candidatesFn: (sub) async {
+        checked.add(sub.code);
+        return [(code: sub.code, title: sub.code, actress: '', cover: '',
+            links: ['magnet:?xt=urn:btih:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD'])];
+      },
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(checked, ['DDD-004']);
+    // AAA 存量等待 + DDD 补链，本轮都提交。
+    expect(r.submitted, 2);
+    expect(saved.where((t) => t.status == MpTaskStatus.waiting), isEmpty);
+  });
+
+  test('离线失败换一条磁力重试不交死链', () async {
+    const oldLink =
+        'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    const newLink =
+        'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+    final submittedLinks = <String>[];
+    List<MpAutoTask> saved = [];
+    final r = await engine(
+      subs: [codeSub],
+      poll: 'failed',
+      tasks: const [
+        MpAutoTask(id: 'x', code: 'SONE-351', title: 't', link: oldLink,
+            status: MpTaskStatus.offlining, provider: 'pan115'),
+      ],
+      cands: const [(code: 'SONE-351', title: '作品甲', actress: '',
+          cover: 'c.jpg', links: [oldLink, newLink])],
+      submitFn: (_, link, _) async {
+        submittedLinks.add(link);
+        return true;
+      },
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(r.submitted, 1);
+    expect(submittedLinks, [newLink]);
+    expect(saved.single.status, MpTaskStatus.offlining);
+    expect(saved.single.retries, 1);
+    expect(saved.single.failedLink, oldLink);
+  });
+
+  test('离线失败没订阅的任务本轮立即重交不等定时', () async {
+    List<MpAutoTask> saved = [];
+    final r = await engine(
+      poll: 'failed',
+      tasks: const [
+        MpAutoTask(id: 'x', code: 'A-1', title: 't',
+            link: 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+            status: MpTaskStatus.offlining),
+      ],
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(r.submitted, 1);
+    expect(saved.single.status, MpTaskStatus.offlining);
+    expect(saved.single.retries, 1);
+  });
+
+  test('提交失败一轮只交一次重试不烧两格', () async {
+    List<MpAutoTask> saved = [];
+    await engine(
+      subs: [codeSub], cands: [cand], submitOk: false,
+      tasks: const [
+        MpAutoTask(id: 'w', code: 'HEZ-945', title: '等待作',
+            link: 'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'),
+      ],
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(saved.length, 2);
+    expect(saved.every((t) => t.retries == 1), isTrue);
+  });
+
+  test('查新分批合并先交不等全部订阅查完', () async {
+    final subs = [
+      for (var i = 0; i < 5; i++)
+        MpSubscription(kind: MpSubKind.code, key: 'code:A$i',
+            name: '作$i', code: 'AAA-00$i'),
+    ];
+    final gate = Completer<void>();
+    final submittedLinks = <String>[];
+    final run = engine(
+      subs: subs,
+      candidatesFn: (sub) async {
+        if (sub.code == 'AAA-004') await gate.future;
+        final digit = sub.code.substring(6);
+        return [(code: sub.code, title: sub.name, actress: '', cover: '',
+            links: ['magnet:?xt=urn:btih:${digit * 40}'])];
+      },
+      submitFn: (_, link, _) async {
+        submittedLinks.add(link);
+        return true;
+      },
+    ).runOnce();
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    // 第 5 个订阅还卡在查新，前 4 个已补链提交。
+    expect(submittedLinks.length, 4);
+    gate.complete();
+    final r = await run;
+    expect(r.submitted, 5);
+  });
+
+  test('等待任务短周期重试间隔', () {
+    expect(
+      mpWaitingRetryDelay(const [
+        MpAutoTask(id: 'a', code: 'A-1', title: 't',
+            link: 'magnet:?xt=urn:btih:AAAA'),
+      ]),
+      const Duration(minutes: 5),
+    );
+    expect(
+      mpWaitingRetryDelay(const [
+        MpAutoTask(id: 'a', code: 'A-1', title: 't'),
+      ]),
+      const Duration(minutes: 15),
+    );
+    expect(
+      mpWaitingRetryDelay(const [
+        MpAutoTask(id: 'a', code: 'A-1', title: 't',
+            link: 'magnet:?xt=urn:btih:AAAA',
+            message: '离线额度已达上限 1500，暂停提交'),
+        MpAutoTask(id: 'b', code: 'B-1', title: 't',
+            status: MpTaskStatus.ingested),
+      ]),
+      isNull,
+    );
+  });
+
 }

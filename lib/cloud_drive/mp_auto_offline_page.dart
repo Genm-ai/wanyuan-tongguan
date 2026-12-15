@@ -44,19 +44,29 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
   int _discoverPage = 0;
   bool _discoverHasMore = true;
   bool _discoverLoadingMore = false;
+  bool _autoAdvancing = false;
+  bool _runQueued = false;
   final _rightScroll = ScrollController();
 
   @override
   void initState() {
     super.initState();
-    unawaited(_store.ensureLoaded());
-    unawaited(_loadDiscover());
+    unawaited(() async {
+      // 先等账本加载完再判已订阅，否则进页全已订阅也认不
+      // 出、自动翻页不触发。
+      await _store.ensureLoaded();
+      await _loadDiscover();
+      await _maybeAutoAdvanceDiscover();
+    }());
     // 滑到底自动翻页加载更多（按钮兜底）。
     _rightScroll.addListener(() {
       if (_category != '发现' || !_rightScroll.hasClients) return;
       final pos = _rightScroll.position;
       if (pos.pixels >= pos.maxScrollExtent - 400) {
-        unawaited(_loadDiscover(more: true));
+        unawaited(() async {
+          await _loadDiscover(more: true);
+          await _maybeAutoAdvanceDiscover();
+        }());
       }
     });
   }
@@ -67,10 +77,10 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
     super.dispose();
   }
 
-  Future<void> _loadDiscover({bool more = false}) async {
+  Future<bool> _loadDiscover({bool more = false}) async {
     if (more) {
       if (_discoverLoading || _discoverLoadingMore || !_discoverHasMore) {
-        return;
+        return false;
       }
       setState(() => _discoverLoadingMore = true);
     } else {
@@ -80,7 +90,7 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
     try {
       final loader = widget.discoverLoader ?? MpMixedDiscover().loadPage;
       final movies = await loader(page);
-      if (!mounted) return;
+      if (!mounted) return false;
       final fresh = [for (final m in movies) if (m.code.isNotEmpty) m];
       setState(() {
         var added = fresh.length;
@@ -102,8 +112,9 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
         _discoverLoading = false;
         _discoverLoadingMore = false;
       });
+      return true;
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted) return false;
       setState(() {
         _discoverLoading = false;
         _discoverLoadingMore = false;
@@ -112,17 +123,69 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
       if (more) {
         setState(() => _note = '翻页加载失败，再点加载更多重试');
       }
+      return false;
+    }
+  }
+
+  /// 这张卡还能不能订阅：已订阅/已入库/离线中都算订完。
+  bool _discoverDone(MpDiscoverItem m) =>
+      _store.taskStatusForCode(m.code) == MpTaskStatus.ingested ||
+      _store.taskStatusForCode(m.code) == MpTaskStatus.offlining ||
+      _store.isSubscribed('code:${canonicalAvCodeKey(m.code)}');
+
+  /// 第一页订阅完了自动翻页刷新（2026-12-15 用户令）：已
+  /// 加载的卡全订完就自动加载下一页，直到出现能订的新卡
+  /// 或到底；新卡按已订排最后口径自然排到前面，列表回顶
+  /// 刷新。单次最多自动翻 10 页防站方空转，翻页失败停。
+  Future<void> _maybeAutoAdvanceDiscover() async {
+    if (_autoAdvancing || !mounted) return;
+    _autoAdvancing = true;
+    try {
+      var pages = 0;
+      while (mounted &&
+          _category == '发现' &&
+          _discover.isNotEmpty &&
+          _discoverHasMore &&
+          !_discoverLoading &&
+          !_discoverLoadingMore &&
+          _discover.every(_discoverDone) &&
+          pages < 10) {
+        pages++;
+        if (!await _loadDiscover(more: true)) break;
+      }
+      if (pages == 0 || !mounted) return;
+      if (_discover.any((m) => !_discoverDone(m))) {
+        setState(() => _note = '已订阅完，自动翻页刷新');
+        if (_rightScroll.hasClients) _rightScroll.jumpTo(0);
+      } else if (_discoverHasMore) {
+        setState(() => _note = '已自动翻 $pages 页仍全是已订阅，点加载更多继续');
+      }
+    } finally {
+      _autoAdvancing = false;
     }
   }
 
   Future<void> _run() async {
-    setState(() => _running = true);
-    final r = await (widget.runner ?? MpAutoOfflineService.instance.runOnce)();
-    if (!mounted) return;
-    setState(() {
+    // 连点多张卡订阅：本轮跑完再补跑一轮带上新订阅，不并
+    // 发重复跑、不拿「正在跑」盖掉结果提示。
+    if (_running) {
+      _runQueued = true;
+      return;
+    }
+    _running = true;
+    if (mounted) setState(() {});
+    try {
+      do {
+        _runQueued = false;
+        final r =
+            await (widget.runner ?? MpAutoOfflineService.instance.runOnce)();
+        if (!mounted) return;
+        setState(() => _note = r.message);
+      } while (_runQueued && mounted);
+    } finally {
       _running = false;
-      _note = r.message;
-    });
+      if (mounted) setState(() {});
+    }
   }
 
   Future<void> _subscribeMovie(MpDiscoverItem m) async {
@@ -133,18 +196,20 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
       return;
     }
     unawaited(_run());
+    unawaited(_maybeAutoAdvanceDiscover());
   }
 
   /// 点卡进详情页（用户令）：详情里多源取磁力，订阅并
-  /// 自动离线。
-  void _openDetail(MpDiscoverItem m) {
-    unawaited(Navigator.of(context).push(MaterialPageRoute(
+  /// 自动离线。回来后若这一页订完了自动翻页刷新。
+  Future<void> _openDetail(MpDiscoverItem m) async {
+    await Navigator.of(context).push(MaterialPageRoute(
       builder: (_) => MpDiscoverDetailPage(
         item: m,
         runner: widget.runner,
         magnetLoader: widget.magnetLoader,
       ),
-    )));
+    ));
+    await _maybeAutoAdvanceDiscover();
   }
 
   Future<void> _addCode() async {
@@ -176,6 +241,7 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
       return;
     }
     unawaited(_run());
+    unawaited(_maybeAutoAdvanceDiscover());
   }
 
   @override
@@ -216,17 +282,13 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
               ? _store.tasks
               : _store.tasks
                   .where((t) => t.status.label == _category).toList();
-          // 已入库/已订阅不置顶排最后（用户令），其余保原序。
-          bool discoverDone(MpDiscoverItem m) =>
-              _store.taskStatusForCode(m.code) ==
-                  MpTaskStatus.ingested ||
-              _store.isSubscribed(
-                  'code:${canonicalAvCodeKey(m.code)}');
+          // 已入库/已订阅/离线中不置顶排最后（用户令），
+          // 其余保原序；自动翻页来的新卡自然排到前面。
           final discoverOrdered = [
             for (final m in _discover)
-              if (!discoverDone(m)) m,
+              if (!_discoverDone(m)) m,
             for (final m in _discover)
-              if (discoverDone(m)) m,
+              if (_discoverDone(m)) m,
           ];
           return Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -247,7 +309,12 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                         title: Text(c, style: const TextStyle(fontSize: 13)),
                         trailing: Text('${countOf(c)}',
                             style: const TextStyle(fontSize: 12)),
-                        onTap: () => setState(() => _category = c),
+                        onTap: () {
+                          setState(() => _category = c);
+                          if (c == '发现') {
+                            unawaited(_maybeAutoAdvanceDiscover());
+                          }
+                        },
                       ),
                   ],
                 ),
@@ -271,7 +338,7 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                     ],
                     const SizedBox(height: 12),
                     if (_category == '发现') ...[
-                      const Text('多磁力站混合最新视频（JavDB/JavPK/1wk），点卡进详情取磁力订阅自动离线'),
+                      const Text('多磁力站混合最新视频（JavDB/JavPK/1wk/LTXlib），点卡进详情取磁力订阅自动离线；一页订完自动翻页刷新'),
                       const SizedBox(height: 8),
                       if (_discoverLoading)
                         const Center(child: CircularProgressIndicator())
@@ -447,8 +514,10 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                                   child: CircularProgressIndicator())
                               : OutlinedButton(
                                   key: const ValueKey('mp-discover-more'),
-                                  onPressed: () =>
-                                      _loadDiscover(more: true),
+                                  onPressed: () async {
+                                    await _loadDiscover(more: true);
+                                    await _maybeAutoAdvanceDiscover();
+                                  },
                                   child: const Text('加载更多'),
                                 ),
                         )
