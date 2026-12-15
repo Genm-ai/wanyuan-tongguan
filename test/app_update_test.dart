@@ -215,4 +215,10 @@ void main() {
       );
     });
   });
+  test('整包更新仓按版分流，不再查旧仓 huoyi-juhe', () {
+    // 单测无 HMYS_TEST define = 鉴权版口径。
+    expect(kAppUpdateRepoSlug, 'hoyittvggfh45/wanyuan-tongguan');
+    expect(appUpdateReleasesApiUrl, contains('wanyuan-tongguan'));
+    expect(appUpdateReleasesPageUrl, contains('wanyuan-tongguan'));
+  });
 }

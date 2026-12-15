@@ -8,14 +8,21 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'app_variant.dart';
+
 /// 软件内远程更新（魔蚁同步批 B8）：按魔蚁设计在修仙版重写——
 /// 更新源是修仙版自己的发布仓，选版跳过草稿/预发布/核发布标签
 /// 取版本最大者，启动弹窗带「稍后再说只跳本版」与发布说明里的
 /// 强制更新窗口，安卓框内断点续传下载 + SHA-256 校验 + 系统
 /// 安装器调起；非安卓打开发布页。
 
-/// 发布仓（修仙版自己的仓，与魔蚁的发布仓分开）。
-const String kAppUpdateRepoSlug = 'hoyittvggfh45/huoyi-juhe';
+/// 发布仓按版分流（2026-12-16 用户令软件版本更新自动热更新时
+/// 定根：此前恒查旧仓 huoyi-juhe，软件更新页永远查不到新版）：
+/// 鉴权版鸿蒙视界查 wanyuan-tongguan，测试版鸿蒙影视查
+/// hongmeng-yingshi，两版整包更新不串。
+String get kAppUpdateRepoSlug => kHmysTest
+    ? 'hoyittvggfh45/hongmeng-yingshi'
+    : 'hoyittvggfh45/wanyuan-tongguan';
 
 /// 核发布与整包发布同仓分流：整包选版跳过此前缀的标签。
 const String kCoreReleaseTagPrefix = 'core-';

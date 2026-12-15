@@ -4,17 +4,24 @@ import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../services/app_update.dart';
+import '../services/hot_update.dart';
 import '../widgets/series_detail/moyi_detail_theme.dart';
 import '../widgets/settings/settings_widgets.dart';
 
 /// 软件更新页（魔蚁同步批 B8）：当前版本/最新版本两行，手动
 /// 检查不受 24 小时节流；有更新时安卓可框内下载安装、非安卓
 /// 打开发布页；强制更新显示红字与窗口日期。
+///
+/// 2026-12-16 用户令「软件版本里面那个更新自动热更新」：进页
+/// 自动查整包+自动热更新（查补丁清单、下载落盘），热更新状态
+/// 就摆在本页（当前补丁/检查中/已下载待重启+立即重启/已是
+/// 最新），不用重装；此前热更新只有启动静默查、页面上看不见。
 class AppUpdatePage extends StatefulWidget {
-  const AppUpdatePage({super.key, this.checker, this.bridge});
+  const AppUpdatePage({super.key, this.checker, this.bridge, this.hotUpdate});
 
   final AppUpdateChecker? checker;
   final AppUpdateBridge? bridge;
+  final HotUpdateService? hotUpdate;
 
   @override
   State<AppUpdatePage> createState() => _AppUpdatePageState();
@@ -25,6 +32,8 @@ class _AppUpdatePageState extends State<AppUpdatePage> {
       widget.checker ?? AppUpdateChecker.instance;
   late final AppUpdateBridge _bridge =
       widget.bridge ?? AppUpdateBridge.instance;
+  late final HotUpdateService _hot =
+      widget.hotUpdate ?? HotUpdateService.instance;
 
   AppVersion? _current;
   AppReleaseInfo? _latest;
@@ -47,7 +56,29 @@ class _AppUpdatePageState extends State<AppUpdatePage> {
   @override
   void initState() {
     super.initState();
+    _hot.state.addListener(_onHotState);
     _loadCurrent();
+    // 进页自动更新：整包查新版 + 热更新查补丁并自动下载落盘，
+    // 用户不用再点检查；失败各自在本页明示、可点检查更新重试。
+    _check();
+    _hot.checkManually();
+  }
+
+  void _onHotState() {
+    if (mounted) setState(() {});
+  }
+
+  String get _hotSubtitle {
+    final hot = _hot.state.value;
+    return switch (hot.phase) {
+      HotUpdatePhase.unavailable => '本平台不支持热更新',
+      HotUpdatePhase.checking => '正在检查并下载补丁…',
+      HotUpdatePhase.restartRequired =>
+        '补丁${hot.nextPatch ?? ''} 已下载，重启软件即生效，不用重装',
+      HotUpdatePhase.failed => '检查失败，点检查更新重试',
+      HotUpdatePhase.upToDate =>
+        hot.currentPatch == null ? '已是最新（基线原码）' : '已是最新（补丁${hot.currentPatch}）',
+    };
   }
 
   Future<void> _loadCurrent() async {
@@ -57,6 +88,8 @@ class _AppUpdatePageState extends State<AppUpdatePage> {
   }
 
   Future<void> _check() async {
+    // 检查更新一钮两查：热更新不受整包忙碌态挡。
+    _hot.checkManually();
     if (_busy) return;
     setState(() {
       _busy = true;
@@ -130,6 +163,7 @@ class _AppUpdatePageState extends State<AppUpdatePage> {
 
   @override
   void dispose() {
+    _hot.state.removeListener(_onHotState);
     _downloader?.cancel();
     super.dispose();
   }
@@ -164,7 +198,21 @@ class _AppUpdatePageState extends State<AppUpdatePage> {
                         title: '当前版本',
                         subtitle: current == null
                             ? '读取中…'
-                            : '${current.toString()}（构建 ${current.build}）',
+                            : '${HotUpdateService.versionLabel(current.toString(), _hot.state.value.currentPatch)}（构建 ${current.build}）',
+                      ),
+                      SettingsRow(
+                        icon: LucideIcons.zap,
+                        iconTile: true,
+                        title: '热更新',
+                        subtitle: _hotSubtitle,
+                        trailing:
+                            _hot.state.value.phase ==
+                                HotUpdatePhase.restartRequired
+                            ? FilledButton(
+                                onPressed: () => _hot.restartNow(),
+                                child: const Text('立即重启'),
+                              )
+                            : null,
                       ),
                       SettingsRow(
                         icon: LucideIcons.download,
