@@ -249,16 +249,24 @@ class MacCmsProbeResponse {
   final String bodyStart;
 }
 
-typedef MacCmsPageFetcher = Future<String> Function(String url);
-typedef MacCmsProber = Future<MacCmsProbeResponse> Function(String url);
+typedef MacCmsPageFetcher =
+    Future<String> Function(String url, [Map<String, String> headers]);
+typedef MacCmsProber =
+    Future<MacCmsProbeResponse> Function(
+      String url, [
+      Map<String, String> headers,
+    ]);
 
 const _ua =
     'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36';
 
-Future<String> _defaultPageFetcher(String url) async {
+Future<String> _defaultPageFetcher(
+  String url, [
+  Map<String, String> headers = const {},
+]) async {
   final response = await http.get(
     Uri.parse(url),
-    headers: const {'User-Agent': _ua},
+    headers: {'User-Agent': _ua, ...headers},
   );
   if (response.statusCode < 200 || response.statusCode >= 400) {
     throw StateError('播放页回 ${response.statusCode}');
@@ -266,9 +274,13 @@ Future<String> _defaultPageFetcher(String url) async {
   return utf8.decode(response.bodyBytes, allowMalformed: true);
 }
 
-Future<MacCmsProbeResponse> _defaultProber(String url) async {
+Future<MacCmsProbeResponse> _defaultProber(
+  String url, [
+  Map<String, String> headers = const {},
+]) async {
   final request = http.Request('GET', Uri.parse(url))
-    ..headers['User-Agent'] = _ua
+    ..headers.addAll(headers)
+    ..headers['User-Agent'] = headers['User-Agent'] ?? _ua
     ..headers['Range'] = 'bytes=0-1023';
   final streamed = await http.Client().send(request);
   final bytes = <int>[];
@@ -291,12 +303,16 @@ Future<String> resolveMacCmsPlayPage(
   String coverUrl = '',
   MacCmsPageFetcher? pageFetcher,
   MacCmsProber? prober,
+  Map<String, String> headers = const {},
   Duration timeout = const Duration(seconds: 8),
 }) async {
   if (!isMacCmsPlayUrl(pageUrl)) return '';
   var html = '';
   try {
-    html = await (pageFetcher ?? _defaultPageFetcher)(pageUrl).timeout(timeout);
+    html = await (pageFetcher ?? _defaultPageFetcher)(
+      pageUrl,
+      headers,
+    ).timeout(timeout);
   } catch (_) {
     html = '';
   }
@@ -311,7 +327,7 @@ Future<String> resolveMacCmsPlayPage(
   final probe = prober ?? _defaultProber;
   for (final candidate in macCmsProbeCandidates(cover)) {
     try {
-      final response = await probe(candidate).timeout(timeout);
+      final response = await probe(candidate, headers).timeout(timeout);
       if (isPlayableProbeResponse(
         statusCode: response.statusCode,
         contentType: response.contentType,

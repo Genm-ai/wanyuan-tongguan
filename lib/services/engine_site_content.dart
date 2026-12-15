@@ -13,6 +13,7 @@ import 'js_spider_package.dart';
 import 'js_xptv_runtime.dart';
 import 'py_bridge.dart';
 import 'shell_proxy_url.dart';
+import 'web_sniff.dart';
 
 String _text(Object? value) => '${value ?? ''}'.trim();
 
@@ -92,8 +93,7 @@ DramaSiteCatalogPage parseTvboxCatalog(Map<String, dynamic> json) {
   // pagecount 缺失/为 0 = 总页数未知（AV研究院等 py 源回 0）：本页有货
   // 就允许翻下一页，空页自然停，与 XPTV 口径一致；有真实总页数才按
   // page<pagecount 收口。
-  final hasMore =
-      items.isNotEmpty && (pageCount <= 0 || page < pageCount);
+  final hasMore = items.isNotEmpty && (pageCount <= 0 || page < pageCount);
   return DramaSiteCatalogPage(items: items, hasMore: hasMore);
 }
 
@@ -193,9 +193,7 @@ DramaSiteDetail parseTvboxDetail(Map<String, dynamic> json) {
       episodes.add(
         DramaSiteEpisode(
           videoId: '$flag\u0001$playId',
-          title: groups.length > 1 && flag.isNotEmpty
-              ? '$flag-$name'
-              : name,
+          title: groups.length > 1 && flag.isNotEmpty ? '$flag-$name' : name,
           seriesId: vodId,
         ),
       );
@@ -262,9 +260,10 @@ LocalProxyResponse parseLocalProxyResponse(Map<String, dynamic> json) {
 /// 纯地址列表、或 [{name, url}…] 对象列表。此前 _text 会把数组
 /// 拼成 "[名, 址, …]" 的垃圾串直接播不了，这里归一成候选列表：
 /// 第一条作主址，其余作 variants（与换变体/回退链的候选同路）。
-List<({String name, String url})> playUrlCandidates(Object? raw) {
+List<({String name, String url, Map<String, String> headers})>
+playUrlCandidates(Object? raw) {
   if (raw is! List) return const [];
-  final objects = <({String name, String url})>[];
+  final objects = <({String name, String url, Map<String, String> headers})>[];
   final strings = <String>[];
   for (final entry in raw) {
     if (entry is Map) {
@@ -273,18 +272,26 @@ List<({String name, String url})> playUrlCandidates(Object? raw) {
       );
       if (url.isEmpty) continue;
       final name = _text(entry['name'] ?? entry['n'] ?? entry['title']);
-      objects.add((name: name, url: url));
+      // 变体自带 header 不再丢弃（多线路各带 Referer/Cookie）。
+      objects.add((
+        name: name,
+        url: url,
+        headers: parseTvboxHeaders({
+          'header': entry['header'] ?? entry['headers'],
+        }),
+      ));
     } else {
       final text = _text(entry);
       if (text.isNotEmpty) strings.add(text);
     }
   }
   if (objects.isNotEmpty) {
-    return <({String name, String url})>[
+    return <({String name, String url, Map<String, String> headers})>[
       for (var i = 0; i < objects.length; i++)
         (
           name: objects[i].name.isEmpty ? '线路${i + 1}' : objects[i].name,
           url: objects[i].url,
+          headers: objects[i].headers,
         ),
     ];
   }
@@ -299,25 +306,28 @@ List<({String name, String url})> playUrlCandidates(Object? raw) {
         for (var i = 1; i < strings.length; i += 2) i,
       ].every((i) => looksLikeUrl(strings[i]));
   if (urlsOnly) {
-    return <({String name, String url})>[
+    return <({String name, String url, Map<String, String> headers})>[
       for (var i = 0; i < strings.length; i++)
-        (name: '线路${i + 1}', url: strings[i]),
+        (name: '线路${i + 1}', url: strings[i], headers: const {}),
     ];
   }
   if (paired) {
-    return <({String name, String url})>[
+    return <({String name, String url, Map<String, String> headers})>[
       for (var i = 0; i < strings.length; i += 2)
-        (name: strings[i], url: strings[i + 1]),
+        (name: strings[i], url: strings[i + 1], headers: const {}),
     ];
   }
   // 形状不明时只取像地址的串，宁少勿错。
   final urls = strings.where(looksLikeUrl).toList();
-  return <({String name, String url})>[
-    for (var i = 0; i < urls.length; i++) (name: '线路${i + 1}', url: urls[i]),
+  return <({String name, String url, Map<String, String> headers})>[
+    for (var i = 0; i < urls.length; i++)
+      (name: '线路${i + 1}', url: urls[i], headers: const {}),
   ];
 }
 
-DramaPlaySource parseTvboxPlay(Map<String, dynamic> json) {
+/// playerContent header 四形态归一（dict/JSON 串/单元素列表/
+/// "Key: Value" 串），parse 失败兜底时也能先把头拿出来透传。
+Map<String, String> parseTvboxHeaders(Map<String, dynamic> json) {
   final headers = <String, String>{};
   // header 形态都认：dict（协议标准）、JSON 字符串（香蕉 H5 等
   // jar 蜘蛛把头拼成 "{\"User-Agent\":…}" 串回，旧解析整批丢掉，
@@ -351,6 +361,11 @@ DramaPlaySource parseTvboxPlay(Map<String, dynamic> json) {
       if (key.isNotEmpty && value.isNotEmpty) headers[key] = value;
     }
   }
+  return headers;
+}
+
+DramaPlaySource parseTvboxPlay(Map<String, dynamic> json) {
+  final headers = parseTvboxHeaders(json);
   // url 键名兜底：协议是 url，导入蜘蛛也有写 playUrl/video_url/src
   // 的，旧解析只认 url 直接判「没有可播地址」。
   Object? rawUrl;
@@ -382,12 +397,19 @@ DramaPlaySource parseTvboxPlay(Map<String, dynamic> json) {
   }
   var url = '';
   var variants = const <DramaPlayVariant>[];
-  void takeCandidates(List<({String name, String url})> candidates) {
+  void takeCandidates(
+    List<({String name, String url, Map<String, String> headers})> candidates,
+  ) {
     if (candidates.isEmpty) return;
     url = candidates.first.url;
+    headers.addAll(candidates.first.headers);
     variants = <DramaPlayVariant>[
       for (var i = 1; i < candidates.length; i++)
-        DramaPlayVariant(name: candidates[i].name, url: candidates[i].url),
+        DramaPlayVariant(
+          name: candidates[i].name,
+          url: candidates[i].url,
+          headers: candidates[i].headers,
+        ),
     ];
   }
 
@@ -428,7 +450,11 @@ DramaPlaySource parseTvboxPlay(Map<String, dynamic> json) {
   // parse=1 是「回的是播放页、要壳嗅探」；但不少导入蜘蛛 parse 恒
   // 写 1、url 却已是直链/本地代理地址（proxy://、.m3u8/.mp4 等），
   // 旧口径一律判死。地址本身可直播就放行，真播放页仍抛给解析兜底。
-  if (_text(json['parse']) == '1' && !_looksDirectPlayUrl(url)) {
+  final hasDrm =
+      _text(json['drm']).isNotEmpty ||
+      _text(json['clearkey']).isNotEmpty ||
+      _text(json['key']).isNotEmpty;
+  if (_text(json['parse']) == '1' && !_looksDirectPlayUrl(url) && !hasDrm) {
     throw StateError('该集需要壳解析，当前播放合同只支持直链');
   }
   return DramaPlaySource(
@@ -465,27 +491,75 @@ bool _looksDirectPlayUrl(String url) {
   ].any(path.endsWith);
 }
 
-/// parseTvboxPlay + 解析兜底：parse=1/空址且有原播放页地址时，
-/// 苹果CMS 播放页先走 player_aaaa 直解（VIP 页封面反推探测），
-/// 再按用户自加解析源轮换嗅探直链；全失败回原错误。
-/// 蜘蛛回的地址本身是苹果CMS 播放页时同样直解，解不出保留原址。
+/// parseTvboxPlay + 解析兜底：parse=1/播放页地址时先走 MacCMS
+/// player_aaaa 直解，再走通用静态嗅探（页面直链提取 + iframe
+/// 递归，见 web_sniff.dart）；嗅探候选其余作 variants，Referer
+/// 缺省补播放页。全失败回原错误/原址，不假装成功。
+/// [sniffer] 仅供单测注入。
 Future<DramaPlaySource> parseTvboxPlayResolved(
   Map<String, dynamic> json, {
   String pageUrl = '',
+  Future<List<String>> Function(String url, Map<String, String> headers)?
+  sniffer,
 }) async {
   final cover = _text(json['pic']);
-  try {
-    final source = parseTvboxPlay(json);
-    if (isMacCmsPlayUrl(source.url)) {
-      final url = await resolveMacCmsPlayPage(source.url, coverUrl: cover);
+  final headers = parseTvboxHeaders(json);
+  final sniff =
+      sniffer ??
+      (String url, Map<String, String> h) =>
+          sniffPlayPageMedia(url, headers: h);
+
+  Future<DramaPlaySource?> resolvePage(
+    String candidate, {
+    List<DramaPlayVariant> variants = const [],
+    List<ExternalSubtitle> subs = const [],
+  }) async {
+    if (!candidate.startsWith('http')) return null;
+    if (isMacCmsPlayUrl(candidate)) {
+      final url = await resolveMacCmsPlayPage(
+        candidate,
+        coverUrl: cover,
+        headers: headers,
+      );
       if (url.isNotEmpty) {
         return DramaPlaySource(
           url: url,
-          headers: source.headers,
-          variants: source.variants,
-          subs: source.subs,
+          headers: headers,
+          variants: variants,
+          subs: subs,
         );
       }
+    }
+    final found = await sniff(candidate, headers);
+    if (found.isEmpty) return null;
+    final merged = <String, String>{
+      if (!headers.keys.any((k) => k.toLowerCase() == 'referer'))
+        'Referer': candidate,
+      ...headers,
+    };
+    return DramaPlaySource(
+      url: found.first,
+      headers: merged,
+      variants: [
+        for (var i = 1; i < found.length; i++)
+          DramaPlayVariant(name: '嗅探${i + 1}', url: found[i]),
+        ...variants,
+      ],
+      subs: subs,
+    );
+  }
+
+  try {
+    final source = parseTvboxPlay(json);
+    // 地址本身是播放页（MacCMS 或 parse 未声明的网页播放器页）：
+    // 直解/嗅探，解不出保留原址（不比现在更差）。
+    if (source.url.startsWith('http') && !_looksDirectPlayUrl(source.url)) {
+      final resolved = await resolvePage(
+        source.url,
+        variants: source.variants,
+        subs: source.subs,
+      );
+      if (resolved != null) return resolved;
     }
     return source;
   } on StateError {
@@ -495,10 +569,8 @@ Future<DramaPlaySource> parseTvboxPlayResolved(
         ? _text(json['url'])
         : '';
     if (candidate.isEmpty) rethrow;
-    if (isMacCmsPlayUrl(candidate)) {
-      final url = await resolveMacCmsPlayPage(candidate, coverUrl: cover);
-      if (url.isNotEmpty) return DramaPlaySource(url: url);
-    }
+    final resolved = await resolvePage(candidate);
+    if (resolved != null) return resolved;
     rethrow;
   }
 }
@@ -843,7 +915,7 @@ class JsSiteContentClient extends DramaSiteContentClient
       );
       final urls = json['urls'];
       final headersRaw = json['headers'];
-      return parseTvboxPlay({
+      return parseTvboxPlayResolved({
         'url': urls is List ? urls : _text(urls),
         'header': headersRaw is List && headersRaw.isNotEmpty
             ? headersRaw.first
@@ -852,8 +924,9 @@ class JsSiteContentClient extends DramaSiteContentClient
     }
     if (_serverForm) {
       await _ensureInit();
-      return parseTvboxPlay(
+      return parseTvboxPlayResolved(
         await _route('/play', {'flag': parts[0], 'id': playId}),
+        pageUrl: playId,
       );
     }
     final json = await JsBridge.run(

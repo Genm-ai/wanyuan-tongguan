@@ -3,14 +3,11 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
-import '../actress/actress_library_db.dart'
-    show ActressLibraryDbFallback;
-import '../actress/actress_work_detail_page.dart'
-    show ActressWorkDetailPage;
+import '../actress/actress_library_db.dart' show ActressLibraryDbFallback;
+import '../actress/actress_work_detail_page.dart' show ActressWorkDetailPage;
 import '../cloud_drive/cloud_drive_client.dart';
 import '../cloud_drive/cloud_drive_factory.dart';
-import '../actress/actress_adapter_repository.dart'
-    show XiuxianAppRepository;
+import '../actress/actress_adapter_repository.dart' show XiuxianAppRepository;
 import 'detail_related_items.dart' show detailRelatedActressPrefix;
 import '../models/chapter_media.dart';
 import '../models/media_item.dart';
@@ -252,9 +249,13 @@ Future<DramaPlaySource> _proxyIfNeeded(
     return sessionUrl!;
   }
 
-  Future<String> mapOne(String rawUrl) async {
+  Future<String> mapOne(
+    String rawUrl, {
+    Map<String, String> extraHeaders = const {},
+  }) async {
     var url = rawUrl.trim();
-    var headers = source.headers;
+    // 变体自带头优先于主头表（多线路各带 Referer/Cookie）。
+    var headers = {...source.headers, ...extraHeaders};
     // 导入 py/jar 蜘蛛 playerContent 回的非直链形态（2026-12-15
     // 用户刚导入的 py 详情有集、播放报「获取播放地址失败」）：
     // - `proxy://do=py&siteKey=…&u=…`：蜘蛛 proxyUrl() 生成的本地
@@ -282,7 +283,7 @@ Future<DramaPlaySource> _proxyIfNeeded(
       final split = splitPlayUrlHeaders(bareDomain ? 'https://$url' : url);
       url = split.url;
       if (split.headers.isNotEmpty) {
-        headers = {...split.headers, ...source.headers};
+        headers = {...split.headers, ...headers};
       }
     }
     // 磁力/种子/ED2K/FTP/thunder/蓝光 ISO：点播进咱们播放器，
@@ -341,9 +342,10 @@ Future<DramaPlaySource> _proxyIfNeeded(
     variants.add(
       DramaPlayVariant(
         name: variant.name,
-        url: await mapOne(variant.url),
+        url: await mapOne(variant.url, extraHeaders: variant.headers),
         keyHex: variant.keyHex,
         height: variant.height,
+        headers: variant.headers,
       ),
     );
   }
@@ -1271,7 +1273,11 @@ RegisteredPlayType? registeredPlayTypeFor(ContentType? type) {
 /// 'video'、影视站 'film'（与卡片 kind [videoCardKindForSite] 同口径）。
 /// 旧版视频站一律记 'video'，影视作品全被扫进书架短剧区
 /// （2026-12-12 用户实报）。
-String engineShelfKindFor(ContentType type, {String siteId = '', String siteName = ''}) {
+String engineShelfKindFor(
+  ContentType type, {
+  String siteId = '',
+  String siteName = '',
+}) {
   switch (type) {
     case ContentType.video:
     case ContentType.mixed:
@@ -1504,7 +1510,11 @@ Future<void> _openDramaSiteItem(
               title: item.title,
               currentIndex: 0,
               currentSiteId: siteId,
-              types: const {ContentType.audio, ContentType.music, ContentType.mixed},
+              types: const {
+                ContentType.audio,
+                ContentType.music,
+                ContentType.mixed,
+              },
             ),
           ),
         ),

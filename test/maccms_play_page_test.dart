@@ -159,8 +159,9 @@ void main() {
     test('VIP页无配置走封面探测', () async {
       final url = await resolveMacCmsPlayPage(
         'https://a.com/index.php/vod/play/id/1/sid/1/nid/1.html',
-        pageFetcher: (_) async => '<meta property="og:image" content="https://cdn.com/v/abc/cover.jpg">VIP',
-        prober: (candidate) async =>
+        pageFetcher: (_, [headers = const {}]) async =>
+            '<meta property="og:image" content="https://cdn.com/v/abc/cover.jpg">VIP',
+        prober: (candidate, [headers = const {}]) async =>
             candidate.endsWith('/hls/index.m3u8') && candidate.contains('/abc/')
             ? const MacCmsProbeResponse(statusCode: 200, bodyStart: '#EXTM3U')
             : const MacCmsProbeResponse(statusCode: 404),
@@ -172,7 +173,7 @@ void main() {
       var fetched = false;
       final url = await resolveMacCmsPlayPage(
         'https://a.com/index.php/vod/detail/id/1.html',
-        pageFetcher: (_) async {
+        pageFetcher: (_, [headers = const {}]) async {
           fetched = true;
           return '';
         },

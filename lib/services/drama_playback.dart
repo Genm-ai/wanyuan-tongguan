@@ -14,11 +14,17 @@ class DramaPlayVariant {
   final String keyHex;
   final int height;
 
+  /// 本变体自带的请求头（playerContent 变体对象里的 header）：
+  /// 多线路各带不同 Referer/Cookie 时不再共用主头表，代理映射
+  /// 时与主头合并、本变体优先。
+  final Map<String, String> headers;
+
   const DramaPlayVariant({
     required this.name,
     required this.url,
     this.keyHex = '',
     this.height = 0,
+    this.headers = const {},
   });
 
   Map<String, dynamic> toMap() => {
@@ -67,8 +73,7 @@ class DramaPlaySource {
     'key_hex': keyHex,
     'variants': [for (final variant in variants) variant.toMap()],
     if (forceMpv) 'force_mpv': true,
-    if (subs.isNotEmpty)
-      'subs': [for (final sub in subs) sub.toJson()],
+    if (subs.isNotEmpty) 'subs': [for (final sub in subs) sub.toJson()],
     // 播放地址弹窗（照录屏改造批）：请求头与原始链接随响应带到播放页
     // 展示。头只用于展示——真正带头的是本地代理，播放链不从这里取。
     if (headers.isNotEmpty) 'headers': headers,
