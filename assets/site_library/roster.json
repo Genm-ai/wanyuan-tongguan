@@ -5061,6 +5061,15 @@
    "kind": "liveM3u"
   },
   {
+   "id": "m3u_adult_iptv",
+   "siteId": "m3u_adult_iptv",
+   "name": "成人直播合集",
+   "zone": "live",
+   "adult": true,
+   "sort": 639,
+   "kind": "liveM3u"
+  },
+  {
    "id": "huangju",
    "siteId": "huangju",
    "name": "剧果",

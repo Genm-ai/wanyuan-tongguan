@@ -1648,7 +1648,7 @@ class SiteLibraryService {
     return expected.every(actual.contains);
   }
 
-  /// 直播真就绪：站表里有直播行且组齐，或随包内置 26 源已
+  /// 直播真就绪：站表里有直播行且组齐，或随包内置 27 源已
   /// 抽齐（2026-12-14 导入合集后直播没了定根：合集插件库
   /// 无直播行/直播行组不齐时，此前一律判未就绪——自愈删
   /// 缓存重装插件库、ensure 不落戳不写索引，每次冷启整库
@@ -1951,7 +1951,7 @@ class SiteLibraryService {
         stations.add(station);
       }
       if (stations.isEmpty) return false;
-      // 整表无直播行的缓存不认：各份站点库都带 26 行直播，
+      // 整表无直播行的缓存不认：各份站点库都带 27 行直播，
       // 无直播必是旧版残留，认了切换列表只剩原生两源。
       if (!stations.any(
         (s) => s.kind == 'liveM3u' || s.kind == 'livePlatform',

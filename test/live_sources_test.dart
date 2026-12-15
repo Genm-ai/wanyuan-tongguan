@@ -21,7 +21,7 @@ notaurl
     expect(channels.last.title, '地方台');
   });
 
-  test('内置源：随包资产抽 26 源+原生 2 源共 28，秀果默认', () async {
+  test('内置源：随包资产抽 27 源+原生 2 源共 29，秀果默认', () async {
     // 旧断言认硬编码 28 源表+asset:// 端点，源已改随包站点库
     // 直抽落盘（12.111），测试跟上现行口径（2026-12-15 全区
     // 检查修过期测试，免得红着掩盖真回归）。
@@ -36,8 +36,8 @@ notaurl
       assetBytesLoader: (asset) => File(asset).readAsBytes(),
       supportDirProvider: () async => dir,
     );
-    expect(LiveSources.assetBuiltin, hasLength(26));
-    expect(LiveSources.builtin, hasLength(28));
+    expect(LiveSources.assetBuiltin, hasLength(27));
+    expect(LiveSources.builtin, hasLength(29));
     final ids = LiveSources.builtin.map((source) => source.id).toList();
     expect(ids, containsAll(['whos_lib', 'xiuguo', 'maiyoux', 'bnzb', 'bilibili']));
     expect(LiveSources.defaultSource.id, 'xiuguo');
@@ -49,6 +49,22 @@ notaurl
     );
     expect(listSource.endpoint, endsWith('.m3u'));
     expect(await File(listSource.endpoint).exists(), isTrue);
+    // 成人直播合集（2026-12-15 用户给 m3u 内置）：177 频道，
+    // 明确未成年指向的 Teen/Young Girls 频道已剔除不内置。
+    final adultIptv = LiveSources.byId('m3u_adult_iptv')!;
+    expect(adultIptv.name, '成人直播合集');
+    expect(adultIptv.adult, true);
+    final channels = await LiveSources.loadBuiltinListChannels(adultIptv);
+    expect(channels, hasLength(177));
+    expect(
+      channels.any(
+        (c) => RegExp(
+          r'\b(teen|young girls?)\b',
+          caseSensitive: false,
+        ).hasMatch(c.title),
+      ),
+      isFalse,
+    );
   });
 
   test('聚合分类解析：失效分类剔除、计数取大', () {

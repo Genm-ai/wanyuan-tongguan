@@ -226,7 +226,7 @@ class _LivePageState extends State<LivePage> {
     // （_pickSource 读 _subscriptions），不再挡首屏。订阅
     // 机件首次 load 时顺带把老单槽导入迁成一条订阅。
     _sourceLoadStarted = true;
-    // 直播源内置常驻：先抽随包 26 源（不依赖站点库/市场安装），
+    // 直播源内置常驻：先抽随包 27 源（不依赖站点库/市场安装），
     // 抽完若当前只是原生兜底源（哔哩哔哩）切到内置默认源。
     unawaited(() async {
       // 进页强制复验（覆盖装首进）：普通 ensure 会被启动
@@ -877,7 +877,7 @@ class _LivePageState extends State<LivePage> {
   /// 注意：旧弹窗里「导入的频道」那行的副标题（已存频道数 / m3u 地址）
   /// 在公共弹窗里没有位置，随这次对齐去掉，与魔蚁版一致。
   Future<void> _pickSource() async {
-    // 列源前先走装载就绪口（2026-11-29 复盘）：站点库的 26 个
+    // 列源前先走装载就绪口（2026-11-29 复盘）：站点库的 27 个
     // 直播源靠 SiteLibraryService.load() 组装进 sqlSources，
     // 冷启那程没装上时这里补装，不再只剩内置片库＋哔哩哔哩。
     // 装载无界等待会让弹窗永远打不开（装载卡住时用户点切源没反应）：
@@ -886,7 +886,7 @@ class _LivePageState extends State<LivePage> {
     // 直播源还没组出来（只剩原生两源）时多等：慢机装载/自愈
     // 超过 3 秒就开弹窗，用户看到的正是「直播源没了」，
     // 有人快有人慢（2026-12-13 定根）。已齐时 3 秒足够。
-    // 内置 26 源直读随包资产，不再等站点库装载；站点库只补
+    // 内置 27 源直读随包资产，不再等站点库装载；站点库只补
     // 额外行，最多等 3 秒。
     await LiveSources.ensureBuiltinLoaded(
       force: true,
@@ -914,7 +914,7 @@ class _LivePageState extends State<LivePage> {
               SourcePickerEntry(
                 id: source.id,
                 name: source.name,
-                // 内置 28 源不可删：只有订阅源给删除能力。
+                // 内置 29 源不可删：只有订阅源给删除能力。
                 deletable: false,
               ),
           ],

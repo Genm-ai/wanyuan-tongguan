@@ -3,11 +3,11 @@
 // 既有站点库测试全用假执行器——SQL 从没被真回放过，真机断点
 // 无从复现。本组用 dart:ffi 直调系统 libsqlite3 做真执行器，
 // 拿随包真资产（assets/site_library/site_library.sql.gz，
-// 638 站）跑 ensure 全链：真解压→真回放→真校验→真换库→
+// 639 站）跑 ensure 全链：真解压→真回放→真校验→真换库→
 // 真 load→LiveSources 组装→登记对账→弹窗计数。
 //
 // 场景：
-// 1. 全新态：无戳无库 → 装出 638、直播 26 源、戳落盘；
+// 1. 全新态：无戳无库 → 装出 638、直播 27 源、戳落盘；
 // 2. 中毒态（旧戳＋坏文件）：+2 时期留下的坏库配好戳 →
 //    自愈重装出 638；
 // 3. 中毒态（旧戳＋旧 schema 库）：盘上库缺 canon_id 列，
@@ -296,11 +296,11 @@ void main() {
 
   Future<void> expectFullyLoaded(SiteLibraryService service) async {
     expect(service.imported, isTrue, reason: '站点库应已装载');
-    expect(service.stations, hasLength(638), reason: '应读出全部 638 站');
+    expect(service.stations, hasLength(639), reason: '应读出全部 639 站');
     expect(service.isBundledLoad, isTrue);
     expect(
       LiveSources.sqlSources,
-      hasLength(26),
+      hasLength(27),
       reason: '直播应组装出 23 个清单源＋3 个平台源',
     );
     final prefs = await SharedPreferences.getInstance();
@@ -333,7 +333,7 @@ void main() {
     if (root.existsSync()) root.deleteSync(recursive: true);
   });
 
-  test('场景1 全新态：首启装出 638 站＋直播 26 源＋弹窗内置区有数', () async {
+  test('场景1 全新态：首启装出 639 站＋直播 27 源＋弹窗内置区有数', () async {
     final service = makeService();
     await service.ensureBundledSiteLibraryLoaded();
     await expectFullyLoaded(service);
@@ -402,8 +402,8 @@ void main() {
     expect(cold.imported, isFalse);
     await cold.ensureLoadedForRead();
     expect(cold.imported, isTrue);
-    expect(cold.stations, hasLength(638));
-    expect(LiveSources.sqlSources, hasLength(26));
+    expect(cold.stations, hasLength(639));
+    expect(LiveSources.sqlSources, hasLength(27));
   }, timeout: const Timeout(Duration(minutes: 4)));
 }
 

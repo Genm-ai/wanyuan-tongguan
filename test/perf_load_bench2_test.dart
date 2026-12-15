@@ -114,7 +114,7 @@ void main() {
     final installer = makeService(root);
     await installer.ensureBundledSiteLibraryLoaded();
     expect(installer.imported, isTrue);
-    expect(installer.stations, hasLength(638));
+    expect(installer.stations, hasLength(639));
     await waitForFile(indexFile);
     bench(
       'P0 落盘库大小',
@@ -136,7 +136,7 @@ void main() {
       final cold = makeService(root);
       await timed('P2 冷 load() 索引复用 第 $i 次', () => cold.load());
       expect(cold.imported, isTrue);
-      expect(cold.stations, hasLength(638));
+      expect(cold.stations, hasLength(639));
     }
 
     // C2：删索引 → 冷 load() 全量读 ×2（每次读完等索引重写落盘）。
@@ -145,7 +145,7 @@ void main() {
       final cold = makeService(root);
       await timed('P3 冷 load() 全量读（无索引）第 $i 次', () => cold.load());
       expect(cold.imported, isTrue);
-      expect(cold.stations, hasLength(638));
+      expect(cold.stations, hasLength(639));
       await waitForFile(indexFile);
     }
 
@@ -157,7 +157,7 @@ void main() {
         () => cold.ensureBundledSiteLibraryLoaded(),
       );
       expect(cold.imported, isTrue);
-      expect(cold.stations, hasLength(638));
+      expect(cold.stations, hasLength(639));
     }
 
     // 切行单程（parse 的上半段成本）。
@@ -197,7 +197,7 @@ void main() {
     final d2 = makeDirectService(root);
     await timed('P6 直读重装（代码已在盘）', () => d2.ensureBundledSiteLibraryLoaded());
     expect(d2.imported, isTrue);
-    expect(d2.stations, hasLength(638));
+    expect(d2.stations, hasLength(639));
     await waitForFile(stationCache);
 
     // D3：再删代码目录 → materialize 全量写盘。
@@ -207,7 +207,7 @@ void main() {
     final d3 = makeDirectService(root);
     await timed('P7 直读重装（代码全量写盘）', () => d3.ensureBundledSiteLibraryLoaded());
     expect(d3.imported, isTrue);
-    expect(d3.stations, hasLength(638));
+    expect(d3.stations, hasLength(639));
 
     // D4：冷启站表缓存路径 ×2（基线复测，与 bench1 L5 对照）。
     for (var i = 1; i <= 2; i++) {
@@ -217,7 +217,7 @@ void main() {
         () => cold.ensureBundledSiteLibraryLoaded(),
       );
       expect(cold.imported, isTrue);
-      expect(cold.stations, hasLength(638));
+      expect(cold.stations, hasLength(639));
     }
     // JSON 往返微观：站表缓存解码。
     final cacheText = await stationCache.readAsString();

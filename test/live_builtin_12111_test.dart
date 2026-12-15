@@ -30,7 +30,7 @@ void main() {
     expect(LiveSources.parseStationCodeRow(sql, 'zzz'), isNull);
   });
 
-  test('ensureBuiltinLoaded 直读随包资产抽 26 源且自愈', () async {
+  test('ensureBuiltinLoaded 直读随包资产抽 27 源且自愈', () async {
     final dir = await Directory.systemTemp.createTemp('live_builtin_test');
     addTearDown(() => dir.delete(recursive: true));
     Future<String> textLoader(String asset) => File(asset).readAsString();
@@ -41,8 +41,8 @@ void main() {
       assetBytesLoader: bytesLoader,
       supportDirProvider: () async => dir,
     );
-    expect(LiveSources.assetBuiltin, hasLength(26));
-    expect(LiveSources.builtin, hasLength(28));
+    expect(LiveSources.assetBuiltin, hasLength(27));
+    expect(LiveSources.builtin, hasLength(29));
     expect(LiveSources.defaultSource.id, 'xiuguo');
     final m3u = LiveSources.assetBuiltin.firstWhere(
       (s) => s.protocol == LiveProtocol.list,
@@ -59,7 +59,7 @@ void main() {
       assetBytesLoader: bytesLoader,
       supportDirProvider: () async => dir,
     );
-    expect(LiveSources.assetBuiltin, hasLength(26));
+    expect(LiveSources.assetBuiltin, hasLength(27));
     expect(await File(m3u.endpoint).exists(), isTrue);
   });
 

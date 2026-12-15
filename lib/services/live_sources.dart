@@ -670,7 +670,7 @@ class LiveSources {
   static List<LiveSource> sqlSources = <LiveSource>[];
 
   /// 随包内置直播源（2026-12-13 用户反馈「直播源没有内置」
-  /// 「市场全部安装站点也没有直播源」）：26 源数据本就在随包
+  /// 「市场全部安装站点也没有直播源」）：27 源数据本就在随包
   /// assets/site_library/site_library.sql.gz 里，但此前只靠
   /// 站点库装载链组装——没装合集/覆盖装残留/市场直播包不可装
   /// 的人整表缺席。改由 [ensureBuiltinLoaded] 直读随包资产抽取
@@ -699,7 +699,7 @@ class LiveSources {
     _ensureBuiltinFlight = null;
   }
 
-  /// 直播源内置就绪：单飞抽取随包 26 源。失败不抛（原生两源
+  /// 直播源内置就绪：单飞抽取随包 27 源。失败不抛（原生两源
   /// 仍可用），下次调用重试自愈。抽齐才算就绪；残缺时下次
   /// 调用重试（两次重试至少隔 30 秒，防永久残缺时每程重解
   /// 11MB 资产拖慢直播页；全空时不节流，立即重试）。
@@ -1069,8 +1069,8 @@ class LiveSources {
     return (file: values[0], code: values[1], ext: values[3]);
   }
 
-  /// 全部内置直播源＝原生行＋随包内置 26 源＋站点库额外行。
-  /// 顺序保持出厂序：内置片库第一、26 源居中、哔哩哔哩殿后；
+  /// 全部内置直播源＝原生行＋随包内置 27 源＋站点库额外行。
+  /// 顺序保持出厂序：内置片库第一、27 源居中、哔哩哔哩殿后；
   /// 同 id 以随包内置为准（不依赖装载状态），站点库只补新行。
   static List<LiveSource> get builtin {
     final seen = <String>{};

@@ -11,7 +11,7 @@
 // _loadBundledDirect：解包内 .sql.gz、全量校验、落盘代码
 // 文件、组装直播源）在此设备态下让五区（影视/直播/小说/
 // 漫画/听书）内置站既显示又能打开：
-// - 服务层：638 站全量、五区分区计数对账、直播 26 源组装；
+// - 服务层：639 站全量、五区分区计数对账、直播 27 源组装；
 // - 登记层：syncSqlSites 建真行，影视弹窗 xp=0 内置区 138；
 // - 打开层：逐区至少一站 clientFor 拿到真客户端（py/legado
 //   内层类型＋代码文件在盘），直播清单源真解析出频道；
@@ -92,7 +92,7 @@ void main() {
     // ── 服务层：全量与分区对账 ─────────────────────────
     expect(service.imported, isTrue, reason: '直读应装成');
     expect(service.isBundledLoad, isTrue);
-    expect(service.stations, hasLength(638));
+    expect(service.stations, hasLength(639));
     final byZone = <String, int>{};
     for (final station in service.stations) {
       byZone[station.zone] = (byZone[station.zone] ?? 0) + 1;
@@ -112,14 +112,14 @@ void main() {
       reason: '直读装成后必须落直读戳',
     );
 
-    // ── 直播：26 源组装、内置共 28 源 ─────────────────
-    expect(LiveSources.sqlSources, hasLength(26));
-    expect(LiveSources.builtin, hasLength(28));
+    // ── 直播：26 源组装、内置共 29 源 ─────────────────
+    expect(LiveSources.sqlSources, hasLength(27));
+    expect(LiveSources.builtin, hasLength(29));
 
     // ── 直读态不被顺手 load() 冲掉（syncSqlSites 会调）──
     await service.load();
     expect(service.imported, isTrue, reason: 'load() 不许冲掉直读态');
-    expect(service.stations, hasLength(638));
+    expect(service.stations, hasLength(639));
 
     // ── 登记层：对账建真行、影视弹窗计数对账 ───────────
     final registry = SourceRegistry.instance;
@@ -206,7 +206,7 @@ void main() {
     final service = makeBrokenChainService();
     await service.ensureLoadedForRead();
     expect(service.imported, isTrue);
-    expect(service.stations, hasLength(638));
+    expect(service.stations, hasLength(639));
     expect(brokenFactoryCalls, 0, reason: '直读快路不应再调用任何 SQL 执行器工厂');
   }, timeout: const Timeout(Duration(minutes: 6)));
 

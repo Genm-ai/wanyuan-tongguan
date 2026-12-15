@@ -1,7 +1,7 @@
 // 加载性能测量夹具（2026-12-05 加载慢优化批）：只测量、不改行为。
 //
 // 全部数字跑真资产：
-// - 站点库：随包 assets/site_library/site_library.sql.gz（638 站）
+// - 站点库：随包 assets/site_library/site_library.sql.gz（639 站）
 //   ＋roster.json，用 dart:ffi 直调系统 libsqlite3 做真执行器
 //   （与 site_library_device_state_e2e_test 同款夹具路）；
 // - 演员库：工作区现存的 slim3 真库（254MB、510,653 作品），
@@ -396,7 +396,7 @@ void main() {
         0,
         'stations=${dump.stationRows.length} code=${dump.codeRows.length} assets=${dump.assetRows.length}',
       );
-      await timed('S5a 逐行 code sha256（638 行）', () async {
+      await timed('S5a 逐行 code sha256（639 行）', () async {
         for (final row in dump.codeRows) {
           final codeText = row['code_text'];
           if (codeText == null) continue;
@@ -473,7 +473,7 @@ void main() {
         },
       );
       expect(service.imported, isTrue);
-      expect(service.stations, hasLength(638));
+      expect(service.stations, hasLength(639));
       final dbFile = File('${root.path}/site_library/site_library.db');
       bench('L1 落盘库大小', 0, '${await dbFile.length()} bytes');
       final indexFile = File(
@@ -497,14 +497,14 @@ void main() {
         await cold.ensureBundledSiteLibraryLoaded();
       });
       expect(cold.imported, isTrue);
-      expect(cold.stations, hasLength(638));
+      expect(cold.stations, hasLength(639));
 
       final cold2 = makeService(root);
       await timed('L3 冷启 load() 单程（DB 指纹索引复用）', () async {
         await cold2.load();
       });
       expect(cold2.imported, isTrue);
-      expect(cold2.stations, hasLength(638));
+      expect(cold2.stations, hasLength(639));
 
       // 微观：DB 文件流式 sha256、逐个 exists、并行 exists。
       final dbFile = File('${root.path}/site_library/site_library.db');
@@ -555,7 +555,7 @@ void main() {
         await first.ensureBundledSiteLibraryLoaded();
       });
       expect(first.imported, isTrue);
-      expect(first.stations, hasLength(638));
+      expect(first.stations, hasLength(639));
       final prefs = await SharedPreferences.getInstance();
       expect(
         prefs.getString('site_library_bundled_direct_sha256_v1'),
@@ -567,12 +567,12 @@ void main() {
         await cold.ensureBundledSiteLibraryLoaded();
       });
       expect(cold.imported, isTrue);
-      expect(cold.stations, hasLength(638));
-      expect(LiveSources.sqlSources, hasLength(26));
+      expect(cold.stations, hasLength(639));
+      expect(LiveSources.sqlSources, hasLength(27));
     }, timeout: const Timeout(Duration(minutes: 10)));
   });
 
-  group('R 登记表 CPU（638 站）', () {
+  group('R 登记表 CPU（639 站）', () {
     test('R1-R3 组表/序列化/弹窗组表', () async {
       SharedPreferences.setMockInitialValues({});
       final root = Directory.systemTemp.createTempSync('perf_reg_');
@@ -593,11 +593,11 @@ void main() {
             ByteData.view(Uint8List.fromList(assetBytes).buffer),
       );
       await service.ensureBundledSiteLibraryLoaded();
-      expect(service.stations, hasLength(638));
+      expect(service.stations, hasLength(639));
       final stations = service.stations;
 
       final entries = await timed(
-        'R1 buildSqlSiteEntries（638 站组登记条目）',
+        'R1 buildSqlSiteEntries（639 站组登记条目）',
         () async => buildSqlSiteEntries(stations, bundled: true),
       );
       bench('R1 条目数', 0, '${entries.length}');
