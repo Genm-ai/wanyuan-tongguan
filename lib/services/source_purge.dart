@@ -18,10 +18,12 @@ import 'source_registry.dart';
 ///   不删——站还活着，只是挡检测；
 /// - 整批多数站都是连接类失败时按断网论，整批不删（防断网
 ///   一键清库）；
-/// - 内置站（内置实现/站点库行/种子行）只报告不自动删，坏站
-///   走现行失效角标口径；导入/自定义站判死自动卸载进回收站
-///   （2026-12-12 用户令：可恢复，清空回收站才真删），
+/// - 判死站一律自动卸载进回收站（2026-12-16 用户令「源检测
+///   功能，失效的站点进行卸载删除」：内置站不再只报告，与导入/
+///   插件站同口径；2026-12-12 用户令回收站可恢复，清空回收
+///   站才真删，内置站清空时真删模块、可从内置模块页装回），
 ///   出清单报告（删了哪些、原因），中途可停、已删如实列。
+///   网盘站是登录态站、不卸载。
 enum PurgeVerdict { alive, dead, unknown }
 
 /// 单站多轮结果归类（纯函数，单测覆盖）。
@@ -76,12 +78,96 @@ bool purgeLooksNetworkFailure(DetectOutcome outcome) {
       text.contains('failed host lookup');
 }
 
-/// 内置站判定：只报告不自动删。
+/// 内置站判定：回收站 zone 归 builtin，清空时走真删模块口径。
 bool purgeIsBuiltin(SourceEntry entry) {
   return entry.kind == SourceKind.builtinDrama ||
       entry.extra['builtin'] == true ||
       entry.extra['sqlManaged'] == true ||
       entry.extra['seedId'] != null;
+}
+
+/// 回收站 zone 口径：内置站 builtin（清空真删模块）、指针型
+/// 插件站 plugin（清空卸插件本体防对账复活）、其余 import。
+String purgeRecycleZoneOf(SourceEntry? entry) {
+  if (entry == null) return 'import';
+  if (purgeIsBuiltin(entry)) return 'builtin';
+  return switch (entry.kind) {
+    SourceKind.hopePlugin ||
+    SourceKind.idjPlugin ||
+    SourceKind.wasmPlugin => 'plugin',
+    _ => 'import',
+  };
+}
+
+SiteRecycleEntry _recycleEntryOf(
+  String id,
+  String name,
+  SourceEntry? entry,
+  int now,
+) => SiteRecycleEntry(
+  id: id,
+  name: name,
+  zone: purgeRecycleZoneOf(entry),
+  group: siteGridAutoAdult(name: name, groupIsAdult: false)
+      ? 'adultFilmOther'
+      : 'video',
+  origin: '源检测自动删除',
+  deletedAtMs: now,
+);
+
+/// 一键检测报告「卸载失效站」执行口（2026-12-16 用户令）：
+/// 失效站移入回收站卸载（可恢复），盾挡站不删（站还活着）、
+/// 网盘站不删；整批多数连接失败按断网论整批不删。
+/// 返回 (卸载数, 是否断网中止, 盾挡跳过数)。
+Future<({int removed, bool networkAbort, int shieldedSkipped})>
+uninstallDeadOutcomes(
+  List<DetectOutcome> outcomes, {
+  SourceEntry? Function(String id)? lookup,
+  Future<void> Function(List<SiteRecycleEntry> entries)? addToBin,
+}) async {
+  final dead = [
+    for (final outcome in outcomes)
+      if (outcome.state == DetectState.dead) outcome,
+  ];
+  if (dead.isEmpty) {
+    return (removed: 0, networkAbort: false, shieldedSkipped: 0);
+  }
+  final networkFails = outcomes.where(purgeLooksNetworkFailure).length;
+  if (outcomes.length >= 5 &&
+      networkFails / outcomes.length > SourcePurgeService.networkAbortRatio) {
+    return (removed: 0, networkAbort: true, shieldedSkipped: 0);
+  }
+  SourceEntry? find(String id) {
+    if (lookup != null) return lookup(id);
+    final registry = SourceRegistry.instance;
+    return registry.customById(id) ??
+        registry.builtinEntries().where((e) => e.id == id).firstOrNull;
+  }
+
+  final now = DateTime.now().millisecondsSinceEpoch;
+  final entries = <SiteRecycleEntry>[];
+  var shielded = 0;
+  for (final outcome in dead) {
+    if (_looksShielded(outcome)) {
+      shielded++;
+      continue;
+    }
+    final entry = find(outcome.siteId);
+    if (entry?.kind == SourceKind.cloudDrive) continue;
+    entries.add(_recycleEntryOf(outcome.siteId, outcome.name, entry, now));
+  }
+  if (entries.isNotEmpty) {
+    if (addToBin != null) {
+      await addToBin(entries);
+    } else {
+      await SiteRecycleBin.instance.addAll(entries);
+    }
+  }
+  return (
+    removed: entries.length,
+    networkAbort: false,
+    shieldedSkipped: shielded,
+  );
 }
 
 class PurgeSiteReport {
@@ -123,7 +209,7 @@ class PurgeReport {
       for (final site in deleted) '已移入回收站：${site.entry.name}（${site.reason}）',
       for (final site in sites)
         if (!site.deleted && site.verdict == PurgeVerdict.dead)
-          '判死未删（内置站只报告）：${site.entry.name}（${site.reason}）',
+          '判死未删：${site.entry.name}（${site.reason}）',
     ];
     return lines.join('\n');
   }
@@ -238,9 +324,12 @@ class SourcePurgeService {
       if (roundsOfSite.isEmpty) continue;
       final verdict = purgeVerdictOf(roundsOfSite);
       final lastDetail = roundsOfSite.last.detail;
-      final builtin = purgeIsBuiltin(entry);
+      // 内置/导入/插件站判死同口径卸载进回收站（2026-12-16
+      // 用户令）；网盘站是登录态站不卸载。
       final willDelete =
-          verdict == PurgeVerdict.dead && !builtin && !networkAbort;
+          verdict == PurgeVerdict.dead &&
+          entry.kind != SourceKind.cloudDrive &&
+          !networkAbort;
       if (willDelete) toDelete.add(entry.id);
       reports.add(
         PurgeSiteReport(
@@ -263,16 +352,7 @@ class SourcePurgeService {
         await SiteRecycleBin.instance.addAll([
           for (final entry in targets)
             if (toDelete.contains(entry.id))
-              SiteRecycleEntry(
-                id: entry.id,
-                name: entry.name,
-                zone: 'import',
-                group: siteGridAutoAdult(name: entry.name, groupIsAdult: false)
-                    ? 'adultFilmOther'
-                    : 'video',
-                origin: '源检测自动删除',
-                deletedAtMs: now,
-              ),
+              _recycleEntryOf(entry.id, entry.name, entry, now),
         ]);
       }
     }

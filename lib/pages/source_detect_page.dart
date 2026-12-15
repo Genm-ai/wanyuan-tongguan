@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import '../services/public_folder.dart';
+import '../services/site_recycle_bin.dart';
 import '../services/source_detect.dart';
 import '../services/source_purge.dart';
 import '../services/source_registry.dart';
@@ -49,8 +50,15 @@ class _SourceDetectPageState extends State<SourceDetectPage> {
   Future<void> _loadSources() async {
     try {
       await SourceRegistry.instance.load();
+      await SiteRecycleBin.instance.load();
     } catch (_) {}
-    final list = <SourceEntry>[...SourceRegistry.instance.custom];
+    // 已卸载进回收站的站不再列（判死卸载后本页同步消失，
+    // 不留「删了还在」的假象；恢复后回来重进本页即重现）。
+    final recycled = SiteRecycleBin.instance.ids;
+    final list = <SourceEntry>[
+      for (final entry in SourceRegistry.instance.custom)
+        if (!recycled.contains(entry.id)) entry,
+    ];
     list.sort((a, b) => a.name.compareTo(b.name));
     if (!mounted) return;
     setState(() {
@@ -120,10 +128,23 @@ class _SourceDetectPageState extends State<SourceDetectPage> {
     setState(() => _cancel = true);
   }
 
-  /// 判死自动卸载（12.95）：多轮复核全链失败才判死，导入站自动
-  /// 卸载删除、内置站只报告，完事弹清单报告。
+  /// 判死自动卸载（12.95；2026-12-16 用户令失效站卸载删除）：
+  /// 多轮复核全链失败才判死，内置/导入/插件站同口径自动卸载
+  /// 进回收站，完事弹清单报告。已跑过普通检测且有失效站时只
+  /// 复核失效站（按钮显「卸载失效 N」），没结果时全量判死。
   Future<void> _startPurge() async {
     if (_running || _entries.isEmpty) return;
+    final deadIds = {
+      for (final result in _results.values)
+        if (result.state == DetectState.dead) result.siteId,
+    };
+    final targets = deadIds.isEmpty
+        ? _entries
+        : [
+            for (final entry in _entries)
+              if (deadIds.contains(entry.id)) entry,
+          ];
+    if (targets.isEmpty) return;
     setState(() {
       _running = true;
       _cancel = false;
@@ -131,7 +152,7 @@ class _SourceDetectPageState extends State<SourceDetectPage> {
       _current = '';
     });
     final report = await SourcePurgeService.run(
-      _entries,
+      targets,
       isCancelled: () => _cancel,
       onProgress: (done, total, name) {
         if (!mounted) return;
@@ -145,6 +166,10 @@ class _SourceDetectPageState extends State<SourceDetectPage> {
     setState(() {
       _running = false;
       _current = '';
+      // 已卸载站的结果摘掉，失效计数随之归零、不重复卸载。
+      for (final site in report.deleted) {
+        _results.remove(site.entry.id);
+      }
     });
     await _loadSources();
     if (!mounted) return;
@@ -827,7 +852,11 @@ class _SourceDetectPageState extends State<SourceDetectPage> {
                   foregroundColor: const Color(0xFFD9534F),
                   side: const BorderSide(color: Color(0xFFD9534F)),
                 ),
-                child: const Text('判死自动卸载'),
+                child: Text(
+                  _countOf(DetectState.dead) > 0
+                      ? '卸载失效 ${_countOf(DetectState.dead)}'
+                      : '判死自动卸载',
+                ),
               ),
               const SizedBox(width: 8),
               FilledButton(

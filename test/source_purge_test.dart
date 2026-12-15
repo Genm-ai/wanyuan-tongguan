@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fqapp/services/site_recycle_bin.dart';
 import 'package:fqapp/services/source_detect.dart';
 import 'package:fqapp/services/source_purge.dart';
 import 'package:fqapp/services/source_registry.dart';
@@ -16,12 +17,7 @@ DetectOutcome outcome(DetectState state, String detail) => DetectOutcome(
 );
 
 SourceEntry entry(String id, {Map<String, dynamic> extra = const {}}) =>
-    SourceEntry(
-      id: id,
-      name: id,
-      kind: SourceKind.pyImport,
-      extra: extra,
-    );
+    SourceEntry(id: id, name: id, kind: SourceKind.pyImport, extra: extra);
 
 void main() {
   group('purgeVerdictOf', () {
@@ -70,7 +66,7 @@ void main() {
   });
 
   group('SourcePurgeService.run', () {
-    test('导入站判死自动删、内置站只报告', () async {
+    test('导入站与内置站判死同口径自动卸载', () async {
       final deleted = <String>[];
       final report = await SourcePurgeService.run(
         [
@@ -86,9 +82,9 @@ void main() {
           return ids.length;
         },
       );
-      expect(deleted, ['imported']);
-      expect(report.deleted.single.entry.id, 'imported');
-      expect(report.summaryText, contains('判死未删（内置站只报告）：builtin'));
+      expect(deleted, containsAll(['imported', 'builtin']));
+      expect(report.deleted.length, 2);
+      expect(report.summaryText, contains('已移入回收站：builtin'));
     });
 
     test('断网整批不删', () async {
@@ -118,6 +114,63 @@ void main() {
         deleteBatch: (ids) async => ids.length,
       );
       expect(report.sites, isNotEmpty);
+    });
+  });
+
+  group('uninstallDeadOutcomes（一键检测报告卸载失效站）', () {
+    DetectOutcome outcomeOf(String id, DetectState state, String detail) =>
+        DetectOutcome(
+          siteId: id,
+          name: id,
+          kindLabel: 'py',
+          state: state,
+          passed: state == DetectState.dead ? 0 : 2,
+          total: 4,
+          detail: detail,
+          ms: 1,
+          steps: const [],
+        );
+
+    test('失效站进回收站、盾挡与可用站不删、zone 按形态归', () async {
+      final binned = <SiteRecycleEntry>[];
+      final result = await uninstallDeadOutcomes(
+        [
+          outcomeOf('imported', DetectState.dead, '分类没出数据'),
+          outcomeOf('builtin', DetectState.dead, '列表空'),
+          outcomeOf('hope', DetectState.dead, '详情没有选集'),
+          outcomeOf('shielded', DetectState.dead, 'HTTP 403 cloudflare'),
+          outcomeOf('alive', DetectState.ok, '可用'),
+        ],
+        lookup: (id) => switch (id) {
+          'builtin' => entry(id, extra: {'sqlManaged': true}),
+          'hope' => SourceEntry(id: id, name: id, kind: SourceKind.hopePlugin),
+          _ => entry(id),
+        },
+        addToBin: (entries) async => binned.addAll(entries),
+      );
+      expect(result.removed, 3);
+      expect(result.shieldedSkipped, 1);
+      expect(result.networkAbort, isFalse);
+      expect(
+        {for (final e in binned) e.id: e.zone},
+        {'imported': 'import', 'builtin': 'builtin', 'hope': 'plugin'},
+      );
+      expect(binned.every((e) => e.origin == '源检测自动删除'), isTrue);
+    });
+
+    test('多数连接失败按断网整批不删', () async {
+      final binned = <SiteRecycleEntry>[];
+      final result = await uninstallDeadOutcomes(
+        [
+          for (var i = 0; i < 6; i++)
+            outcomeOf('s$i', DetectState.dead, 'SocketException: timeout'),
+        ],
+        lookup: entry,
+        addToBin: (entries) async => binned.addAll(entries),
+      );
+      expect(result.networkAbort, isTrue);
+      expect(result.removed, 0);
+      expect(binned, isEmpty);
     });
   });
 }

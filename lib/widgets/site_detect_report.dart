@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 
 import '../services/site_detect_batch.dart';
 import '../services/source_detect.dart';
+import '../services/source_purge.dart';
 import 'xp/xp_dialog.dart';
 
 class SiteDetectReportPresenter {
@@ -87,7 +88,7 @@ class SiteDetectReportDialog extends StatelessWidget {
               if (dead.isNotEmpty) ...[
                 const SizedBox(height: 10),
                 const Text(
-                  '已标记失效（列表里沉底）',
+                  '失效站（点下方「卸载失效站」移入回收站卸载，可恢复）',
                   style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                 ),
                 const SizedBox(height: 4),
@@ -113,7 +114,40 @@ class SiteDetectReportDialog extends StatelessWidget {
         ),
       ),
       actions: [
-        if (dead.isNotEmpty)
+        if (dead.isNotEmpty) ...[
+          TextButton(
+            key: const ValueKey('site-detect-report-uninstall-dead'),
+            onPressed: () async {
+              // 失效站卸载删除（2026-12-16 用户令）：移入回收站
+              // 软删可恢复；盾挡不删、断网整批不删（见
+              // uninstallDeadOutcomes）。
+              final messenger = ScaffoldMessenger.maybeOf(context);
+              final navigator = Navigator.of(context);
+              final result = await uninstallDeadOutcomes(outcomes);
+              if (result.networkAbort) {
+                messenger?.showSnackBar(
+                  const SnackBar(content: Text('多数站点连接失败，疑似断网，未卸载任何站')),
+                );
+                return;
+              }
+              await SiteDetectResults.instance.clearDead();
+              navigator.pop();
+              messenger?.showSnackBar(
+                SnackBar(
+                  content: Text(
+                    result.shieldedSkipped > 0
+                        ? '已卸载 ${result.removed} 个失效站进回收站，'
+                              '${result.shieldedSkipped} 个被盾挡未删'
+                        : '已卸载 ${result.removed} 个失效站进回收站，可恢复',
+                  ),
+                ),
+              );
+            },
+            child: Text(
+              '卸载失效站（${dead.length}）',
+              style: const TextStyle(color: Color(0xFFD9534F)),
+            ),
+          ),
           TextButton(
             key: const ValueKey('site-detect-report-clear-dead'),
             onPressed: () {
@@ -122,6 +156,7 @@ class SiteDetectReportDialog extends StatelessWidget {
             },
             child: const Text('清掉失效标记'),
           ),
+        ],
         TextButton(
           key: const ValueKey('site-detect-report-ok'),
           onPressed: () => Navigator.of(context).pop(),
