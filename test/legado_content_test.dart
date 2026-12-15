@@ -190,6 +190,73 @@ void main() {
     expect(page.hasMore, isTrue);
   });
 
+  test('发现页：分类名::地址 && 分隔（黄果短剧原串）不再整串当网址', () async {
+    const explore =
+        'AI成人短剧::https://thu.xxbgwypx.cc/ai-duanju/{{page}}/&&'
+        'AI成人漫剧::https://thu.xxbgwypx.cc/ai-manju/{{page}}/&&'
+        '热播排行榜::https://thu.xxbgwypx.cc/ranks/hot/';
+    final source = LegadoSource(_sourceJson()..['exploreUrl'] = explore);
+    expect(source.exploreEntries.map((e) => e.title), [
+      'AI成人短剧',
+      'AI成人漫剧',
+      '热播排行榜',
+    ]);
+    expect(
+      source.exploreEntries.first.url,
+      'https://thu.xxbgwypx.cc/ai-duanju/{{page}}/',
+    );
+
+    // catalog 按分类选条并填页码；分类 id 为 all（旧静态分类）
+    // 时落第一条，不再 Uri.parse 整串报 Illegal scheme。
+    final requested = <String>[];
+    final json = _sourceJson()
+      ..['exploreUrl'] = explore
+      ..['ruleExplore'] = {
+        'bookList': 'div.book',
+        'name': 'h3@text',
+        'bookUrl': 'a@href',
+        'coverUrl': 'img@src',
+      };
+    final client = MockClient((request) async {
+      requested.add(request.url.toString());
+      return http.Response.bytes(
+        utf8.encode(
+          '<div class="book"><h3>发现书</h3><a href="/book/9"></a>'
+          '<img src="/c/9.jpg"></div>',
+        ),
+        200,
+      );
+    });
+    final content = LegadoContentClient(
+      'legado-huangguo',
+      LegadoSource(json),
+      client: client,
+    );
+    expect((await content.categories()).map((c) => c.name), [
+      'AI成人短剧',
+      'AI成人漫剧',
+      '热播排行榜',
+    ]);
+    await content.catalog('all', 1);
+    expect(requested.single, 'https://thu.xxbgwypx.cc/ai-duanju/1/');
+    await content.catalog('AI成人漫剧', 2);
+    expect(requested.last, 'https://thu.xxbgwypx.cc/ai-manju/2/');
+  });
+
+  test('发现页：分类名::地址 换行分隔与分组标题行', () {
+    final source = LegadoSource(
+      _sourceJson()
+        ..['exploreUrl'] =
+            ' 分 类 \n 全 部 ::/xclass/0/{{page}}.html\n'
+            '海棠耽美::/xclass/1/{{page}}.html\n'
+            ' 总 榜 \n 全 部 ::/ph/all_{{page}}.html',
+    );
+    expect(source.exploreEntries.map((e) => e.title), ['全 部', '海棠耽美', '全 部']);
+    // 同名分类 id 去重，catalog 按 id 选得对条。
+    expect(source.exploreEntries.map((e) => e.id), ['全 部', '海棠耽美', '全 部#2']);
+    expect(source.exploreEntries.last.url, '/ph/all_{{page}}.html');
+  });
+
   test('客户端全链：搜索、详情目录、正文进小说载荷', () async {
     final client = MockClient((request) async {
       final url = request.url.toString();

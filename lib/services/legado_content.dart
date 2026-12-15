@@ -54,25 +54,86 @@ class LegadoSource {
   final Map<String, String> ruleContent;
   final Map<String, String> ruleExplore;
 
-  List<({String id, String title, String url})> get exploreEntries {
-    final raw = exploreUrl.trim();
-    if (raw.isEmpty) return const [];
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is List) {
-        return [
-          for (final entry in decoded)
-            if (entry is Map)
-              (
-                id: '${entry['title'] ?? entry['url'] ?? ''}',
-                title: '${entry['title'] ?? ''}',
-                url: '${entry['url'] ?? ''}',
-              ),
-        ].where((e) => e.url.isNotEmpty).toList();
-      }
-    } catch (_) {}
-    return [(id: 'all', title: '全部', url: raw)];
+  List<({String id, String title, String url})> get exploreEntries =>
+      parseLegadoExploreEntries(exploreUrl);
+}
+
+/// 解析 Legado 发现页地址（exploreUrl）的全格式：
+/// - JSON 数组 `[{"title":"玄幻","url":"/xh"}]`
+/// - `分类名::地址` 多条以 `&&` 或换行分隔（黄果短剧等站的
+///   静态写法，如 `AI成人短剧::https://…/ai-duanju/{{page}}/&&…`；
+///   旧实现只认 JSON 数组与单地址，整串被当网址 Uri.parse，
+///   报 Illegal scheme character，分类也只剩「全部」）
+/// - JS 规则：原样留一条，catalog 里求值后再解析返回值
+/// - 单个纯地址：一条「全部」
+List<({String id, String title, String url})> parseLegadoExploreEntries(
+  String rawInput,
+) {
+  final raw = rawInput.trim();
+  if (raw.isEmpty) return const [];
+  if (_isJsRule(raw)) return [(id: 'all', title: '全部', url: raw)];
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is List) {
+      return _dedupeExploreIds([
+        for (final entry in decoded)
+          if (entry is Map && '${entry['url'] ?? ''}'.trim().isNotEmpty)
+            (
+              id: '${entry['title'] ?? entry['url'] ?? ''}',
+              title: '${entry['title'] ?? ''}',
+              url: '${entry['url'] ?? ''}'.trim(),
+            ),
+      ]);
+    }
+  } catch (_) {}
+  final segments = raw
+      .split(RegExp(r'&&|\r?\n'))
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toList();
+  final titled = <({String id, String title, String url})>[];
+  for (final segment in segments) {
+    final cut = segment.indexOf('::');
+    if (cut <= 0) continue;
+    final title = segment.substring(0, cut).trim();
+    final url = segment.substring(cut + 2).trim();
+    if (title.isEmpty || url.isEmpty) continue;
+    // 地址段须像地址（绝对/相对路径/模板），否则不是分类写法，
+    // 别把正文里的 :: 误拆。
+    if (url.contains(RegExp(r'\s')) ||
+        (!url.startsWith('http') &&
+            !url.startsWith('/') &&
+            !url.startsWith('{{') &&
+            !url.contains('/'))) {
+      continue;
+    }
+    titled.add((id: title, title: title, url: url));
   }
+  // 有分类行就用分类行：无 `::` 的段是分组标题（如「分 类」），
+  // 跳过不整串回退成坏网址。
+  if (titled.isNotEmpty) {
+    return _dedupeExploreIds(titled);
+  }
+  return [(id: 'all', title: '全部', url: raw)];
+}
+
+/// 同名分类 id 撞车时加序号后缀，catalog 按 id 还能选对条；
+/// 标题保持原样显示。
+List<({String id, String title, String url})> _dedupeExploreIds(
+  List<({String id, String title, String url})> entries,
+) {
+  final seen = <String, int>{};
+  return [
+    for (final entry in entries)
+      if ((seen[entry.id] = (seen[entry.id] ?? 0) + 1) == 1)
+        entry
+      else
+        (
+          id: '${entry.id}#${seen[entry.id]}',
+          title: entry.title,
+          url: entry.url,
+        ),
+  ];
 }
 
 String legadoFillUrl(
@@ -636,13 +697,24 @@ class LegadoContentClient implements DramaSiteContentClient {
     }
     var exploreUrl = entry.url;
     if (_isJsRule(exploreUrl)) {
-      exploreUrl = await legadoEvalJs(
+      final evaluated = await legadoEvalJs(
         exploreUrl,
         result: '',
         baseUrl: source.url,
         page: page,
         jsLib: source.jsLib,
       );
+      // JS 发现规则常返回分类表（JSON 数组或「名::地址&&…」），
+      // 不是单个网址：同口径解析后按当前分类选条，再填页码；
+      // 直接拿整串当网址会 Uri.parse 报错（与静态格式同根）。
+      final parsed = parseLegadoExploreEntries(evaluated);
+      final picked = parsed.firstWhere(
+        (e) => e.id == categoryId || e.title == categoryId,
+        orElse: () => parsed.isEmpty
+            ? (id: 'all', title: '全部', url: evaluated)
+            : parsed.first,
+      );
+      exploreUrl = legadoFillUrl(picked.url, page: page);
     } else {
       exploreUrl = legadoFillUrl(exploreUrl, page: page);
     }
