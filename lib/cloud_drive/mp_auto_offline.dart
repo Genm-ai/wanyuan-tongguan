@@ -262,6 +262,7 @@ class MpAutoOfflineEngine {
     required this.ingest,
     this.wasSubmitted,
     this.markSubmitted,
+    this.deletedKeys,
     this.quotaCap = 1500,
     this.maxRetries = 3,
     DateTime Function()? now,
@@ -292,6 +293,18 @@ class MpAutoOfflineEngine {
   final Future<bool> Function(String fingerprint)? wasSubmitted;
   final Future<void> Function(String fingerprint)? markSubmitted;
 
+  /// 用户删掉的离线任务墓碑（番号键/任务 id，2026-12-15
+  /// 用户令添加删除离线）：删了不能被订阅查新/云端任务
+  /// 拉取复活，重新订阅该番号才解除。实时读，运行中途
+  /// 删除也生效（不再提交/轮询该任务）。
+  final Set<String> Function()? deletedKeys;
+
+  bool _isDeleted(MpAutoTask t) {
+    final deleted = deletedKeys?.call() ?? const <String>{};
+    return deleted.contains(t.id) ||
+        (t.codeKey.isNotEmpty && deleted.contains(t.codeKey));
+  }
+
   /// 离线额度上限（用户口径 1500）：累计提交达上限不再交新。
   final int quotaCap;
   final int maxRetries;
@@ -306,6 +319,7 @@ class MpAutoOfflineEngine {
 
     // 云端任务（段德/面板/RSS/同步）并入本地账本去重。
     for (final t in extraTasks) {
+      if (_isDeleted(t)) continue;
       if (tasks.any((e) => e.id == t.id)) continue;
       tasks.insert(0, t);
       newTasks++;
@@ -331,6 +345,7 @@ class MpAutoOfflineEngine {
       if (providers.isEmpty) return;
       for (var i = 0; i < tasks.length; i++) {
         var t = tasks[i];
+        if (_isDeleted(t)) continue;
         if (t.status != MpTaskStatus.waiting) continue;
         if (t.link.isEmpty) continue; // 等磁力，查新补链后再交
         if (!attemptedThisRun.add(t.id)) continue;
@@ -392,6 +407,7 @@ class MpAutoOfflineEngine {
       if (providers.isEmpty) return;
       for (var i = 0; i < tasks.length; i++) {
         var t = tasks[i];
+        if (_isDeleted(t)) continue;
         if (t.status != MpTaskStatus.offlining) continue;
         String poll;
         try {
@@ -463,6 +479,9 @@ class MpAutoOfflineEngine {
     bool subNeedsCheck(MpSubscription sub) {
       if (sub.kind != MpSubKind.code) return true;
       final key = canonicalAvCodeKey(sub.code);
+      if ((deletedKeys?.call() ?? const <String>{}).contains(key)) {
+        return false;
+      }
       final related = [for (final t in tasks) if (t.codeKey == key) t];
       if (related.isEmpty) return true;
       return related.any((t) =>
@@ -510,6 +529,11 @@ class MpAutoOfflineEngine {
         for (final c in candByIdx[i] ?? const <MpCandidate>[]) {
           final key = canonicalAvCodeKey(c.code);
           if (key.isEmpty) continue;
+          // 用户删过的番号不复活（女优订阅查到也跳过）。
+          if ((deletedKeys?.call() ?? const <String>{}).contains(key)) {
+            knownCodes.add(key);
+            continue;
+          }
           final links = [
             for (final l in c.links)
               (name: c.title, url: mpDecodeThunder(l)),
@@ -601,10 +625,16 @@ class MpAutoOfflineStore extends ChangeNotifier {
   static const _kSubs = 'mp_auto_subs_v1';
   static const _kTasks = 'mp_auto_tasks_v1';
   static const _kSubmitted = 'mp_auto_submitted_total_v1';
+  static const _kDeleted = 'mp_auto_deleted_keys_v1';
   final Future<SharedPreferences> Function() _prefsLoader;
   List<MpSubscription> subs = [];
   List<MpAutoTask> tasks = [];
   int submittedTotal = 0;
+
+  /// 删除墓碑（番号键/无番号任务的 id）：删掉的离线任务
+  /// 不被订阅查新、云端任务拉取复活；重新订阅该番号
+  /// 解除。上限 2000 条，超了丢最旧的。
+  final Set<String> deletedKeys = {};
   bool _loaded = false;
 
   Future<void> ensureLoaded() async {
@@ -627,6 +657,12 @@ class MpAutoOfflineStore extends ChangeNotifier {
         ];
       }
       submittedTotal = prefs.getInt(_kSubmitted) ?? 0;
+      final rawDeleted = prefs.getString(_kDeleted);
+      if (rawDeleted != null) {
+        deletedKeys.addAll([
+          for (final e in jsonDecode(rawDeleted) as List) '$e',
+        ]);
+      }
     } catch (_) {}
     notifyListeners();
   }
@@ -639,6 +675,8 @@ class MpAutoOfflineStore extends ChangeNotifier {
       await prefs.setString(_kTasks,
           jsonEncode([for (final t in tasks.take(500)) t.toJson()]));
       await prefs.setInt(_kSubmitted, submittedTotal);
+      await prefs.setString(
+          _kDeleted, jsonEncode(deletedKeys.toList()));
     } catch (_) {}
     notifyListeners();
   }
@@ -718,6 +756,8 @@ class MpAutoOfflineStore extends ChangeNotifier {
       ));
     }
     if (subs.firstWhere((s) => s.key == key).enabled) {
+      // 重新开启订阅=用户改主意，解除删除墓碑。
+      deletedKeys.remove(canonicalAvCodeKey(code));
       _ensureWaitingTask(code, title: title);
     }
     await save();
@@ -756,6 +796,8 @@ class MpAutoOfflineStore extends ChangeNotifier {
         createdMs: DateTime.now().millisecondsSinceEpoch,
       ));
     }
+    // 重新订阅=用户改主意，解除删除墓碑再建等待任务。
+    deletedKeys.remove(canonicalAvCodeKey(code));
     _ensureWaitingTask(code, title: title, cover: cover);
     await save();
     return true;
@@ -809,6 +851,74 @@ class MpAutoOfflineStore extends ChangeNotifier {
             : t,
     ];
     await save();
+  }
+
+  void _tombstone(Iterable<MpAutoTask> removed) {
+    for (final t in removed) {
+      deletedKeys.add(t.codeKey.isNotEmpty ? t.codeKey : t.id);
+      // 对应番号订阅一并关闭：只删任务不关订阅，下一轮
+      // 查新立刻把任务建回来，删了等于没删。
+      if (t.codeKey.isEmpty) continue;
+      for (var i = 0; i < subs.length; i++) {
+        if (subs[i].kind == MpSubKind.code &&
+            canonicalAvCodeKey(subs[i].code) == t.codeKey &&
+            subs[i].enabled) {
+          subs[i] = subs[i].copyWith(enabled: false);
+        }
+      }
+    }
+    while (deletedKeys.length > 2000) {
+      deletedKeys.remove(deletedKeys.first);
+    }
+  }
+
+  /// 删除一条离线任务（2026-12-15 用户令添加删除离线）：
+  /// 同番号的重复行（已入库+旧失败等）一并删，不然标记
+  /// 还在、删了像没删；对应番号订阅关闭并记墓碑防复活，
+  /// 重新订阅可再离线。只删本地账本，网盘已入库文件不
+  /// 动；115 远端任务由页面先行尝试删除。回删掉的任务。
+  Future<List<MpAutoTask>> deleteTask(String id) async {
+    await ensureLoaded();
+    final target = tasks.where((t) => t.id == id).firstOrNull;
+    if (target == null) return const [];
+    final removed = [
+      for (final t in tasks)
+        if (target.codeKey.isNotEmpty
+            ? t.codeKey == target.codeKey
+            : t.id == id)
+          t,
+    ];
+    final removedIds = {for (final t in removed) t.id};
+    tasks = [for (final t in tasks) if (!removedIds.contains(t.id)) t];
+    _tombstone(removed);
+    await save();
+    return removed;
+  }
+
+  /// 清空一类离线任务（status 为 null 清全部）：失败/
+  /// 等待攒了一堆时一键清，口径同 [deleteTask]。
+  Future<List<MpAutoTask>> deleteTasks({MpTaskStatus? status}) async {
+    await ensureLoaded();
+    final removed = [
+      for (final t in tasks)
+        if (status == null || t.status == status) t,
+    ];
+    if (removed.isEmpty) return const [];
+    final removedIds = {for (final t in removed) t.id};
+    tasks = [for (final t in tasks) if (!removedIds.contains(t.id)) t];
+    _tombstone(removed);
+    await save();
+    return removed;
+  }
+
+  /// 删除一条订阅（任务保留，要删任务去任务列表删）。
+  Future<bool> deleteSubscription(String key) async {
+    await ensureLoaded();
+    final before = subs.length;
+    subs = [for (final s in subs) if (s.key != key) s];
+    if (subs.length == before) return false;
+    await save();
+    return true;
   }
 }
 
@@ -1068,8 +1178,31 @@ class MpAutoOfflineService {
           submittedTotal: store.submittedTotal,
         ),
         saveState: (subs, tasks, total) async {
-          store.subs = subs;
-          store.tasks = tasks;
+          // 运行中途用户删了任务/订阅：引擎快照落盘不许把
+          // 删掉的复活——任务按墓碑过滤，订阅只留账本现存
+          // 的且开关以账本现值为准。
+          final liveSubs = {for (final s in store.subs) s.key: s};
+          final engineSubKeys = {for (final s in subs) s.key};
+          store.subs = [
+            for (final s in subs)
+              if (liveSubs.containsKey(s.key))
+                s.copyWith(enabled: liveSubs[s.key]!.enabled),
+            // 运行中途新订的订阅快照里没有，保留不吞。
+            for (final s in store.subs)
+              if (!engineSubKeys.contains(s.key)) s,
+          ];
+          bool deleted(MpAutoTask t) =>
+              store.deletedKeys.contains(t.id) ||
+              (t.codeKey.isNotEmpty &&
+                  store.deletedKeys.contains(t.codeKey));
+          final engineTaskIds = {for (final t in tasks) t.id};
+          store.tasks = [
+            for (final t in tasks)
+              if (!deleted(t)) t,
+            // 运行中途订阅新建的等待任务快照里没有，保留。
+            for (final t in store.tasks)
+              if (!engineTaskIds.contains(t.id) && !deleted(t)) t,
+          ];
           store.submittedTotal = total;
           await store.save();
         },
@@ -1199,6 +1332,7 @@ class MpAutoOfflineService {
         },
         wasSubmitted: SubmittedOfflineLinks.contains,
         markSubmitted: SubmittedOfflineLinks.add,
+        deletedKeys: () => store.deletedKeys,
       );
       // 番号/同步云端任务先补链/执行同步，再进编排。
       final prepared = await _prepareExtra(extra);
@@ -1223,6 +1357,24 @@ class MpAutoOfflineService {
         _rerunQueued = false;
         unawaited(runOnce());
       }
+    }
+  }
+
+  /// 删除任务时一并删网盘远端离线任务：115 有 task_del
+  /// 接口（只删任务记录、不删已下载文件），按磁力
+  /// infohash 删；PikPak/没提交过的没有远端可删回 null，
+  /// 页面据此如实提示，不假装远端已删。
+  Future<bool?> deleteRemoteTask(MpAutoTask task) async {
+    if (task.provider != 'pan115') return null;
+    final hash = pan115InfoHashOf(task.link);
+    if (hash.isEmpty) return null;
+    try {
+      final e = await CloudDriveFactory.engine();
+      final client = e.pan115OfflineClient();
+      if (client == null) return false;
+      return await client.deleteTask(hash);
+    } catch (_) {
+      return false;
     }
   }
 

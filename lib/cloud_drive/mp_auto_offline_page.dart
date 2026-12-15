@@ -20,11 +20,17 @@ typedef MpDiscoverLoader = Future<List<MpDiscoverItem>> Function(int page);
 typedef MpMagnetLoader = Future<List<MpMagnetEntry>> Function(
     MpDiscoverItem item);
 
+/// 删任务时一并删网盘远端离线任务（生产 115 task_del，
+/// 测试注入假件）；回 null=没有远端可删（PikPak/未提交）。
+typedef MpRemoteTaskDeleter = Future<bool?> Function(MpAutoTask task);
+
 class MpAutoOfflinePage extends StatefulWidget {
   const MpAutoOfflinePage(
-      {super.key, this.discoverLoader, this.runner, this.magnetLoader});
+      {super.key, this.discoverLoader, this.runner, this.magnetLoader,
+      this.remoteDeleter});
   final MpDiscoverLoader? discoverLoader;
   final MpMagnetLoader? magnetLoader;
+  final MpRemoteTaskDeleter? remoteDeleter;
 
   /// 查新离线运行（生产自动化离线服务，测试注入假件免真网）。
   final Future<MpRunResult> Function()? runner;
@@ -242,6 +248,110 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
     }
     unawaited(_run());
     unawaited(_maybeAutoAdvanceDiscover());
+  }
+
+  Future<bool> _confirmDelete(String title, String content) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: Text(content),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('mp-delete-confirm'),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    return ok == true;
+  }
+
+  /// 远端删除结果拼进提示：115 删成/删不成如实说，
+  /// PikPak 远端没接口明说只删了本地记录。
+  String _remoteNote(List<bool?> results) {
+    final done = results.where((e) => e == true).length;
+    final failed = results.where((e) => e == false).length;
+    final parts = <String>[
+      if (done > 0) '115 远端任务一并删除 $done 条',
+      if (failed > 0) '115 远端任务删除失败 $failed 条（远端可能还在）',
+    ];
+    return parts.isEmpty ? '' : '；${parts.join('，')}';
+  }
+
+  Future<List<bool?>> _deleteRemote(Iterable<MpAutoTask> tasks) async {
+    final deleter = widget.remoteDeleter ??
+        MpAutoOfflineService.instance.deleteRemoteTask;
+    final results = <bool?>[];
+    for (final t in tasks) {
+      results.add(await deleter(t));
+    }
+    return results;
+  }
+
+  /// 删除离线任务（2026-12-15 用户令）：确认后先删 115
+  /// 远端任务、再删本地账本（同番号重复行一并、对应订
+  /// 阅关闭防复活）；已入库只删记录不删网盘文件。
+  Future<void> _deleteTask(MpAutoTask t) async {
+    final detail = switch (t.status) {
+      MpTaskStatus.ingested => '只删这条记录和已入库标记，不删网盘里已入库的文件。',
+      MpTaskStatus.offlining => t.provider == 'pan115'
+          ? '115 远端离线任务一并删除，不再继续下载。'
+          : '只删本地记录，PikPak 远端任务没有删除接口，可能还在下载。',
+      _ => '删除后不再自动离线，对应番号订阅一并关闭；重新订阅可再离线。',
+    };
+    if (!await _confirmDelete(
+        '删除离线任务？', '${t.code} ${t.title}\n当前状态：${t.status.label}\n$detail')) {
+      return;
+    }
+    final sameCode = [
+      for (final e in _store.tasks)
+        if (t.codeKey.isNotEmpty ? e.codeKey == t.codeKey : e.id == t.id) e,
+    ];
+    final remote = await _deleteRemote(sameCode);
+    final removed = await _store.deleteTask(t.id);
+    if (!mounted) return;
+    setState(() => _note =
+        '已删除离线任务 ${t.code}${removed.length > 1 ? '（同番号 ${removed.length} 条）' : ''}'
+        '${_remoteNote(remote)}');
+  }
+
+  /// 清空当前类任务（失败/等待攒一堆一键清）。
+  Future<void> _clearTasks(List<MpAutoTask> tasks) async {
+    final all = _category == '全部';
+    if (!await _confirmDelete(
+      all ? '清空全部离线任务？' : '清空「$_category」任务？',
+      '共 ${tasks.length} 条。删除后不再自动离线，对应番号订阅一并关闭；'
+      '已入库只删记录不删网盘文件，115 远端任务一并删除。',
+    )) {
+      return;
+    }
+    final remote = await _deleteRemote(tasks);
+    final removed = await _store.deleteTasks(
+      status: all
+          ? null
+          : MpTaskStatus.values.firstWhere((e) => e.label == _category),
+    );
+    if (!mounted) return;
+    setState(() => _note =
+        '已清空${all ? '全部' : '「$_category」'}离线任务 ${removed.length} 条'
+        '${_remoteNote(remote)}');
+  }
+
+  Future<void> _deleteSub(MpSubscription sub) async {
+    if (!await _confirmDelete('删除订阅？',
+        '${sub.name}\n删除后不再查新自动离线；已有的离线任务保留，'
+        '要删去任务列表里删。')) {
+      return;
+    }
+    await _store.deleteSubscription(sub.key);
+    if (!mounted) return;
+    setState(() => _note = '已删除订阅 ${sub.name}');
   }
 
   @override
@@ -530,7 +640,7 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                       if (_store.subs.isEmpty)
                         const Text('暂无订阅：女优页点「订阅自动化」，或右上角订阅番号'),
                       for (final sub in _store.subs)
-                        SwitchListTile(
+                        ListTile(
                           key: ValueKey('mp-sub-${sub.key}'),
                           title: Text(sub.name),
                           subtitle: Text(sub.kind == MpSubKind.actress
@@ -538,22 +648,50 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                               : _store.isIngestedCode(sub.code)
                                   ? '番号订阅 · ${sub.code} · ✓ 已入库'
                                   : '番号订阅 · ${sub.code}'),
-                          value: sub.enabled &&
-                              !_store.isIngestedCode(sub.code),
-                          onChanged: _store.isIngestedCode(sub.code)
-                              ? null
-                              : (_) async {
-                            if (sub.kind == MpSubKind.actress) {
-                              await _store.toggleActress(
-                                  personId: sub.personId, name: sub.name);
-                            } else {
-                              await _store.toggleCode(sub.code,
-                                  title: sub.name);
-                            }
-                          },
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Switch(
+                                value: sub.enabled &&
+                                    !_store.isIngestedCode(sub.code),
+                                onChanged: _store.isIngestedCode(sub.code)
+                                    ? null
+                                    : (_) async {
+                                  if (sub.kind == MpSubKind.actress) {
+                                    await _store.toggleActress(
+                                        personId: sub.personId,
+                                        name: sub.name);
+                                  } else {
+                                    await _store.toggleCode(sub.code,
+                                        title: sub.name);
+                                  }
+                                },
+                              ),
+                              IconButton(
+                                key: ValueKey('mp-delete-sub-${sub.key}'),
+                                tooltip: '删除订阅',
+                                icon: const Icon(Icons.delete_outline),
+                                onPressed: () => _deleteSub(sub),
+                              ),
+                            ],
+                          ),
                         ),
                     ] else ...[
-                      Text('累计提交 ${_store.submittedTotal}/1500'),
+                      Row(
+                        children: [
+                          Text('累计提交 ${_store.submittedTotal}/1500'),
+                          const Spacer(),
+                          if (tasks.isNotEmpty)
+                            TextButton.icon(
+                              key: const ValueKey('mp-clear-tasks'),
+                              onPressed: () => _clearTasks(tasks),
+                              icon: const Icon(Icons.delete_sweep_outlined,
+                                  size: 18),
+                              label: Text(
+                                  _category == '全部' ? '清空全部' : '清空本类'),
+                            ),
+                        ],
+                      ),
                       if (tasks.isEmpty) const Text('暂无任务'),
                       for (final t in tasks)
                         ListTile(
@@ -577,15 +715,25 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                             '${t.code} · ${t.status.label}'
                             '${t.message.isEmpty ? '' : ' · ${t.message}'}',
                           ),
-                          trailing: t.status == MpTaskStatus.failed
-                              ? TextButton(
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (t.status == MpTaskStatus.failed)
+                                TextButton(
                                   onPressed: () async {
                                     await _store.retryTask(t.id);
                                     unawaited(_run());
                                   },
                                   child: const Text('重试'),
-                                )
-                              : null,
+                                ),
+                              IconButton(
+                                key: ValueKey('mp-delete-${t.id}'),
+                                tooltip: '删除离线任务',
+                                icon: const Icon(Icons.delete_outline),
+                                onPressed: () => _deleteTask(t),
+                              ),
+                            ],
+                          ),
                         ),
                     ],
                   ],

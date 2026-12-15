@@ -252,4 +252,105 @@ void main() {
         findsOneWidget);
   });
 
+  test('删除离线任务同番号一并删关订阅记墓碑重订解除', () async {
+    SharedPreferences.setMockInitialValues({
+      'mp_auto_tasks_v1': jsonEncode([
+        const MpAutoTask(id: 'd1', code: 'DEL-001', title: '删我作',
+            status: MpTaskStatus.failed).toJson(),
+        const MpAutoTask(id: 'd2', code: 'DEL-001', title: '删我作',
+            status: MpTaskStatus.ingested).toJson(),
+        const MpAutoTask(id: 'd3', code: 'KEEP-002', title: '留我作',
+            status: MpTaskStatus.waiting).toJson(),
+      ]),
+      'mp_auto_subs_v1': jsonEncode([
+        const MpSubscription(kind: MpSubKind.code, key: 'code:DEL1',
+            name: '删我作', code: 'DEL-001').toJson(),
+      ]),
+    });
+    final store = MpAutoOfflineStore();
+    final removed = await store.deleteTask('d1');
+    expect(removed.length, 2);
+    expect(store.tasks.single.code, 'KEEP-002');
+    expect(store.subs.single.enabled, isFalse);
+    expect(store.deletedKeys, contains('DEL1'));
+    // 墓碑落盘：新账本读回来还在，查新不会复活。
+    final reloaded = MpAutoOfflineStore();
+    await reloaded.ensureLoaded();
+    expect(reloaded.deletedKeys, contains('DEL1'));
+    expect(reloaded.tasks.single.code, 'KEEP-002');
+    // 重新订阅解除墓碑、重建等待任务。
+    expect(await reloaded.subscribeCode('DEL-001', title: '删我作'), isTrue);
+    expect(reloaded.deletedKeys, isNot(contains('DEL1')));
+    expect(reloaded.tasks.any((t) => t.code == 'DEL-001' &&
+        t.status == MpTaskStatus.waiting), isTrue);
+    // 清空一类 + 删订阅。
+    final cleared = await reloaded.deleteTasks(status: MpTaskStatus.waiting);
+    expect(cleared.length, 2);
+    expect(reloaded.tasks, isEmpty);
+    expect(await reloaded.deleteSubscription('code:DEL1'), isTrue);
+    expect(reloaded.subs, isEmpty);
+    expect(await reloaded.deleteSubscription('code:DEL1'), isFalse);
+  });
+
+  testWidgets('任务列表删除离线任务与清空本类', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(400, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final store = MpAutoOfflineStore.instance;
+    await store.ensureLoaded();
+    store.tasks = [
+      const MpAutoTask(id: 'seed-del-fail', code: 'FAIL-101', title: '失败作',
+          status: MpTaskStatus.failed, provider: 'pan115',
+          link: 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'),
+      const MpAutoTask(id: 'seed-del-wait', code: 'WAIT-102', title: '等待作',
+          status: MpTaskStatus.waiting),
+      ...store.tasks,
+    ];
+    addTearDown(() {
+      store.tasks = [
+        for (final t in store.tasks)
+          if (!t.id.startsWith('seed-del-')) t,
+      ];
+      store.deletedKeys.removeAll(['FAIL101', 'WAIT102']);
+    });
+    final remoteDeleted = <String>[];
+    await tester.pumpWidget(MaterialApp(
+      home: MpAutoOfflinePage(
+        runner: () async => const MpRunResult(message: '已查新'),
+        discoverLoader: (_) async => const [],
+        remoteDeleter: (t) async {
+          remoteDeleted.add(t.id);
+          return t.provider == 'pan115' ? true : null;
+        },
+      ),
+    ));
+    await tester.pump(); await tester.pump(const Duration(milliseconds: 100));
+    // 进失败类删一条：确认弹窗→远端一并删→行消失明示。
+    await tester.tap(find.byKey(const ValueKey('mp-cat-失败')));
+    await tester.pump(); await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('失败作'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('mp-delete-seed-del-fail')));
+    await tester.pump(); await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('删除离线任务？'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('mp-delete-confirm')));
+    await tester.pump(); await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('失败作'), findsNothing);
+    expect(remoteDeleted, ['seed-del-fail']);
+    expect(find.textContaining('已删除离线任务 FAIL-101'), findsOneWidget);
+    expect(find.textContaining('115 远端任务一并删除 1 条'), findsOneWidget);
+    expect(store.tasks.any((t) => t.id == 'seed-del-fail'), isFalse);
+    // 等待类清空本类。
+    await tester.tap(find.byKey(const ValueKey('mp-cat-等待')));
+    await tester.pump(); await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('等待作'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('mp-clear-tasks')));
+    await tester.pump(); await tester.pump(const Duration(milliseconds: 100));
+    expect(find.textContaining('清空「等待」任务？'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('mp-delete-confirm')));
+    await tester.pump(); await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('等待作'), findsNothing);
+    expect(store.tasks.any((t) => t.id == 'seed-del-wait'), isFalse);
+  });
+
 }

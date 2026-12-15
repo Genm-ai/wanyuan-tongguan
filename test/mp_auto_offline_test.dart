@@ -15,6 +15,7 @@ void main() {
     String poll = 'done',
     Future<List<MpCandidate>> Function(MpSubscription)? candidatesFn,
     Future<bool> Function(String, String, String)? submitFn,
+    Set<String> deleted = const {},
     void Function(List<MpAutoTask>)? onSave,
     void Function(MpAutoTask)? onIngest,
   }) {
@@ -28,6 +29,7 @@ void main() {
       pollDone: (_) async => poll,
       cleanAds: (_) async => 2,
       ingest: (t) async => onIngest?.call(t),
+      deletedKeys: () => deleted,
     );
   }
 
@@ -377,6 +379,32 @@ void main() {
     gate.complete();
     final r = await run;
     expect(r.submitted, 5);
+  });
+
+  test('删掉的离线任务不被查新云端任务复活', () async {
+    // 用户删了 SONE-351：女优订阅查到、云端任务拉到、
+    // 番号订阅残留，三条路都不许把任务建回来/提交。
+    List<MpAutoTask> saved = [];
+    var checked = 0;
+    final r = await engine(
+      subs: [sub, codeSub],
+      deleted: {'SONE351', 'cloud_9'},
+      candidatesFn: (s) async {
+        checked++;
+        return [cand];
+      },
+      onSave: (t) => saved = t,
+    ).runOnce(extraTasks: const [
+      MpAutoTask(id: 'cloud_9', code: 'XYZ-001', title: '云端作',
+          link: 'magnet:?xt=urn:btih:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC'),
+      MpAutoTask(id: 'cloud_10', code: 'SONE-351', title: '作品甲',
+          link: 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'),
+    ]);
+    expect(r.newTasks, 0);
+    expect(r.submitted, 0);
+    expect(saved, isEmpty);
+    // 番号订阅已删不空查磁力站，只查女优订阅且候选被墓碑拦。
+    expect(checked, 1);
   });
 
   test('等待任务短周期重试间隔', () {
