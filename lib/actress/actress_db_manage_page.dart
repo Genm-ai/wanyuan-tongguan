@@ -1803,7 +1803,7 @@ class _ActressDbManagePageState extends State<ActressDbManagePage> {
             ],
             const SizedBox(height: 2),
             Text(
-              '在线下载官方数据库包，下载完自动导入激活，不用先把文件放进 MYTV/db。',
+              '进演员库会自动加载在线数据库、不用导入；这里可手动立即更新。自己导入的库不会被自动覆盖。',
               style: TextStyle(color: Neon.textDim, fontSize: 12),
             ),
             Row(

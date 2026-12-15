@@ -132,6 +132,7 @@ void main() {
   late Directory tempDir;
 
   setUp(() {
+    ActressDbOnlineAutoLoad.resetForTest();
     SharedPreferences.setMockInitialValues({});
     tempDir = Directory.systemTemp.createTempSync('online_import_test_');
   });
@@ -449,6 +450,114 @@ void main() {
       });
       await pumpPage(tester, loader: () async => fakeEntry());
       expect(find.text('当前导入的就是这一版，不用重复导入'), findsOneWidget);
+    });
+  });
+
+  group('在线数据库自动加载（不用导入）', () {
+    ActressDbSource autoSource({
+      required bool hasLibrary,
+      String version = '',
+    }) {
+      if (hasLibrary) {
+        File('${tempDir.path}/imported.db').writeAsStringSync('IMPDB');
+        SharedPreferences.setMockInitialValues({
+          actressDbActivationPrefsKey: jsonEncode({
+            'origin': 'import',
+            'libraryVersion': version,
+            'formatVersion': '1',
+            'coreVersion': '2026.12.15',
+            'activatedAtMs': 1,
+          }),
+        });
+      }
+      return ActressDbSource(
+        externalPath: () async => '',
+        importedPath: () async => '${tempDir.path}/imported.db',
+        worksCounter: (_) async => 42,
+      );
+    }
+
+    ActressDbOnlineEntry autoEntry(String version) => ActressDbOnlineEntry(
+      name: '官方数据库包',
+      version: version,
+      url: Uri.parse('https://example.invalid/packages/actress_db.exe'),
+      sha256: 'bbcc',
+      size: 100,
+    );
+
+    test('没库 → 自动下载激活（loaded）', () async {
+      var started = 0;
+      final result = await ActressDbOnlineAutoLoad.ensure(
+        source: autoSource(hasLibrary: false),
+        entryLoader: () async => autoEntry('20261215slim3lyt3suren'),
+        starter: (entry) async {
+          started++;
+          return (started: true, ok: true, error: null);
+        },
+      );
+      expect(result.outcome, ActressDbOnlineAutoOutcome.loaded);
+      expect(started, 1);
+    });
+
+    test('自导入库 → 不自动覆盖、不打仓库', () async {
+      var loaded = 0;
+      final result = await ActressDbOnlineAutoLoad.ensure(
+        source: autoSource(hasLibrary: true, version: '20261213custom'),
+        entryLoader: () async {
+          loaded++;
+          return autoEntry('20261215slim3lyt3suren');
+        },
+        starter: (entry) async => (started: true, ok: true, error: null),
+      );
+      expect(result.outcome, ActressDbOnlineAutoOutcome.customKept);
+      expect(loaded, 0);
+    });
+
+    test('在线旧版 → 自动更新；同版/仓库更旧 → 不下不降级', () async {
+      var started = 0;
+      Future<({bool started, bool ok, String? error})> starter(
+        ActressDbOnlineEntry entry,
+      ) async {
+        started++;
+        return (started: true, ok: true, error: null);
+      }
+
+      final updated = await ActressDbOnlineAutoLoad.ensure(
+        source: autoSource(hasLibrary: true, version: '20261214slim3lyt2suren'),
+        entryLoader: () async => autoEntry('20261215slim3lyt3suren'),
+        starter: starter,
+      );
+      expect(updated.outcome, ActressDbOnlineAutoOutcome.updated);
+      expect(started, 1);
+
+      ActressDbOnlineAutoLoad.resetForTest();
+      final same = await ActressDbOnlineAutoLoad.ensure(
+        source: autoSource(hasLibrary: true, version: '20261215slim3lyt3suren'),
+        entryLoader: () async => autoEntry('20261215slim3lyt3suren'),
+        starter: starter,
+      );
+      expect(same.outcome, ActressDbOnlineAutoOutcome.alreadyCurrent);
+      expect(started, 1);
+
+      ActressDbOnlineAutoLoad.resetForTest();
+      final older = await ActressDbOnlineAutoLoad.ensure(
+        source: autoSource(hasLibrary: true, version: '20261215slim3lyt3suren'),
+        entryLoader: () async => autoEntry('20261214slim3lyt2suren'),
+        starter: starter,
+      );
+      expect(older.outcome, ActressDbOnlineAutoOutcome.alreadyCurrent);
+      expect(started, 1);
+    });
+
+    test('下载失败 → failed 带中文原因', () async {
+      final result = await ActressDbOnlineAutoLoad.ensure(
+        source: autoSource(hasLibrary: false),
+        entryLoader: () async => autoEntry('20261215slim3lyt3suren'),
+        starter: (entry) async =>
+            (started: true, ok: false, error: '数据库包没下完整，现有数据库没变'),
+      );
+      expect(result.outcome, ActressDbOnlineAutoOutcome.failed);
+      expect(result.message, contains('没下完整'));
     });
   });
 }

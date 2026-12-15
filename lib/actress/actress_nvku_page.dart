@@ -13,7 +13,9 @@ import 'actress_av_style.dart';
 import 'actress_avatar.dart';
 import 'actress_database.dart';
 import 'actress_db_manage_page.dart';
+import 'actress_db_market.dart';
 import 'actress_db_source.dart';
+import 'import_job_service.dart';
 import 'actress_film_library.dart';
 import 'actress_list_page.dart';
 import 'actress_local_db_page.dart';
@@ -111,6 +113,7 @@ class ActressNvkuPage extends StatefulWidget {
     this.localLibrary,
     this.initialQuery = '',
     this.mountedWorksLoader,
+    this.onlineDbAutoLoader,
   });
 
   final AppRepository repository;
@@ -144,6 +147,13 @@ class ActressNvkuPage extends StatefulWidget {
   final Future<List<({MountedLibraryEntry entry, MountedLibraryItem item})>>
   Function({MissavCategory? missavCategory, String query})?
   mountedWorksLoader;
+
+  /// 在线数据库自动加载（2026-12-15 用户令：不用导入）：
+  /// 测试注入假件；生产不传走 [ActressDbOnlineAutoLoad.ensure]，
+  /// 且只在生产形态（没注入 database/localLibrary/filmService）
+  /// 时自动跑，单测注入假库时不碰真网。
+  final Future<ActressDbOnlineAutoResult> Function({bool force})?
+  onlineDbAutoLoader;
 
   @override
   State<ActressNvkuPage> createState() => _ActressNvkuPageState();
@@ -179,6 +189,12 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
   /// 建重读（见 _actressTab 的 key 与 _openDbManagePage）。
   var _dbEpoch = 0;
   var _query = '';
+
+  /// 在线数据库自动加载状态条：加载中/失败才摆，成功短暂
+  /// 提示后收起；已是最新版/自导入库不摆（无感）。
+  var _onlineDbAutoRunning = false;
+  String? _onlineDbAutoMessage;
+  var _onlineDbAutoFailed = false;
 
   var _category = 'missav:release';
   var _works = <Drama>[];
@@ -402,6 +418,124 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
       );
     }
     unawaited(_boot());
+    // 在线数据库自动加载（2026-12-15 用户令：不用导入）：
+    // 进演员库就查——没库自动下载激活、在线版有新版自动
+    // 更新、自导入库不覆盖。激活后 revision 监听自动刷新
+    // 本页（_onLibrarySourceChanged），不用手动重进。
+    final productionShape =
+        widget.database == null &&
+        widget.localLibrary == null &&
+        widget.filmService == null;
+    if (widget.onlineDbAutoLoader != null || productionShape) {
+      unawaited(_ensureOnlineDb());
+    }
+  }
+
+  Future<void> _ensureOnlineDb({bool force = false}) async {
+    if (_onlineDbAutoRunning) return;
+    setState(() {
+      _onlineDbAutoRunning = true;
+      _onlineDbAutoFailed = false;
+      _onlineDbAutoMessage = '正在加载在线数据库，不用导入…';
+    });
+    final loader =
+        widget.onlineDbAutoLoader ??
+        ({bool force = false}) => ActressDbOnlineAutoLoad.ensure(force: force);
+    final result = await loader(force: force);
+    if (!mounted) return;
+    switch (result.outcome) {
+      case ActressDbOnlineAutoOutcome.alreadyCurrent:
+      case ActressDbOnlineAutoOutcome.customKept:
+        setState(() {
+          _onlineDbAutoRunning = false;
+          _onlineDbAutoMessage = null;
+        });
+      case ActressDbOnlineAutoOutcome.loaded:
+      case ActressDbOnlineAutoOutcome.updated:
+        setState(() {
+          _onlineDbAutoRunning = false;
+          _onlineDbAutoMessage = result.message;
+        });
+        Timer(const Duration(seconds: 4), () {
+          if (mounted && !_onlineDbAutoRunning) {
+            setState(() => _onlineDbAutoMessage = null);
+          }
+        });
+      case ActressDbOnlineAutoOutcome.unavailable:
+      case ActressDbOnlineAutoOutcome.blocked:
+      case ActressDbOnlineAutoOutcome.failed:
+      case ActressDbOnlineAutoOutcome.busy:
+        setState(() {
+          _onlineDbAutoRunning = false;
+          _onlineDbAutoFailed =
+              result.outcome != ActressDbOnlineAutoOutcome.busy;
+          _onlineDbAutoMessage = result.message;
+        });
+    }
+  }
+
+  /// 在线数据库自动加载状态条（顶栏下）：进度走导入任务机
+  /// 的实时状态，失败带重试（force 跳过节流）。
+  Widget _onlineDbAutoStrip() {
+    final message = _onlineDbAutoMessage;
+    if (message == null) return const SizedBox.shrink();
+    return Container(
+      key: const ValueKey('nvku-online-db-auto'),
+      margin: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+      padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+      decoration: BoxDecoration(
+        color: AvStyle.fieldFill,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            _onlineDbAutoFailed
+                ? Icons.cloud_off_rounded
+                : Icons.cloud_download_rounded,
+            size: 16,
+            color: AvStyle.accent,
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  message,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12, color: AvStyle.text),
+                ),
+                if (_onlineDbAutoRunning)
+                  ValueListenableBuilder<ImportJobState>(
+                    valueListenable: ImportJobService.instance.state,
+                    builder: (context, job, _) {
+                      final progress = job.progress;
+                      if (!job.running || progress == null) {
+                        return const SizedBox.shrink();
+                      }
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: LinearProgressIndicator(
+                          value: progress.fraction.clamp(0, 1).toDouble(),
+                          minHeight: 3,
+                        ),
+                      );
+                    },
+                  ),
+              ],
+            ),
+          ),
+          if (_onlineDbAutoFailed)
+            TextButton(
+              key: const ValueKey('nvku-online-db-retry'),
+              onPressed: () => unawaited(_ensureOnlineDb(force: true)),
+              child: const Text('重试', style: TextStyle(fontSize: 12)),
+            ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -1526,6 +1660,7 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
           child: Column(
             children: [
               _topBar(),
+              _onlineDbAutoStrip(),
               // 入口行提升到页面级常驻（2026-11-29 用户令删底部
               // 导航后，这里是唯一的页签切换入口）：它原来埋在
               // 首页列表内部，切到女优页就看不见，先对齐

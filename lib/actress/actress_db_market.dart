@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
@@ -73,6 +74,239 @@ class ActressDbOnlineEntry {
 
 /// 下载字节流提供者（测试注入假流；生产走 HTTP 流式下载）。
 typedef DbPackageChunkFetcher = Stream<List<int>> Function(Uri uri);
+
+/// 在线数据库自动加载结果（2026-12-15 用户令：演员库加载
+/// 在线数据库、不用导入）。
+enum ActressDbOnlineAutoOutcome {
+  /// 当前已是在线最新版。
+  alreadyCurrent,
+
+  /// 当前是用户自己导入的库：不自动覆盖。
+  customKept,
+
+  /// 没库 → 已自动下载激活。
+  loaded,
+
+  /// 在线版库有新版 → 已自动更新。
+  updated,
+
+  /// 仓库里没有数据库包。
+  unavailable,
+
+  /// 版本/鉴权门挡住。
+  blocked,
+
+  /// 下载/激活失败，现有库没变。
+  failed,
+
+  /// 已有导入任务在跑，本轮不重复发起。
+  busy,
+}
+
+class ActressDbOnlineAutoResult {
+  const ActressDbOnlineAutoResult(
+    this.outcome, {
+    this.message = '',
+    this.version = '',
+  });
+
+  final ActressDbOnlineAutoOutcome outcome;
+  final String message;
+  final String version;
+
+  bool get changed =>
+      outcome == ActressDbOnlineAutoOutcome.loaded ||
+      outcome == ActressDbOnlineAutoOutcome.updated;
+}
+
+/// 自动加载发起口（测试注入；生产走 [ActressDbMarketImport.start]，
+/// 它在任务落终局后才返回，这里把终局一并带回）。
+typedef ActressDbOnlineAutoStarter =
+    Future<({bool started, bool ok, String? error})> Function(
+      ActressDbOnlineEntry entry,
+    );
+
+/// 演员库在线数据库自动加载：进演员库即调 [ensure]——
+/// 没可用库就自动下载官方在线包并激活，用户不用去数据库
+/// 管理点导入；当前库本就是在线版（版号带 slim3）且仓库
+/// 有更新版时自动更新；用户自己导入的库永不自动覆盖（想
+/// 换在线版仍可去管理页点在线导入）。下载/校验/激活全走
+/// 既有在线导入链（同一任务机、同一导入槽、失败不伤现库），
+/// 本类只做「要不要下」的判定与单飞/节流。
+class ActressDbOnlineAutoLoad {
+  ActressDbOnlineAutoLoad._();
+
+  static Future<ActressDbOnlineAutoResult>? _inFlight;
+  static DateTime? _lastCheckedAt;
+  static String _lastCheckedVersion = '';
+  static DateTime? _lastFailedAt;
+
+  /// 在线版判定：官方瘦身库版号恒带 slim3（如
+  /// 20261215slim3lyt3suren）。
+  static bool isOnlineManagedVersion(String version) =>
+      version.contains('slim3');
+
+  /// 仓库版是否比当前新：版号以日期打头，整串比较即可；
+  /// 只认严格更新，缓存回旧索引时不降级。
+  static bool isNewerVersion(String online, String current) =>
+      online.isNotEmpty && online.compareTo(current) > 0;
+
+  /// 测试清节流/单飞状态。
+  @visibleForTesting
+  static void resetForTest() {
+    _inFlight = null;
+    _lastCheckedAt = null;
+    _lastCheckedVersion = '';
+    _lastFailedAt = null;
+  }
+
+  static Future<ActressDbOnlineAutoResult> ensure({
+    bool force = false,
+    ActressDbSource? source,
+    Future<ActressDbOnlineEntry?> Function()? entryLoader,
+    ActressDbOnlineAutoStarter? starter,
+    DateTime Function()? now,
+  }) {
+    final running = _inFlight;
+    if (running != null) return running;
+    final future = _ensure(
+      force: force,
+      source: source ?? ActressDbSource.instance,
+      entryLoader: entryLoader ?? ActressDbMarketImport.loadOnlineEntry,
+      starter: starter ?? _defaultStarter,
+      now: now ?? DateTime.now,
+    );
+    _inFlight = future;
+    return future.whenComplete(() {
+      if (identical(_inFlight, future)) _inFlight = null;
+    });
+  }
+
+  static Future<({bool started, bool ok, String? error})> _defaultStarter(
+    ActressDbOnlineEntry entry,
+  ) async {
+    final service = ImportJobService.instance;
+    if (service.isRunning) return (started: false, ok: false, error: null);
+    service.clearCancel();
+    final started = await ActressDbMarketImport.start(entry: entry);
+    if (!started) return (started: false, ok: false, error: null);
+    final state = service.state.value;
+    return (
+      started: true,
+      ok: state.phase == ImportJobPhase.succeeded,
+      error: state.error,
+    );
+  }
+
+  static Future<ActressDbOnlineAutoResult> _ensure({
+    required bool force,
+    required ActressDbSource source,
+    required Future<ActressDbOnlineEntry?> Function() entryLoader,
+    required ActressDbOnlineAutoStarter starter,
+    required DateTime Function() now,
+  }) async {
+    final status = await source.status();
+    final currentVersion = status.activation?.libraryVersion ?? '';
+    final hasLibrary = status.hasUsableLibrary;
+    if (hasLibrary && !isOnlineManagedVersion(currentVersion)) {
+      return ActressDbOnlineAutoResult(
+        ActressDbOnlineAutoOutcome.customKept,
+        version: currentVersion,
+      );
+    }
+    final at = now();
+    if (!force && hasLibrary) {
+      // 已是在线版：6 小时内查过且版号没变，不再打仓库索引。
+      final last = _lastCheckedAt;
+      if (last != null &&
+          _lastCheckedVersion == currentVersion &&
+          at.difference(last) < const Duration(hours: 6)) {
+        return ActressDbOnlineAutoResult(
+          ActressDbOnlineAutoOutcome.alreadyCurrent,
+          version: currentVersion,
+        );
+      }
+    }
+    if (!force && !hasLibrary) {
+      // 没库且刚失败过：2 分钟内不重试，免得进出页面反复下。
+      final failed = _lastFailedAt;
+      if (failed != null &&
+          at.difference(failed) < const Duration(minutes: 2)) {
+        return const ActressDbOnlineAutoResult(
+          ActressDbOnlineAutoOutcome.failed,
+          message: '在线数据库刚加载失败，稍后进演员库会自动重试',
+        );
+      }
+    }
+    final ActressDbOnlineEntry? entry;
+    try {
+      entry = await entryLoader();
+    } on StateError catch (e) {
+      return ActressDbOnlineAutoResult(
+        ActressDbOnlineAutoOutcome.blocked,
+        message: e.message,
+      );
+    } catch (_) {
+      _lastFailedAt = at;
+      return const ActressDbOnlineAutoResult(
+        ActressDbOnlineAutoOutcome.failed,
+        message: '在线数据库信息没读到，检查网络后进演员库会自动重试',
+      );
+    }
+    if (entry == null) {
+      return const ActressDbOnlineAutoResult(
+        ActressDbOnlineAutoOutcome.unavailable,
+        message: '仓库里暂时没有在线数据库包',
+      );
+    }
+    if (hasLibrary && !isNewerVersion(entry.version, currentVersion)) {
+      _lastCheckedAt = at;
+      _lastCheckedVersion = currentVersion;
+      return ActressDbOnlineAutoResult(
+        ActressDbOnlineAutoOutcome.alreadyCurrent,
+        version: currentVersion,
+      );
+    }
+    final ({bool started, bool ok, String? error}) outcome;
+    try {
+      outcome = await starter(entry);
+    } on StateError catch (e) {
+      return ActressDbOnlineAutoResult(
+        ActressDbOnlineAutoOutcome.blocked,
+        message: e.message,
+      );
+    } catch (_) {
+      _lastFailedAt = at;
+      return const ActressDbOnlineAutoResult(
+        ActressDbOnlineAutoOutcome.failed,
+        message: '在线数据库加载失败，现有数据库没变',
+      );
+    }
+    if (!outcome.started) {
+      return const ActressDbOnlineAutoResult(
+        ActressDbOnlineAutoOutcome.busy,
+        message: '已有导入正在进行，导完演员库自动可用',
+      );
+    }
+    if (!outcome.ok) {
+      _lastFailedAt = at;
+      return ActressDbOnlineAutoResult(
+        ActressDbOnlineAutoOutcome.failed,
+        message: outcome.error ?? '在线数据库加载失败，现有数据库没变',
+      );
+    }
+    _lastCheckedAt = at;
+    _lastCheckedVersion = entry.version;
+    _lastFailedAt = null;
+    return ActressDbOnlineAutoResult(
+      hasLibrary
+          ? ActressDbOnlineAutoOutcome.updated
+          : ActressDbOnlineAutoOutcome.loaded,
+      message: hasLibrary ? '在线数据库已更新到 ${entry.version}' : '在线数据库已加载',
+      version: entry.version,
+    );
+  }
+}
 
 class _DbJobCancelled implements Exception {
   const _DbJobCancelled();

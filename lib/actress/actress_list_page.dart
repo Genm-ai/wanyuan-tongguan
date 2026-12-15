@@ -2045,7 +2045,7 @@ class _ActressListPageState extends State<ActressListPage> {
           const SizedBox(width: 6),
           Expanded(
             child: Text(
-              '还没有导入数据库，先显示 JavDB 名单',
+              '在线数据库自动加载中，先显示 JavDB 名单',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
