@@ -151,17 +151,38 @@ void main() {
     expect(ingested?.code, 'SONE-351');
   });
 
-  test('离线失败自动重试后落失败', () async {
+  test('离线失败试完磁力等新磁力不落失败', () async {
+    // 多磁力切换直到入库：订阅任务没有重试上限终局，
+    // 池里全试完留等待等新磁力出现自动再试。
     List<MpAutoTask> saved = [];
     await engine(
       poll: 'failed',
       tasks: const [
         MpAutoTask(id: 'x', code: 'A-1', title: 't', retries: 3,
+            link: 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+            status: MpTaskStatus.offlining),
+      ],
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(saved.single.status, MpTaskStatus.waiting);
+    expect(saved.single.link, isEmpty);
+    expect(saved.single.message, contains('等新磁力'));
+    expect(saved.single.triedLinks.length, 1);
+  });
+
+  test('云端单链任务试完落失败', () async {
+    List<MpAutoTask> saved = [];
+    await engine(
+      poll: 'failed:磁力无资源',
+      tasks: const [
+        MpAutoTask(id: 'x', code: 'A-1', title: 't', source: 'bot',
+            link: 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
             status: MpTaskStatus.offlining),
       ],
       onSave: (t) => saved = t,
     ).runOnce();
     expect(saved.single.status, MpTaskStatus.failed);
+    expect(saved.single.message, contains('磁力无资源'));
   });
 
   test('已有磁力等待任务先提交不被慢查新堵住且增量落盘', () async {
@@ -325,20 +346,29 @@ void main() {
     expect(saved.single.failedLink, oldLink);
   });
 
-  test('离线失败没订阅的任务本轮立即重交不等定时', () async {
+  test('离线失败换池里下一条磁力本轮立即提交', () async {
+    const a = 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    const b = 'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+    final submittedLinks = <String>[];
     List<MpAutoTask> saved = [];
     final r = await engine(
       poll: 'failed',
       tasks: const [
-        MpAutoTask(id: 'x', code: 'A-1', title: 't',
-            link: 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+        MpAutoTask(id: 'x', code: 'A-1', title: 't', link: a,
+            candidateLinks: [a, b],
             status: MpTaskStatus.offlining),
       ],
+      submitFn: (_, link, _) async {
+        submittedLinks.add(link);
+        return true;
+      },
       onSave: (t) => saved = t,
     ).runOnce();
     expect(r.submitted, 1);
+    expect(submittedLinks, [b]);
     expect(saved.single.status, MpTaskStatus.offlining);
     expect(saved.single.retries, 1);
+    expect(saved.single.triedLinks.length, 1);
   });
 
   test('提交失败一轮只交一次重试不烧两格', () async {
@@ -481,7 +511,7 @@ void main() {
     expect(saved.single.message, contains('已在115离线任务中'));
   });
 
-  test('提交失败真因上屏覆盖旧文案耗尽落失败', () async {
+  test('提交失败真因上屏试完等新磁力不落失败', () async {
     List<MpAutoTask> saved = [];
     await engine(
       submitOk: false,
@@ -492,9 +522,12 @@ void main() {
       ],
       onSave: (t) => saved = t,
     ).runOnce();
-    expect(saved.single.status, MpTaskStatus.failed);
+    expect(saved.single.status, MpTaskStatus.waiting);
+    expect(saved.single.link, isEmpty);
     expect(saved.single.message, contains('接口未给原因'));
+    expect(saved.single.message, contains('等新磁力'));
     expect(saved.single.message, isNot(contains('等待提交')));
+    expect(saved.single.triedLinks.length, 1);
   });
 
   test('轮询失败带服务端原因上屏', () async {
@@ -507,8 +540,9 @@ void main() {
       ],
       onSave: (t) => saved = t,
     ).runOnce();
-    expect(saved.single.status, MpTaskStatus.failed);
+    expect(saved.single.status, MpTaskStatus.waiting);
     expect(saved.single.message, contains('磁力无资源'));
+    expect(saved.single.message, contains('等新磁力'));
   });
 
   test('手动重试有订阅的失败任务换磁力不原链重交', () async {
@@ -520,12 +554,116 @@ void main() {
       MpAutoTask(id: 'x', code: 'SONE-351', title: 't', retries: 3,
           status: MpTaskStatus.failed,
           link: 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+          candidateLinks: [
+            'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+            'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+          ],
           message: '提交失败'),
     ];
     await store.retryTask('x');
     expect(store.tasks.single.status, MpTaskStatus.waiting);
-    expect(store.tasks.single.link, isEmpty);
+    // 池里有未试过的直接换上，不等查新。
+    expect(store.tasks.single.link, contains('BBBB'));
     expect(store.tasks.single.failedLink, contains('AAAA'));
     expect(store.tasks.single.message, contains('换一条磁力'));
+  });
+
+  test('提交被拒逐条换磁力直到交成入库', () async {
+    const a = 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    const b = 'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+    const c = 'magnet:?xt=urn:btih:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC';
+    final submittedLinks = <String>[];
+    List<MpAutoTask> saved = [];
+    final r = await engine(
+      tasks: const [
+        MpAutoTask(id: 'x', code: 'SONE-351', title: 't', link: a,
+            candidateLinks: [a, b, c]),
+      ],
+      submitFn: (_, link, _) async {
+        submittedLinks.add(link);
+        if (link == c) return true;
+        throw CloudDriveException('磁力无效');
+      },
+      onSave: (t) => saved = t,
+    ).runOnce();
+    // 同一轮里 A、B 被拒逐条换，C 交成并轮询入库。
+    expect(submittedLinks, [a, b, c]);
+    expect(r.submitted, 1);
+    expect(saved.single.status, MpTaskStatus.ingested);
+    expect(saved.single.retries, 2);
+    expect(saved.single.triedLinks.length, 2);
+  });
+
+  test('磁力全试完等新磁力出现自动再试不重交试过的', () async {
+    const a = 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    const b = 'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+    List<MpAutoTask> saved = [];
+    // 第一轮只有 A 且提交被拒：留等待等新磁力，不落失败。
+    await engine(
+      subs: [codeSub],
+      cands: const [(code: 'SONE-351', title: '作品甲', actress: '',
+          cover: 'c.jpg', links: [a])],
+      submitFn: (_, _, _) async =>
+          throw CloudDriveException('磁力无效'),
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(saved.single.status, MpTaskStatus.waiting);
+    expect(saved.single.link, isEmpty);
+    expect(saved.single.message, contains('等新磁力'));
+    // 第二轮磁力站出新磁力 B（A 还在列表里）：只交 B。
+    final submittedLinks = <String>[];
+    final r = await engine(
+      subs: [codeSub], tasks: saved,
+      cands: const [(code: 'SONE-351', title: '作品甲', actress: '',
+          cover: 'c.jpg', links: [a, b])],
+      submitFn: (_, link, _) async {
+        submittedLinks.add(link);
+        return true;
+      },
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(submittedLinks, [b]);
+    expect(r.submitted, 1);
+    expect(saved.single.candidateLinks.length, 2);
+  });
+
+  test('旧版失败任务查到新磁力自动复活换磁力', () async {
+    const a = 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    const b = 'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+    final submittedLinks = <String>[];
+    List<MpAutoTask> saved = [];
+    await engine(
+      subs: [codeSub],
+      tasks: const [
+        MpAutoTask(id: 'x', code: 'SONE-351', title: 't', link: a,
+            failedLink: a, retries: 3, status: MpTaskStatus.failed,
+            message: '提交失败'),
+      ],
+      cands: const [(code: 'SONE-351', title: '作品甲', actress: '',
+          cover: 'c.jpg', links: [a, b])],
+      submitFn: (_, link, _) async {
+        submittedLinks.add(link);
+        return true;
+      },
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(submittedLinks, [b]);
+    expect(saved.single.status, isNot(MpTaskStatus.failed));
+  });
+
+  test('候选池与已试记录账本往返', () {
+    const t = MpAutoTask(
+      id: 'x', code: 'SONE-351', title: 't',
+      candidateLinks: [
+        'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+        'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+      ],
+      triedLinks: ['bt:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'],
+    );
+    final back = MpAutoTask.fromJson(t.toJson());
+    expect(back.candidateLinks.length, 2);
+    expect(back.triedLinks.length, 1);
+    expect(back.untriedCount, 1);
+    expect(back.nextUntriedLink(), contains('BBBB'));
   });
 }

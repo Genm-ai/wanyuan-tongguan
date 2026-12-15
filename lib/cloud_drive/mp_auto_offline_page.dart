@@ -805,6 +805,7 @@ class _MpDiscoverDetailPageState extends State<MpDiscoverDetailPage> {
     final ok = await _store.subscribeCodeWithMagnet(
       item.code, title: item.title, movieId: item.movieId,
       cover: item.cover, link: best?.url ?? '',
+      links: [for (final e in _magnets ?? const <MpMagnetEntry>[]) e.url],
     );
     if (!ok) {
       if (!mounted) return;

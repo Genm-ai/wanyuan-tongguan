@@ -119,6 +119,8 @@ class MpAutoTask {
     this.updatedMs = 0,
     this.adCleaned = 0,
     this.failedLink = '',
+    this.candidateLinks = const [],
+    this.triedLinks = const [],
   });
   final String id;
   final String code;
@@ -139,10 +141,41 @@ class MpAutoTask {
   /// 不拿死磁力反复交（2026-12-15 用户截图等待 29 条全是
   /// 「离线失败，自动重试」）。
   final String failedLink;
+
+  /// 该番号已知的全部候选链接（多磁力池，2026-12-15 用户
+  /// 令：一个番号多磁力自动切换离线直到成功入库）：查新/
+  /// 详情取到的磁力全存进任务，当前这条提交被拒或离线
+  /// 失败就从池里换下一条，不必等下一轮查新、也不只记
+  /// 一条死链来回乒乓重交。
+  final List<String> candidateLinks;
+
+  /// 已试过且失败的链接指纹（offlineLinkFingerprint）：
+  /// 换磁力时全部避开，试过的永不重交；池里全试完就等
+  /// 新磁力出现再试，不落失败终局（订阅任务）。
+  final List<String> triedLinks;
   String get codeKey => canonicalAvCodeKey(code);
+
+  /// 已试失败指纹全集（旧账本只有 failedLink 的一并认）。
+  Set<String> get triedFingerprints => {
+        ...triedLinks,
+        if (failedLink.isNotEmpty) offlineLinkFingerprint(failedLink),
+      };
+
+  /// 池里还没试过的候选条数。
+  int get untriedCount => candidateLinks
+      .where((l) => !triedFingerprints.contains(offlineLinkFingerprint(l)))
+      .length;
+
+  /// 池里下一条没试过的优选链接，没有回 null。
+  String? nextUntriedLink() => pickBestOfflineLink([
+        for (final l in candidateLinks)
+          if (!triedFingerprints.contains(offlineLinkFingerprint(l)))
+            (name: title, url: l),
+      ])?.url;
   MpAutoTask copyWith({
     String? link, String? provider, MpTaskStatus? status, String? message,
     int? retries, int? updatedMs, int? adCleaned, String? failedLink,
+    List<String>? candidateLinks, List<String>? triedLinks,
   }) => MpAutoTask(
     id: id, code: code, title: title, actress: actress, cover: cover,
     link: link ?? this.link, provider: provider ?? this.provider,
@@ -151,6 +184,8 @@ class MpAutoTask {
     updatedMs: updatedMs ?? this.updatedMs,
     adCleaned: adCleaned ?? this.adCleaned,
     failedLink: failedLink ?? this.failedLink,
+    candidateLinks: candidateLinks ?? this.candidateLinks,
+    triedLinks: triedLinks ?? this.triedLinks,
   );
   Map<String, dynamic> toJson() => {
     'id': id, 'code': code, 'title': title, 'actress': actress,
@@ -158,6 +193,7 @@ class MpAutoTask {
     'status': status.name, 'message': message, 'retries': retries,
     'source': source, 'cloudId': cloudId, 'updatedMs': updatedMs,
     'adCleaned': adCleaned, 'failedLink': failedLink,
+    'candidateLinks': candidateLinks, 'triedLinks': triedLinks,
   };
   factory MpAutoTask.fromJson(Map<String, dynamic> j) => MpAutoTask(
     id: '${j['id'] ?? ''}', code: '${j['code'] ?? ''}',
@@ -173,6 +209,12 @@ class MpAutoTask {
     updatedMs: (j['updatedMs'] as num?)?.toInt() ?? 0,
     adCleaned: (j['adCleaned'] as num?)?.toInt() ?? 0,
     failedLink: '${j['failedLink'] ?? ''}',
+    candidateLinks: [
+      for (final e in (j['candidateLinks'] as List? ?? const [])) '$e',
+    ],
+    triedLinks: [
+      for (final e in (j['triedLinks'] as List? ?? const [])) '$e',
+    ],
   );
 }
 
@@ -239,6 +281,23 @@ bool mpSubmitFailureIsDuplicate(String message) {
     '已存在', '重复', '已添加', '已经添加', '已在离线',
     'already', 'duplicate',
   ].any(m.contains);
+}
+
+/// 合并候选链接进磁力池：按指纹去重（同一磁力换写法只
+/// 留一条）、迅雷链先解码、上限 60 条防账本膨胀。
+List<String> mpMergeCandidateLinks(
+  List<String> existing, Iterable<String> incoming,
+) {
+  final seen = <String>{};
+  final out = <String>[];
+  for (final raw in [...existing, ...incoming]) {
+    final url = mpDecodeThunder(raw).trim();
+    if (url.isEmpty) continue;
+    if (!seen.add(offlineLinkFingerprint(url))) continue;
+    out.add(url);
+    if (out.length >= 60) break;
+  }
+  return out;
 }
 
 class MpRunResult {
@@ -332,6 +391,10 @@ class MpAutoOfflineEngine {
 
   /// 离线额度上限（用户口径 1500）：累计提交达上限不再交新。
   final int quotaCap;
+
+  /// 旧重试上限（保留参数兼容）：2026-12-15 用户令多磁力
+  /// 自动切换直到成功入库后不再作终局上限——换磁力次数
+  /// 由候选池条数决定，池里全试完等新磁力，不落失败。
   final int maxRetries;
   final DateTime Function() _now;
 
@@ -359,103 +422,184 @@ class MpAutoOfflineEngine {
     // 看得到、进程被杀不丢。
     Future<void> persist() => saveState(subs, tasks, submittedTotal);
 
-    // 本轮已交过的任务不再重复交：一轮里 submitWaiting 会
-    // 被叫多次（先交存量、轮询失败重交、查新分批交），旧
-    // 口径同一任务一轮能交两次、重试次数一轮烧两格。
+    // 本轮已交过的链接指纹不再重复交：一轮里 submitWaiting
+    // 会被叫多次（先交存量、轮询失败换磁力、查新分批交），
+    // 同一条磁力一轮只交一次；换到的新磁力同轮可立即交。
     final attemptedThisRun = <String>{};
+
+    // 任务有没有后续磁力来源（番号订阅/订阅建的任务）：
+    // 有来源的池里磁力全试完也不落失败，等新磁力出现自动
+    // 再试；云端单链任务无处换链，试完才落失败。
+    bool hasMagnetSource(MpAutoTask t) =>
+        t.source == 'subscribe' ||
+        subs.any((sub) =>
+            sub.enabled && sub.kind == MpSubKind.code &&
+            canonicalAvCodeKey(sub.code) == t.codeKey);
+
+    // 把当前链记进已试集（失败换磁力共用）。
+    MpAutoTask markTried(MpAutoTask t) => t.link.isEmpty
+        ? t
+        : t.copyWith(
+            failedLink: t.link,
+            triedLinks: {
+              ...t.triedFingerprints,
+              offlineLinkFingerprint(t.link),
+            }.toList(),
+          );
     // 撞上名额/限流墙后本轮不再提交：submitWaiting 一轮
     // 被叫多次，只 break 当前一趟，后面几趟还会拿其余
     // 任务继续撞墙。
     var submitWallHit = false;
 
     // 提交等待任务（额度内、顺序交不并行轰）。已有磁力的
-    // 等待任务先交，不许被订阅查新堵在后面。
+    // 等待任务先交，不许被订阅查新堵在后面。一条磁力提交
+    // 被拒（非瞬时）立即记已试、从候选池换下一条同轮再
+    // 交，直到交成或池里没未试过的（2026-12-15 用户令：
+    // 一个番号多磁力自动切换离线直到成功入库）；池空但有
+    // 订阅来源的留等待，本轮查新补新磁力后再交。
     Future<void> submitWaiting() async {
       if (providers.isEmpty || submitWallHit) return;
       for (var i = 0; i < tasks.length; i++) {
         var t = tasks[i];
         if (_isDeleted(t)) continue;
         if (t.status != MpTaskStatus.waiting) continue;
-        if (t.link.isEmpty) continue; // 等磁力，查新补链后再交
-        if (!attemptedThisRun.add(t.id)) continue;
-        if (submittedTotal >= quotaCap) {
-          tasks[i] = t.copyWith(
-            message: '离线额度已达上限 $quotaCap，暂停提交',
-            updatedMs: _now().millisecondsSinceEpoch,
-          );
-          continue;
+        // 当前链不在池里的（旧账本/详情直落）先并进池，
+        // 换磁力时计数与避让才对得上。
+        if (t.link.isNotEmpty) {
+          t = t.copyWith(
+              candidateLinks: mpMergeCandidateLinks(
+                  t.candidateLinks, [t.link]));
+          tasks[i] = t;
         }
-        // 115 优先、失败自动换 PikPak（都登录时），不让一
-        // 家失败把任务卡死在等待。失败原因每轮现取现记、
-        // 覆盖旧文案：旧口径提交回 false 时 message 不动，
-        // 失败列表整排停在「磁力已获取，等待提交离线」，
-        // 真因（额度/并发/登录/死链）全看不到。
-        var provider = providers.first;
-        var ok = false;
-        var lastFailure = '';
-        var duplicateProvider = '';
-        for (final p in providers) {
-          provider = p;
-          final label = p == 'pan115' ? '115' : 'PikPak';
-          try {
-            ok = await submit(p, mpDecodeThunder(t.link), t.title);
-            if (!ok) lastFailure = '$label提交失败，接口未给原因';
-          } catch (e) {
-            ok = false;
-            final raw = MagnetOfflineSubmitter.failureMessageOf(e)
-                .replaceFirst('提交失败：', '');
-            lastFailure = '$label：$raw';
-            if (mpSubmitFailureIsDuplicate(raw)) duplicateProvider = p;
-          }
-          if (ok) break;
+        // 当前链已在已试集（旧账本残留）：先换池里未试过
+        // 的，池空清链等查新，不重交试过的磁力。
+        if (t.link.isNotEmpty &&
+            t.triedFingerprints
+                .contains(offlineLinkFingerprint(t.link))) {
+          t = t.copyWith(
+            link: t.nextUntriedLink() ?? '',
+            message: '已试 ${t.triedFingerprints.length} 条磁力，'
+                '等新磁力出现自动再试',
+            updatedMs: _now().millisecondsSinceEpoch,
+          );
+          tasks[i] = t;
         }
-        if (ok) {
-          submittedTotal++;
-          submitted++;
-          if (markSubmitted != null) {
-            await markSubmitted!(offlineLinkFingerprint(t.link));
+        while (t.link.isNotEmpty) {
+          if (_isDeleted(t)) break;
+          final fp = offlineLinkFingerprint(t.link);
+          if (!attemptedThisRun.add('${t.id}|$fp')) break;
+          if (submittedTotal >= quotaCap) {
+            t = t.copyWith(
+              message: '离线额度已达上限 $quotaCap，暂停提交',
+              updatedMs: _now().millisecondsSinceEpoch,
+            );
+            tasks[i] = t;
+            break;
           }
-          tasks[i] = t.copyWith(
-            provider: provider, status: MpTaskStatus.offlining,
-            message: '已提交${provider == 'pan115' ? '115' : 'PikPak'}离线',
-            updatedMs: _now().millisecondsSinceEpoch,
-          );
-        } else if (duplicateProvider.isNotEmpty) {
-          // 任务已在网盘离线列表：转离线中继续轮询，不算
-          // 新提交、不烧重试。
-          tasks[i] = t.copyWith(
-            provider: duplicateProvider,
-            status: MpTaskStatus.offlining,
-            message: '已在${duplicateProvider == 'pan115' ? '115' : 'PikPak'}'
-                '离线任务中，继续轮询',
-            updatedMs: _now().millisecondsSinceEpoch,
-          );
-        } else if (mpSubmitFailureIsTransient(lastFailure)) {
-          // 名额/额度/限流/登录类瞬时拒绝：留等待、不烧重
-          // 试，本轮也不再拿后面的任务继续撞同一堵墙。
-          tasks[i] = t.copyWith(
-            message: '等待离线名额：$lastFailure，自动再交',
-            updatedMs: _now().millisecondsSinceEpoch,
-          );
-          submitWallHit = true;
+          // 115 优先、失败自动换 PikPak（都登录时），不让一
+          // 家失败把任务卡死在等待。失败原因每轮现取现记、
+          // 覆盖旧文案：旧口径提交回 false 时 message 不动，
+          // 失败列表整排停在「磁力已获取，等待提交离线」，
+          // 真因（额度/并发/登录/死链）全看不到。
+          var provider = providers.first;
+          var ok = false;
+          var lastFailure = '';
+          var duplicateProvider = '';
+          for (final p in providers) {
+            provider = p;
+            final label = p == 'pan115' ? '115' : 'PikPak';
+            try {
+              ok = await submit(p, mpDecodeThunder(t.link), t.title);
+              if (!ok) lastFailure = '$label提交失败，接口未给原因';
+            } catch (e) {
+              ok = false;
+              final raw = MagnetOfflineSubmitter.failureMessageOf(e)
+                  .replaceFirst('提交失败：', '');
+              lastFailure = '$label：$raw';
+              if (mpSubmitFailureIsDuplicate(raw)) duplicateProvider = p;
+            }
+            if (ok) break;
+          }
+          if (ok) {
+            submittedTotal++;
+            submitted++;
+            if (markSubmitted != null) {
+              await markSubmitted!(offlineLinkFingerprint(t.link));
+            }
+            t = t.copyWith(
+              provider: provider, status: MpTaskStatus.offlining,
+              message: '已提交${provider == 'pan115' ? '115' : 'PikPak'}离线'
+                  '${t.triedFingerprints.isEmpty ? '' : '（已换 ${t.triedFingerprints.length} 条磁力）'}',
+              updatedMs: _now().millisecondsSinceEpoch,
+            );
+            tasks[i] = t;
+            await persist();
+            break;
+          }
+          if (duplicateProvider.isNotEmpty) {
+            // 任务已在网盘离线列表：转离线中继续轮询，不算
+            // 新提交、不烧重试。
+            t = t.copyWith(
+              provider: duplicateProvider,
+              status: MpTaskStatus.offlining,
+              message: '已在${duplicateProvider == 'pan115' ? '115' : 'PikPak'}'
+                  '离线任务中，继续轮询',
+              updatedMs: _now().millisecondsSinceEpoch,
+            );
+            tasks[i] = t;
+            await persist();
+            break;
+          }
+          if (mpSubmitFailureIsTransient(lastFailure)) {
+            // 名额/额度/限流/登录类瞬时拒绝：这条磁力没问题，
+            // 不记已试、不换磁力，留等待本轮也不再拿后面的
+            // 任务继续撞同一堵墙。
+            t = t.copyWith(
+              message: '等待离线名额：$lastFailure，自动再交',
+              updatedMs: _now().millisecondsSinceEpoch,
+            );
+            tasks[i] = t;
+            submitWallHit = true;
+            await persist();
+            return;
+          }
+          // 这条磁力被拒：记已试永不重交，换池里下一条同轮
+          // 再交；池里没未试过的，有磁力来源的留等待等查新
+          // 补新磁力（不落失败），单链云端任务才落失败。
+          t = markTried(t).copyWith(retries: t.retries + 1);
+          final next = t.nextUntriedLink();
+          if (next != null) {
+            t = t.copyWith(
+              link: next,
+              message: '提交失败：$lastFailure，自动换磁力再交'
+                  '（已试 ${t.triedFingerprints.length} 条，'
+                  '还剩 ${t.untriedCount} 条候选）',
+              updatedMs: _now().millisecondsSinceEpoch,
+            );
+            tasks[i] = t;
+            await persist();
+            continue;
+          }
+          if (hasMagnetSource(t)) {
+            t = t.copyWith(
+              link: '',
+              message: '提交失败：$lastFailure，已试 '
+                  '${t.triedFingerprints.length} 条磁力，'
+                  '等新磁力出现自动再试',
+              updatedMs: _now().millisecondsSinceEpoch,
+            );
+          } else {
+            t = t.copyWith(
+              status: MpTaskStatus.failed,
+              message: '提交失败：$lastFailure，可手动重试',
+              updatedMs: _now().millisecondsSinceEpoch,
+            );
+            failed++;
+          }
+          tasks[i] = t;
           await persist();
           break;
-        } else if (t.retries < maxRetries) {
-          tasks[i] = t.copyWith(
-            retries: t.retries + 1,
-            message: '提交失败：$lastFailure，'
-                '自动重试 ${t.retries + 1}/$maxRetries',
-            updatedMs: _now().millisecondsSinceEpoch,
-          );
-        } else {
-          tasks[i] = t.copyWith(
-            status: MpTaskStatus.failed,
-            message: '提交失败：$lastFailure，可手动重试换磁力',
-            updatedMs: _now().millisecondsSinceEpoch,
-          );
-          failed++;
         }
-        await persist();
       }
     }
 
@@ -491,27 +635,36 @@ class MpAutoOfflineEngine {
         } else if (poll == 'failed' || poll.startsWith('failed:')) {
           final reason = poll.length > 7 ? poll.substring(7).trim() : '';
           final reasonText = reason.isEmpty ? '' : '（$reason）';
-          if (t.retries < maxRetries) {
-            // 有订阅的番号：失败多半是这条磁力死了，清掉链
-            // 让本轮查新换一条别的磁力再交（failedLink 记
-            // 住死链，补链时避开）；没订阅的任务无处换链，
-            // 保留原链本轮立即重交，不等下一轮定时。
-            final hasSub = subs.any((s) =>
-                s.enabled && s.kind == MpSubKind.code &&
-                canonicalAvCodeKey(s.code) == t.codeKey);
+          // 这条磁力离线失败：记已试永不重交，从候选池换下
+          // 一条（本轮随后的 submitWaiting 立即提交）；池里
+          // 没未试过的，有磁力来源的留等待等新磁力出现自动
+          // 再试直到入库，不落失败终局；单链云端任务才失败。
+          t = markTried(t.copyWith(
+            candidateLinks: t.link.isEmpty
+                ? t.candidateLinks
+                : mpMergeCandidateLinks(t.candidateLinks, [t.link]),
+          )).copyWith(retries: t.retries + 1);
+          final next = t.nextUntriedLink();
+          if (next != null) {
             tasks[i] = t.copyWith(
-              status: MpTaskStatus.waiting, retries: t.retries + 1,
-              link: hasSub ? '' : t.link,
-              failedLink: hasSub ? t.link : t.failedLink,
-              message: hasSub
-                  ? '离线失败$reasonText，自动换磁力重试 ${t.retries + 1}/$maxRetries'
-                  : '离线失败$reasonText，自动重试 ${t.retries + 1}/$maxRetries',
+              status: MpTaskStatus.waiting, link: next,
+              message: '离线失败$reasonText，自动换磁力再交'
+                  '（已试 ${t.triedFingerprints.length} 条，'
+                  '还剩 ${t.untriedCount} 条候选）',
+              updatedMs: _now().millisecondsSinceEpoch,
+            );
+          } else if (hasMagnetSource(t)) {
+            tasks[i] = t.copyWith(
+              status: MpTaskStatus.waiting, link: '',
+              message: '离线失败$reasonText，已试 '
+                  '${t.triedFingerprints.length} 条磁力，'
+                  '等新磁力出现自动再试',
               updatedMs: _now().millisecondsSinceEpoch,
             );
           } else {
             tasks[i] = t.copyWith(
               status: MpTaskStatus.failed,
-              message: '离线失败$reasonText，可手动重试换磁力',
+              message: '离线失败$reasonText，可手动重试',
               updatedMs: _now().millisecondsSinceEpoch,
             );
             failed++;
@@ -544,9 +697,11 @@ class MpAutoOfflineEngine {
       }
       final related = [for (final t in tasks) if (t.codeKey == key) t];
       if (related.isEmpty) return true;
+      // 等磁力（池里全试完/还没出磁力）与旧版落失败的都
+      // 要查：查到新磁力自动换上再试直到入库。
       return related.any((t) =>
           (t.status == MpTaskStatus.waiting && t.link.isEmpty) ||
-          (t.status == MpTaskStatus.failed && t.link.isEmpty));
+          t.status == MpTaskStatus.failed);
     }
 
     final enabledIdx = [
@@ -595,52 +750,79 @@ class MpAutoOfflineEngine {
             continue;
           }
           final links = [
-            for (final l in c.links)
-              (name: c.title, url: mpDecodeThunder(l)),
+            for (final l in c.links) mpDecodeThunder(l),
           ];
           if (knownCodes.contains(key)) {
-            // 等磁力的等待任务（或失败没链的）：这轮查到磁
-            // 力就补链，避开上次离线失败的死链换一条；只有
-            // 死链一条时也补回去交，不让任务永远等磁力。
+            // 已有任务：这轮查到的磁力全并进候选池。等待没
+            // 链/旧版失败的挑一条没试过的换上复活再交；查
+            // 到的全是试过的就不重交，留等待等新磁力出现。
             final ti = tasks.indexWhere((t) =>
                 t.codeKey == key &&
-                t.link.isEmpty &&
                 (t.status == MpTaskStatus.waiting ||
                     t.status == MpTaskStatus.failed));
             if (ti >= 0 && links.isNotEmpty) {
-              final failedFp = tasks[ti].failedLink.isEmpty
-                  ? ''
-                  : offlineLinkFingerprint(tasks[ti].failedLink);
-              final best = pickBestOfflineLink([
-                    for (final l in links)
-                      if (offlineLinkFingerprint(l.url) != failedFp) l,
-                  ]) ??
-                  pickBestOfflineLink(links);
-              if (best != null) {
-                tasks[ti] = tasks[ti].copyWith(
-                  link: best.url, status: MpTaskStatus.waiting,
-                  retries: tasks[ti].status == MpTaskStatus.failed
-                      ? 0
-                      : tasks[ti].retries,
-                  message: '磁力已获取，等待提交离线',
-                  updatedMs: _now().millisecondsSinceEpoch,
-                );
+              var t = tasks[ti].copyWith(
+                candidateLinks: mpMergeCandidateLinks(
+                    tasks[ti].candidateLinks, links),
+              );
+              if (t.link.isEmpty ||
+                  t.status == MpTaskStatus.failed) {
+                final next = t.nextUntriedLink();
+                if (next != null) {
+                  t = t.copyWith(
+                    link: next, status: MpTaskStatus.waiting,
+                    retries: t.status == MpTaskStatus.failed
+                        ? 0
+                        : t.retries,
+                    message: t.triedFingerprints.isEmpty
+                        ? '磁力已获取，等待提交离线'
+                        : '已换新磁力，等待提交离线'
+                            '（已试 ${t.triedFingerprints.length} 条，'
+                            '候选 ${t.untriedCount} 条）',
+                    updatedMs: _now().millisecondsSinceEpoch,
+                  );
+                } else if (hasMagnetSource(t)) {
+                  t = t.copyWith(
+                    link: '', status: MpTaskStatus.waiting,
+                    message: '已试 ${t.triedFingerprints.length} '
+                        '条磁力全失败，等新磁力出现自动再试',
+                    updatedMs: _now().millisecondsSinceEpoch,
+                  );
+                }
               }
+              tasks[ti] = t;
             }
             continue;
           }
-          final best = pickBestOfflineLink(links);
-          if (best != null &&
+          // 新任务带全候选池落账：优选一条先交，失败逐条
+          // 换池里下一条。优选链以前交过（指纹表）就记已
+          // 试换下一条，不因一条交过整部跳过。
+          final pool = mpMergeCandidateLinks(const [], links);
+          var probe = MpAutoTask(
+            id: 'probe', code: c.code,
+            title: c.title.isEmpty ? c.code : c.title,
+            candidateLinks: pool,
+          );
+          var best = probe.nextUntriedLink();
+          while (best != null &&
               wasSubmitted != null &&
-              await wasSubmitted!(offlineLinkFingerprint(best.url))) {
-            knownCodes.add(key);
-            continue;
+              await wasSubmitted!(offlineLinkFingerprint(best))) {
+            probe = probe.copyWith(triedLinks: [
+              ...probe.triedFingerprints,
+              offlineLinkFingerprint(best),
+            ]);
+            best = probe.nextUntriedLink();
           }
           knownCodes.add(key);
+          if (best == null && pool.isNotEmpty) {
+            // 候选全是以前交过的：整部已离线过，不重复建。
+            continue;
+          }
           tasks.insert(0, MpAutoTask(
             id: 'mp_${key}_${_now().millisecondsSinceEpoch}',
             code: c.code, title: c.title.isEmpty ? c.code : c.title,
-            actress: c.actress, cover: c.cover, link: best?.url ?? '',
+            actress: c.actress, cover: c.cover, link: best ?? '',
+            candidateLinks: pool, triedLinks: probe.triedLinks,
             message: best == null ? '磁力站暂无磁力，自动等磁力出现' : '',
             updatedMs: _now().millisecondsSinceEpoch,
           ));
@@ -881,30 +1063,47 @@ class MpAutoOfflineStore extends ChangeNotifier {
   Future<bool> subscribeCodeWithMagnet(
     String code, {
     String title = '', String movieId = '', String cover = '',
-    String link = '',
+    String link = '', List<String> links = const [],
   }) async {
     final ok = await subscribeCode(
         code, title: title, movieId: movieId, cover: cover);
     if (!ok) return false;
-    if (link.isEmpty) return true;
+    // 详情页取到的全部磁力都进候选池（不只优选一条）：
+    // 先交优选，失败自动逐条换池里下一条直到入库。
+    final pool = mpMergeCandidateLinks(
+        const [], [if (link.isNotEmpty) link, ...links]);
+    if (pool.isEmpty) return true;
     final key = canonicalAvCodeKey(code);
     final ti = tasks.indexWhere(
         (t) => t.codeKey == key && t.status == MpTaskStatus.waiting);
     if (ti >= 0) {
-      if (tasks[ti].link.isEmpty) {
-        tasks[ti] = tasks[ti].copyWith(
-          link: link, message: '磁力已获取，等待提交离线',
-          updatedMs: DateTime.now().millisecondsSinceEpoch,
-        );
-        await save();
+      var t = tasks[ti].copyWith(
+        candidateLinks:
+            mpMergeCandidateLinks(tasks[ti].candidateLinks, pool),
+      );
+      if (t.link.isEmpty) {
+        final next = t.nextUntriedLink();
+        if (next != null) {
+          t = t.copyWith(
+            link: next, message: '磁力已获取，等待提交离线',
+            updatedMs: DateTime.now().millisecondsSinceEpoch,
+          );
+        }
       }
+      tasks[ti] = t;
+      await save();
       return true;
     }
     if (tasks.any((t) => t.codeKey == key)) return true;
+    final probe = MpAutoTask(
+      id: 'probe', code: code, title: title.isEmpty ? code : title,
+      candidateLinks: pool,
+    );
     tasks.insert(0, MpAutoTask(
       id: 'mp_${key}_${DateTime.now().millisecondsSinceEpoch}',
       code: code, title: title.isEmpty ? code : title, cover: cover,
-      link: link, message: '磁力已获取，等待提交离线',
+      link: probe.nextUntriedLink() ?? '', candidateLinks: pool,
+      message: '磁力已获取，等待提交离线',
       updatedMs: DateTime.now().millisecondsSinceEpoch,
     ));
     await save();
@@ -922,16 +1121,32 @@ class MpAutoOfflineStore extends ChangeNotifier {
                 s.enabled &&
                 s.kind == MpSubKind.code &&
                 canonicalAvCodeKey(s.code) == t.codeKey))
-          // 有订阅的手动重试换一条磁力：旧口径原链重交，
-          // 死链/被拒的链点多少次重试都还是失败。清链记
-          // failedLink，查新补链时避开这条。
-          t.copyWith(
-            status: MpTaskStatus.waiting, retries: 0, link: '',
-            failedLink: t.link, message: '等待换一条磁力重试',
-          )
+          // 有订阅的手动重试换一条磁力：当前链记已试避开，
+          // 其余试过的清掉可再试（手动重试多半是环境变了，
+          // 如名额/登录恢复）；池里有未试过的直接换上，
+          // 没有就清链等查新补新磁力。
+          () {
+            final reset = t.copyWith(
+              status: MpTaskStatus.waiting, retries: 0,
+              failedLink: t.link,
+              triedLinks: [offlineLinkFingerprint(t.link)],
+              candidateLinks: mpMergeCandidateLinks(
+                  t.candidateLinks, [t.link]),
+            );
+            final next = reset.nextUntriedLink();
+            return reset.copyWith(
+              link: next ?? '',
+              message: next != null
+                  ? '等待换一条磁力重试'
+                  : '等待换一条磁力重试（等新磁力出现）',
+            );
+          }()
         else
           t.copyWith(
-              status: MpTaskStatus.waiting, retries: 0, message: '等待重试'),
+            status: MpTaskStatus.waiting, retries: 0,
+            triedLinks: const [], failedLink: '',
+            message: '等待重试',
+          ),
     ];
     await save();
   }
@@ -1040,10 +1255,13 @@ class MpAutoOfflineService {
     _retryTimer = Timer(delay, () => unawaited(runOnce()));
   }
 
-  /// 取磁力：本地库与在线站并行竞速、任一源先出磁力即用，
-  /// 单源超时封顶不拖全链（129 实报：旧链逐源串行——JavDB
-  /// 直取等满超时→本地→JavDB 重搜→磁力站 60 秒，单号几
-  /// 分钟、13 个订阅串行一轮跑不完，提交永远 0）。
+  /// 取磁力：本地库与在线多源全并行、合并成候选池（2026-
+  /// 12-15 用户令多磁力自动切换直到入库：旧口径任一源先
+  /// 出磁力就只用那一源，本地只有一条死磁力时永远换不
+  /// 到在线站的别的磁力）。第一源出磁力后再等 3 秒收其
+  /// 他源已回的，不等最慢源等满超时拖住提交（129 实报
+  /// 串行查新一轮跑不完提交永远 0）；全源都空才 JavDB
+  /// 按番号重搜兜底。单源超时封顶、失败只丢该源。
   Future<List<String>> _magnetsForCode(
     String code, {String movieId = ''}
   ) async {
@@ -1057,8 +1275,7 @@ class MpAutoOfflineService {
       }
     }
 
-    // 本地两路（导入磁力+女优库播放线）快，先并行取。
-    final local = await Future.wait([
+    final sources = <Future<List<String>>>[
       guard(MagnetImportStore.instance.magnetUrlsForCode(code), 10),
       guard(() async {
         final service = FilmLibraryService(
@@ -1069,14 +1286,6 @@ class MpAutoOfflineService {
         }
         return out.toList();
       }(), 10),
-    ]);
-    final localHits = {for (final l in local) ...l};
-    if (localHits.isNotEmpty) return localHits.toList();
-
-    // 在线多源并行竞速：JavDB 接口直取（卡片订阅带作品
-    // id）/ JavDB 网页详情磁力 / 在线磁力站（LTXlib/JavPK/
-    // 1wk），谁先出磁力用谁；全空才 JavDB 按番号重搜兜底。
-    final racers = <Future<List<String>>>[
       if (movieId.isNotEmpty)
         guard(() async {
           return [
@@ -1092,8 +1301,8 @@ class MpAutoOfflineService {
         ];
       }(), 30),
     ];
-    final first = await _firstNonEmpty(racers);
-    if (first.isNotEmpty) return first;
+    final merged = await _collectMagnets(sources);
+    if (merged.isNotEmpty) return merged;
 
     if (movieId.isEmpty) {
       // 无作品 id（手动订阅番号）：JavDB 按番号搜作品取磁力，
@@ -1117,25 +1326,35 @@ class MpAutoOfflineService {
     return const [];
   }
 
-  /// 并行竞速取第一份非空结果；全空/全失败回空。
-  static Future<List<String>> _firstNonEmpty(
+  /// 并行收磁力：全部源一起跑，第一份非空回来后宽限 3 秒
+  /// 收其他已回的源合并去重；全空等全部源回完（各源自带
+  /// 超时封顶）。宽限内没回的源本轮放弃，下一轮查新再收。
+  static Future<List<String>> _collectMagnets(
     List<Future<List<String>>> futures,
   ) {
     if (futures.isEmpty) return Future.value(const []);
     final completer = Completer<List<String>>();
+    final out = <String>[];
     var remaining = futures.length;
+    Timer? grace;
+    void finish() {
+      grace?.cancel();
+      if (!completer.isCompleted) {
+        completer.complete(mpMergeCandidateLinks(const [], out));
+      }
+    }
+
     for (final f in futures) {
       f.then((v) {
-        if (completer.isCompleted) return;
-        if (v.isNotEmpty) {
-          completer.complete(v);
-        } else if (--remaining == 0) {
-          completer.complete(const []);
+        out.addAll(v);
+        remaining--;
+        if (remaining == 0) {
+          finish();
+        } else if (v.isNotEmpty && grace == null) {
+          grace = Timer(const Duration(seconds: 3), finish);
         }
       }, onError: (_) {
-        if (!completer.isCompleted && --remaining == 0) {
-          completer.complete(const []);
-        }
+        if (--remaining == 0) finish();
       });
     }
     return completer.future;
@@ -1307,19 +1526,34 @@ class MpAutoOfflineService {
           }
           final works = await SqfliteActressDatabase.instance
               .worksForPerson(sub.personId, offset: 0, limit: 60);
+          // 4 路并行取磁力：每部多源合并候选池带宽限等待，
+          // 串行逐部取会把一轮查新拖过超时。
           final out = <MpCandidate>[];
-          for (final w in works) {
-            final code = w.codeDisplay.isNotEmpty ? w.codeDisplay : w.codeKey;
-            if (code.isEmpty) continue;
-            if (store.tasks.any(
-                (t) => t.codeKey == canonicalAvCodeKey(code))) {
-              continue;
+          var cursor = 0;
+          Future<void> worker() async {
+            while (cursor < works.length) {
+              final w = works[cursor++];
+              final code =
+                  w.codeDisplay.isNotEmpty ? w.codeDisplay : w.codeKey;
+              if (code.isEmpty) continue;
+              // 已有任务的只跳过不用补链的：等待没链（池里全
+              // 试完/还没磁力）的要查新磁力换上再试。
+              if (store.tasks.any((t) =>
+                  t.codeKey == canonicalAvCodeKey(code) &&
+                  !(t.status == MpTaskStatus.waiting &&
+                      t.link.isEmpty))) {
+                continue;
+              }
+              final links = await _magnetsForCode(code);
+              if (links.isEmpty) continue;
+              out.add((code: code, title: w.displayTitle,
+                  actress: sub.name, cover: w.coverUrl, links: links));
             }
-            final links = await _magnetsForCode(code);
-            if (links.isEmpty) continue;
-            out.add((code: code, title: w.displayTitle, actress: sub.name,
-                cover: w.coverUrl, links: links));
           }
+
+          await Future.wait([
+            for (var i = 0; i < 4 && i < works.length; i++) worker(),
+          ]);
           return out;
         },
         submit: (provider, link, title) async {
@@ -1547,7 +1781,10 @@ class MpAutoOfflineService {
         out.add(best == null
             ? t.copyWith(
                 status: MpTaskStatus.failed, message: '番号没找到磁力')
-            : t.copyWith(link: best.url));
+            : t.copyWith(
+                link: best.url,
+                candidateLinks:
+                    mpMergeCandidateLinks(t.candidateLinks, links)));
         continue;
       }
       out.add(t);
