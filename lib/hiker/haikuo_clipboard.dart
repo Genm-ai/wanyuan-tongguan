@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../services/site_share_code.dart';
 import 'haikuo_codec.dart';
 import 'haikuo_program.dart';
 import 'haikuo_store.dart';
@@ -27,8 +28,7 @@ abstract class HaikuoClipboardSeenStore {
 
 /// 默认实现：SharedPreferences。读写失败一律吞掉（退回仅内存去重），
 /// 绝不拖垮页面。
-class SharedPrefsHaikuoClipboardSeenStore
-    implements HaikuoClipboardSeenStore {
+class SharedPrefsHaikuoClipboardSeenStore implements HaikuoClipboardSeenStore {
   static const key = 'haikuo_clipboard_seen_digest';
 
   @override
@@ -164,7 +164,8 @@ abstract final class HaikuoClipboardScan {
           text: value,
           label: span.programs != null
               ? _namesLabel(span.programs!)
-              : (_headerNameFor(headers, span.start) ?? _labelFor(value)),
+              : (_headerNameFor(headers, text, span.start, span.end) ??
+                    _labelFor(value)),
         ),
       );
     }
@@ -173,10 +174,14 @@ abstract final class HaikuoClipboardScan {
 
   /// 成段口令的段头：「小程序：名称」一行给紧随其后的口令起名
   /// （批量导入窗与汇总里按这个名字列条目）。返回 (段头结束位置, 名字)。
-  static final _segmentHeaderPattern = RegExp(r'小程序\s*[:：]\s*([^\r\n]+)');
+  static final _segmentHeaderPattern = RegExp(
+    r'(?:小程序|站点)\s*[:：]\s*([^\r\n]+)',
+  );
 
-  static List<({int end, String name})> _segmentHeaders(String text) {
-    final headers = <({int end, String name})>[];
+  static List<({int start, int end, String name})> _segmentHeaders(
+    String text,
+  ) {
+    final headers = <({int start, int end, String name})>[];
     for (final match in _segmentHeaderPattern.allMatches(text)) {
       var name = (match.group(1) ?? '').trim();
       // 同行尾巴上还跟着口令本体时，名字在口令开始处截断。
@@ -193,21 +198,40 @@ abstract final class HaikuoClipboardScan {
       if (name.runes.length > 30) {
         name = String.fromCharCodes(name.runes.take(30));
       }
-      headers.add((end: match.end, name: name));
+      headers.add((start: match.start, end: match.end, name: name));
     }
     return headers;
   }
 
   /// 离口令最近的上一个段头名字（段头与口令之间隔着别的段头时不算）。
+  /// 云 6 分享文本段头在短码**下一行**（`云6…\n站点：名`），紧跟
+  /// 口令后面、中间只有空白的段头同样认。
   static String? _headerNameFor(
-    List<({int end, String name})> headers,
+    List<({int start, int end, String name})> headers,
+    String text,
     int spanStart,
+    int spanEnd,
   ) {
     String? name;
     for (final header in headers) {
       if (header.end <= spanStart) name = header.name;
     }
-    return name;
+    if (name != null) return name;
+    for (final header in headers) {
+      if (header.start < spanEnd ||
+          text.substring(spanEnd, header.start).trim().isNotEmpty) {
+        continue;
+      }
+      // 段头后面还跟着另一条口令时，段头是下一条的名字（成段
+      // 批量格式），不抢给本条；分享文本段头在末尾才认。
+      final after = text.substring(header.end);
+      if (HaikuoCodec.cloudCodeMatches(after).isNotEmpty ||
+          after.contains('￥')) {
+        continue;
+      }
+      return header.name;
+    }
+    return null;
   }
 
   /// 剪贴板内容的摘要（去首尾空白后算 sha1，与 `HaikuoProgram.makeId`
@@ -236,6 +260,8 @@ abstract final class HaikuoClipboardScan {
 
   /// 名字提取：离线试解析（不联网），取规则名；解析不出就显示口令前半截。
   static String _labelFor(String span) {
+    final site = parseSiteShareLongCode(span);
+    if (site != null && site.name.isNotEmpty) return site.name;
     for (final candidate in HaikuoCodec.extractCandidates(span)) {
       final value = candidate.trim();
       if (value.isEmpty) continue;
@@ -451,12 +477,20 @@ class HaikuoBatchImportReport {
   const HaikuoBatchImportReport({
     required this.items,
     required this.importedPrograms,
+    this.importedSiteIds = const [],
   });
 
   final List<HaikuoBatchItemOutcome> items;
 
   /// 全部成功条目导入的规则实体（呈现层登记站点 id 用）。
   final List<HaikuoProgram> importedPrograms;
+
+  /// 站点分享（云 6 短码/长口令）导入的站 id（落导入区，
+  /// 呈现层靠它定位新站）；海阔规则不在这里。
+  final List<String> importedSiteIds;
+
+  /// 本批一共导进几个站（海阔规则 + 站点分享）。
+  int get importedTotal => importedPrograms.length + importedSiteIds.length;
 
   List<HaikuoBatchItemOutcome> get failures => [
     for (final item in items)
@@ -503,9 +537,33 @@ Future<HaikuoBatchImportReport> importHaikuoCandidates(
 }) async {
   final items = <HaikuoBatchItemOutcome>[];
   final programs = <HaikuoProgram>[];
+  final siteIds = <String>[];
   for (final candidate in candidates) {
     try {
-      final result = await store.importText(candidate.text, origin: origin);
+      // 站点分享（2026-12-15 用户令）：导入/安装的站照云 6 短码
+      // 分享，取回的原文先判站点载荷，是就落导入区；不是（海阔
+      // 口令）拿取回原文走原链，云短码只取一次不重复烧读数。
+      var text = candidate.text;
+      var payload = parseSiteShareLongCode(text);
+      if (payload == null && !looksLikeSiteShareCode(text)) {
+        final resolved = await fetchCloudShareText(text);
+        if (resolved != null) {
+          payload = parseSiteShareLongCode(resolved);
+          if (payload == null) text = resolved;
+        }
+      }
+      if (payload != null) {
+        final entries = await importSiteSharePayload(payload);
+        siteIds.addAll([for (final entry in entries) entry.id]);
+        items.add(
+          HaikuoBatchItemOutcome(
+            label: candidate.label,
+            importedNames: [for (final entry in entries) entry.name],
+          ),
+        );
+        continue;
+      }
+      final result = await store.importText(text, origin: origin);
       if (result.total == 0) {
         items.add(
           HaikuoBatchItemOutcome(
@@ -535,5 +593,9 @@ Future<HaikuoBatchImportReport> importHaikuoCandidates(
       );
     }
   }
-  return HaikuoBatchImportReport(items: items, importedPrograms: programs);
+  return HaikuoBatchImportReport(
+    items: items,
+    importedPrograms: programs,
+    importedSiteIds: siteIds,
+  );
 }

@@ -906,7 +906,7 @@ class _HomePageState extends ConsumerState<HomePage> {
       enableHikerInPluginZone: true,
       onUninstallHiker: (entry) => uninstallHikerSite(entry.id),
       onShareHiker: (entry) async =>
-          (await hikerCloudShareCodeForSite(entry.id))?.text,
+          await siteOrHikerCloudShareCodeForSite(entry.id),
       onExportHiker: (entry) => exportHikerRuleFile(entry.id),
       onExportHikerBatch: (entries) =>
           exportHikerRulesZip([for (final entry in entries) entry.id]),

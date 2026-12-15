@@ -5,6 +5,7 @@ import 'package:fqapp/widgets/xp/xp_dialog.dart';
 import 'package:fqapp/widgets/xp/xp_window_kit.dart';
 
 import '../services/drama_site_content.dart';
+import '../services/site_share_code.dart';
 import '../widgets/site_grid_dialog.dart';
 import 'haikuo_clipboard.dart';
 import 'haikuo_cloud6.dart';
@@ -161,6 +162,16 @@ Future<HikerShareCode?> hikerCloudShareCodeForSite(
   }
 }
 
+/// 选站弹窗长按分享统一入口（2026-12-15 用户令）：海阔站走
+/// 海阔云 6 短码，导入的站与市场安装的 py 照同一逻辑走站点
+/// 云 6 短码；都不是回 null。返回分享文本（短码两行或长口令）。
+Future<String?> siteOrHikerCloudShareCodeForSite(String siteId) async {
+  if (isHikerSiteId(siteId)) {
+    return (await hikerCloudShareCodeForSite(siteId))?.text;
+  }
+  return (await siteCloudShareCodeForSite(siteId))?.text;
+}
+
 /// 分享结果：口令文本 + 是不是官方那种云短码（决定提示怎么说）。
 class HikerShareCode {
   const HikerShareCode({required this.text, required this.shortForm});
@@ -174,19 +185,14 @@ class HikerShareCode {
 /// 写 `.json` → 调系统分享面板 → 回一句给用户看的实话：
 /// 面板调起来了说「已导出并调起分享」，调不起来就只说「已导出到哪」，
 /// 绝不把「文件写好了」说成「已经发出去了」。
-Future<String?> exportHikerRuleFile(
-  String siteId, {
-  HaikuoStore? store,
-}) async {
+Future<String?> exportHikerRuleFile(String siteId, {HaikuoStore? store}) async {
   final program = await hikerProgramForSiteId(siteId, store: store);
   if (program == null) return null;
   final service = const HaikuoExportService();
   try {
     final file = await service.writeRuleFile(program);
     final shared = await service.shareFile(file, title: program.name);
-    return shared
-        ? '已导出「${program.name}」，并调起了系统分享'
-        : '已导出到：${file.path}';
+    return shared ? '已导出「${program.name}」，并调起了系统分享' : '已导出到：${file.path}';
   } catch (error) {
     return '导出失败：$error';
   }
@@ -212,7 +218,6 @@ Future<String?> exportHikerRulesZip(List<String> siteIds) async {
   }
 }
 
-
 /// 点开海阔站运行页（规则作者排版的 WebView 页）。
 /// 三期零回落起选站路径不再走这里：任何形态的规则站都走当前
 /// 站路（分类/网格/详情/播放全壳原生）。本函数只保留给运行页
@@ -228,9 +233,7 @@ Future<void> openHikerSite(
   if (program.ruleType == 'hghubX') {
     final reason = hghubxShellBlockReason(program);
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(reason ?? '这是 HGhubX 格式的规则，壳内暂不支持运行，先给你收在扩展区里'),
-      ),
+      SnackBar(content: Text(reason ?? '这是 HGhubX 格式的规则，壳内暂不支持运行，先给你收在扩展区里')),
     );
     return;
   }
@@ -521,7 +524,7 @@ Future<bool> _maybePromptHaikuoClipboardImportInner(
 
   final s = store ?? haikuoStore;
   final report = await importHaikuoCandidates(s, chosen, origin: '剪贴板');
-  final imported = report.importedPrograms.length;
+  final imported = report.importedTotal;
   if (!context.mounted) return imported > 0;
   final messenger = ScaffoldMessenger.maybeOf(context);
   if (chosen.length == 1) {
@@ -534,7 +537,8 @@ Future<bool> _maybePromptHaikuoClipboardImportInner(
       messenger?.showSnackBar(
         SnackBar(
           content: Text(
-            '${autoImport ? '已自动导入' : '已导入'} $imported 个海阔站，在站点列表「扩展区」里'
+            '${autoImport ? '已自动导入' : '已导入'} $imported 个站，'
+            '在站点列表${report.importedSiteIds.isNotEmpty ? '「导入区」' : '「扩展区」'}里'
             '${report.replacedNames.isEmpty ? '' : '；已替换同名规则 ${report.replacedNames.join('、')}'}',
           ),
         ),

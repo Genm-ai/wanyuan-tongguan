@@ -35,13 +35,15 @@ class HaikuoCloud6Upload {
 
 /// 拼云剪贴板 6 分享文本（纯函数）：第 1 行短码行，第 2 行 `小程序：名`。
 /// 无密码时第 1 行不带 @ 后缀（取回侧带了 @ 反而报 4001）。
+/// [label] 是第 2 行的段头：海阔规则用「小程序」，站点分享用「站点」。
 String buildCloud6ShareText({
   required String path,
   required String password,
   required String title,
+  String label = '小程序',
 }) {
   final code = password.isEmpty ? path : '$path@$password';
-  return '云6oooole/xxxxxx/$code\n小程序：$title';
+  return '云6oooole/xxxxxx/$code\n$label：$title';
 }
 
 /// 上传一段口令文本到云剪贴板 6，返回短码与密码。

@@ -1086,7 +1086,10 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
                 ),
                 onTap: () => Navigator.pop(menuContext, 'crawl'),
               ),
-            if (widget.onShareHiker != null)
+            // 分享只挂导入区/扩展区（导入的站、市场安装的 py、海阔
+            // 规则）；内置站本体随包，不走短码分享。
+            if (widget.onShareHiker != null &&
+                entry.zone != SiteGridZone.builtin)
               ListTile(
                 key: const ValueKey('site-grid-hiker-share'),
                 leading: Icon(
@@ -1095,7 +1098,7 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
                 ),
                 title: const Text('分享', style: TextStyle(fontSize: 15)),
                 subtitle: const Text(
-                  '编成海阔口令复制到剪切板，粘贴给朋友就能导入',
+                  '上传换云6短码复制到剪切板，朋友复制短码就能导入这个站',
                   style: TextStyle(fontSize: 12),
                 ),
                 onTap: () => Navigator.pop(menuContext, 'share'),
@@ -1194,7 +1197,7 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     final code = await handler(entry);
     if (!mounted) return;
     if (code == null || code.isEmpty) {
-      _snackHere('分享失败，这条规则读不出来了');
+      _snackHere('分享失败，这个站没有可分享的本体文件');
       return;
     }
     // 先复制口令（保底路，任务口径）；系统分享面板走现行
@@ -1203,7 +1206,7 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     // 护栏二：这是 App 自己复制的口令，落摘要防全局剪贴板
     // 监听回前台时把自己的口令又弹回来问导入。
     await markHaikuoSelfCopiedText(code);
-    final outcome = await SharePlusLite.share(title: '海阔规则分享', text: code);
+    final outcome = await SharePlusLite.share(title: '站点分享', text: code);
     if (!mounted) return;
     // 12.63：云端短码传不上去时会回落成几百字的 ￥ 长口令（还能导，只是长）。
     // 这时候要如实告诉用户是网络没传上去，别让他以为短码功能又没了。

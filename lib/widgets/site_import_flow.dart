@@ -172,7 +172,7 @@ Future<SiteImportFlowResult> _importHikerFlow(
             leading: Icon(Icons.content_paste, color: XpPalette.iconAccent),
             title: const Text('粘贴口令', style: TextStyle(fontSize: 15)),
             subtitle: const Text(
-              '海阔 ￥ 口令、rule:// 或规则 JSON 文本',
+              '海阔 ￥ 口令、站点云6短码、rule:// 或规则 JSON 文本',
               style: TextStyle(fontSize: 12),
             ),
             onTap: () => Navigator.pop(dialogContext, 'code'),
@@ -217,10 +217,11 @@ Future<SiteImportFlowResult> _importHikerFlow(
   }
 
   void collectBatch(HaikuoBatchImportReport report) {
-    importedCount += report.importedPrograms.length;
+    importedCount += report.importedTotal;
     for (final program in report.importedPrograms) {
       importedIds.add(hikerSiteIdOf(program));
     }
+    importedIds.addAll(report.importedSiteIds);
     replacedNames.addAll(report.replacedNames);
     batchSummaries.add(report.summaryText);
   }
@@ -315,7 +316,7 @@ Future<SiteImportFlowResult> _importHikerFlow(
       case 'code':
         final text = await _promptHikerText(
           context,
-          title: '粘贴海阔口令',
+          title: '粘贴口令',
           hint: '把 ￥ 口令、rule:// 或规则 JSON 粘贴到这里',
           actionLabel: '导入',
         );
@@ -323,7 +324,7 @@ Future<SiteImportFlowResult> _importHikerFlow(
           // 粘贴里有多条口令（成段格式）时走批量：逐条同名替换、
           // 一条失败不挡其余、完事中文汇总；单条仍走老路整段导入。
           final candidates = HaikuoClipboardScan.extract(text);
-          if (candidates.length >= 2) {
+          if (candidates.isNotEmpty) {
             collectBatch(
               await importHaikuoCandidates(store, candidates, origin: '口令'),
             );
@@ -352,7 +353,7 @@ Future<SiteImportFlowResult> _importHikerFlow(
     await _showImportMessageDialog(
       context,
       '导入完成',
-      '已导入 $importedCount 个海阔站，在站点列表「扩展区」里'
+      '已导入 $importedCount 个站，在站点列表里'
           '${replacedNames.isEmpty || batchSummaries.isNotEmpty ? '' : '\n已替换同名规则 ${replacedNames.join('、')}'}'
           '${batchSummaries.isEmpty ? '' : '\n${batchSummaries.join('\n')}'}'
           '${failures.isEmpty ? '' : '\n另有 ${failures.length} 条没导成：${failures.first}'}',
@@ -410,7 +411,6 @@ Future<String?> _promptHikerText(
   controller.dispose();
   return result;
 }
-
 
 /// 进度文案节流（12.95 导入加速）：901 个文件逐个刷进度框会把
 /// UI 线程耗在重建上；最多约每 120ms 刷一次，最后一项必刷。
