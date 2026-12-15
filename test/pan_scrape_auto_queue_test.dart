@@ -746,10 +746,13 @@ void main() {
       await queue.restore();
       queue.onLoggedInProviders({'pan115'});
       await settle();
+      // 2026-12-15 多线程批流水线化：发现不等本页刮完才翻
+      // 页，列取与刮削并行——事件序变为先列两页、刮削随后
+      // 并行跑完（旧页单位口径是列一页刮一页）。
       expect(events, [
         'list:root:1',
-        'scrape:IPX-001.mp4',
         'list:root:2',
+        'scrape:IPX-001.mp4',
         'scrape:IPX-002.mp4',
       ]);
       // 没有任何一分钟及以上的定时等待（旧口径每页停 5 分钟）。

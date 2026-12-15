@@ -259,7 +259,10 @@ class PanScrapePrefsCache implements PanScrapeCache {
   /// 解析一串落盘 JSON：整串解析失败回 null；单条记录坏了
   /// 只跳过这一条，不毁整表（旧实现里一条坏记录会让整表读作
   /// 空，之后第一次 put 就把磁盘旧表彻底覆盖）。
-  static ({Map<String, PanScrapeCacheRecord> items, Map<String, String> identityIndex})?
+  static ({
+    Map<String, PanScrapeCacheRecord> items,
+    Map<String, String> identityIndex,
+  })?
   _tryParseTable(String raw) {
     try {
       final decoded = jsonDecode(raw);
@@ -325,7 +328,32 @@ class PanScrapePrefsCache implements PanScrapeCache {
     await _persistNow();
   }
 
+  /// 落盘单飞合并（2026-12-15 多线程批）：多工人同时 put
+  /// 时旧口径可重叠跑多次全表编码；改为单飞，写盘期间的
+  /// 新请求只记 dirty、写完补一轮最新表。节流口径不变。
+  Future<void>? _persistingNow;
+  var _persistNowDirty = false;
+
   Future<void> _persistNow() async {
+    if (_persistingNow != null) {
+      _persistNowDirty = true;
+      return _persistingNow;
+    }
+    final run = () async {
+      do {
+        _persistNowDirty = false;
+        await _persistNowOnce();
+      } while (_persistNowDirty);
+    }();
+    _persistingNow = run;
+    try {
+      await run;
+    } finally {
+      if (identical(_persistingNow, run)) _persistingNow = null;
+    }
+  }
+
+  Future<void> _persistNowOnce() async {
     _lastPersistAt = DateTime.now();
     final items = _items;
     if (items == null) return;
@@ -406,8 +434,7 @@ class PanScrapePrefsCache implements PanScrapeCache {
       meta: meta,
       // 归档标记保留：同一条目、同一识别钥匙的重刮不冲掉
       // 已归档标记（幂等）；钥匙变了标记自然作废。
-      archivedCategory:
-          previous != null && previous.identityKey == identityKey
+      archivedCategory: previous != null && previous.identityKey == identityKey
           ? previous.archivedCategory
           : '',
       fileName: fileName.isNotEmpty ? fileName : (previous?.fileName ?? ''),
@@ -427,11 +454,13 @@ class PanScrapePrefsCache implements PanScrapeCache {
           : (previous != null && previous.identityKey == identityKey
                 ? previous.sizeBytes
                 : 0),
-      durationSeconds: durationSeconds ??
+      durationSeconds:
+          durationSeconds ??
           (previous != null && previous.identityKey == identityKey
               ? previous.durationSeconds
               : null),
-      isFolder: isFolder ??
+      isFolder:
+          isFolder ??
           (previous != null && previous.identityKey == identityKey
               ? previous.isFolder
               : false),
@@ -538,8 +567,7 @@ class PanScrapeMemoryCache implements PanScrapeCache {
       atMs: _nowMs(),
       identityKey: identityKey,
       meta: meta,
-      archivedCategory:
-          previous != null && previous.identityKey == identityKey
+      archivedCategory: previous != null && previous.identityKey == identityKey
           ? previous.archivedCategory
           : '',
       fileName: fileName.isNotEmpty ? fileName : (previous?.fileName ?? ''),
@@ -554,11 +582,13 @@ class PanScrapeMemoryCache implements PanScrapeCache {
           : (previous != null && previous.identityKey == identityKey
                 ? previous.sizeBytes
                 : 0),
-      durationSeconds: durationSeconds ??
+      durationSeconds:
+          durationSeconds ??
           (previous != null && previous.identityKey == identityKey
               ? previous.durationSeconds
               : null),
-      isFolder: isFolder ??
+      isFolder:
+          isFolder ??
           (previous != null && previous.identityKey == identityKey
               ? previous.isFolder
               : false),

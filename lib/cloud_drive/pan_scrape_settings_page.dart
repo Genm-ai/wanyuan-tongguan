@@ -3,6 +3,8 @@
 /// （主链全勾、冷门不勾），不是空设置等用户填。
 ///
 /// 结构：
+/// - 刮削速度区（2026-12-15 多线程批）：并发档位勾选式，
+///   落盘存得住、改完立即生效（队列运行时改并发）；
 /// - 开关区（勾选式）：启动刮削（2026-12-11 手动启动批：
 ///   原「自动刮削」改名，默认关；打开即开始刮削、从头重刮
 ///   一遍，关掉即停；进网盘页不再自动刮削）、成人链、分类
@@ -96,8 +98,7 @@ class _PanScrapeSettingsPageState extends State<PanScrapeSettingsPage> {
 
   void _refreshProgress() {
     final next =
-        widget.progressOverride ??
-        PanScrapeAutoBootstrap.queueOrNull?.progress;
+        widget.progressOverride ?? PanScrapeAutoBootstrap.queueOrNull?.progress;
     if (identical(next, _progress)) return;
     _progress?.removeListener(_onProgress);
     _progress = next;
@@ -120,6 +121,7 @@ class _PanScrapeSettingsPageState extends State<PanScrapeSettingsPage> {
 
   Future<void> _apply(PanScrapeSettings next) async {
     final wasOn = _settings.autoScrape;
+    final concurrencyChanged = next.concurrency != _settings.concurrency;
     setState(() => _settings = next);
     await _store.save(next);
     _refreshProgress();
@@ -129,12 +131,21 @@ class _PanScrapeSettingsPageState extends State<PanScrapeSettingsPage> {
       await PanScrapeAutoBootstrap.reloadSettings(next);
       await (widget.onStartScrape ?? PanScrapeAutoBootstrap.startScrape)();
       _refreshProgress();
-    } else if (!next.autoScrape && wasOn) {
-      // 关掉即停：立刻喂新设置，泵停取新任务、前台服务撤掉，
-      // 不等返回设置页才生效。
+    } else if ((!next.autoScrape && wasOn) || concurrencyChanged) {
+      // 关掉即停／并发档改动：立刻喂新设置（泵停取新任务、
+      // 前台服务撤掉／并发运行时改档多起工人），不等返回设
+      // 置页才生效。
       await PanScrapeAutoBootstrap.reloadSettings(next);
       _refreshProgress();
     }
+  }
+
+  /// 并发档位：出厂档位表＋当前值（当前值不在表里时并入，
+  /// 免得选中态无处落）。
+  List<int> get _concurrencySteps {
+    final steps = {...panScrapeConcurrencySteps, _settings.concurrency}.toList()
+      ..sort();
+    return steps;
   }
 
   static const _chainLabels = {
@@ -300,6 +311,34 @@ class _PanScrapeSettingsPageState extends State<PanScrapeSettingsPage> {
                 onSubmitted: (v) => _apply(_settings.copyWith(javdbCookie: v)),
               ),
             ),
+            _sectionTitle('刮削速度（多线程）'),
+            ListTile(
+              key: const ValueKey('pan-setting-concurrency'),
+              title: const Text('同时刮几部'),
+              subtitle: const Text(
+                '路数越多刮得越快；每个站点另有限速与在途上限，'
+                '撞限流自动退避继续，不会丢任务。改完立即生效',
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Wrap(
+                spacing: 8,
+                children: [
+                  for (final step in _concurrencySteps)
+                    ChoiceChip(
+                      key: ValueKey('pan-setting-concurrency-$step'),
+                      label: Text('$step 路'),
+                      selected: _settings.concurrency == step,
+                      onSelected: (selected) {
+                        if (selected) {
+                          _apply(_settings.copyWith(concurrency: step));
+                        }
+                      },
+                    ),
+                ],
+              ),
+            ),
             _sectionTitle('分类文件夹（刮后归档）'),
             for (final category in panScrapeCategories)
               CheckboxListTile(
@@ -331,9 +370,7 @@ class _PanScrapeSettingsPageState extends State<PanScrapeSettingsPage> {
               key: const ValueKey('pan-setting-export-log'),
               leading: const Icon(Icons.download_outlined),
               title: const Text('导出刮削日志'),
-              subtitle: const Text(
-                '每条刮削结果都记日志；未识别带文件名与原因。导出为 TXT 到 Downloads',
-              ),
+              subtitle: const Text('每条刮削结果都记日志；未识别带文件名与原因。导出为 TXT 到 Downloads'),
               trailing: _exportingLog
                   ? const SizedBox(
                       width: 20,
@@ -387,9 +424,7 @@ class _PanScrapeSettingsPageState extends State<PanScrapeSettingsPage> {
   /// 只改当前勾选状态，不动新站默认不勾的口径——新登记
   /// 的站仍默认不勾，下次进设置页不会自动全选。
   Widget _selectAllTile() {
-    final all = panGroupedSiteSpecs().values
-        .expand((specs) => specs)
-        .toList();
+    final all = panGroupedSiteSpecs().values.expand((specs) => specs).toList();
     if (all.isEmpty) return const SizedBox.shrink();
     final enabledCount = all
         .where((spec) => _settings.enabledSites.contains(spec.id))

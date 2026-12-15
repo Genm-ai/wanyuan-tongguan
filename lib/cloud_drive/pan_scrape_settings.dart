@@ -118,7 +118,11 @@ class PanScrapeSettings {
   /// 一）；上限只防极端膨胀，不再当日常淘汰线。
   final int maxCacheEntries;
 
-  /// 后台刮削并发数。
+  /// 后台刮削并发数（2026-12-15 多线程刮削批）：同时在刮的
+  /// 条目数，自动队列泵与墙面 enrich 共用；设置页有档位可
+  /// 调（[panScrapeConcurrencySteps]）、落盘存得住、改完立
+  /// 即生效。单站另有在途上限与最小间隔（服务层站门），并
+  /// 发调高不会把同一站打爆。
   final int concurrency;
 
   /// 单页最多自动刮条数。
@@ -197,6 +201,7 @@ class PanScrapeSettings {
     bool? autoOrganize,
     bool? tgNotifyGroup,
     int? scrapeStartVersion,
+    int? concurrency,
   }) {
     return PanScrapeSettings(
       autoScrape: autoScrape ?? this.autoScrape,
@@ -211,7 +216,7 @@ class PanScrapeSettings {
       cacheTtl: cacheTtl,
       negativeCacheTtl: negativeCacheTtl,
       maxCacheEntries: maxCacheEntries,
-      concurrency: concurrency,
+      concurrency: panScrapeClampConcurrency(concurrency ?? this.concurrency),
       perPageCap: perPageCap,
       tmdbLanguage: tmdbLanguage,
       javdbCookie: javdbCookie ?? this.javdbCookie,
@@ -238,6 +243,7 @@ class PanScrapeSettings {
     'realMoveEnabled': realMoveEnabled,
     'autoOrganize': autoOrganize,
     'tgNotifyGroup': tgNotifyGroup,
+    'concurrency': concurrency,
   };
 
   factory PanScrapeSettings.fromJson(
@@ -300,9 +306,22 @@ class PanScrapeSettings {
           json['realMoveEnabled'] as bool? ?? defaults.realMoveEnabled,
       autoOrganize: json['autoOrganize'] as bool? ?? defaults.autoOrganize,
       tgNotifyGroup: json['tgNotifyGroup'] as bool? ?? defaults.tgNotifyGroup,
+      // 老存档没有并发键（此前没暴露档位）：读出厂默认档，
+      // 多线程提升对存量用户直接生效；存过档位的按存档走。
+      concurrency: json['concurrency'] is num
+          ? (json['concurrency'] as num).toInt()
+          : defaults.concurrency,
     );
   }
 }
+
+/// 刮削并发档位（设置页可选）：2 省流量、6 出厂默认、
+/// 12 拉满。档位外的值（旧存档/手改）夹到 1–12 照用。
+const List<int> panScrapeConcurrencySteps = [2, 4, 6, 8, 12];
+
+/// 并发数夹取：至少 1 路（0 会让泵永不取任务）、至多 12
+/// 路（再高只会撞站点/网盘限流，收益为负）。
+int panScrapeClampConcurrency(int value) => value.clamp(1, 12);
 
 /// 出厂默认档（测试逐项断言钉死，防后续批次手滑改动）。
 abstract final class PanScrapeDefaults {
@@ -600,7 +619,11 @@ abstract final class PanScrapeDefaults {
     cacheTtl: Duration(days: 30),
     negativeCacheTtl: Duration(hours: 6),
     maxCacheEntries: 0,
-    concurrency: 3,
+    // 2026-12-15 多线程刮削批：默认 3→6。旧口径下 3 个工
+    // 人还被站锁串成 1 路（见服务层站门注释）；站门改槽位
+    // 预订＋单站在途上限后，6 路条目并行、单站至多 4 路在
+    // 途且起始间隔不低于各站限速档，撞限流整站退避。
+    concurrency: 6,
     perPageCap: 60,
     tmdbLanguage: 'zh-CN',
     javdbCookie: '',

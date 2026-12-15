@@ -2,9 +2,15 @@
 /// 回退 → 字段级合并 → 成功门槛判定 → 落缓存 → 分类。
 ///
 /// 纪律（调查 §4.5/§4.6 与用户令）：
-/// - 单站限速：同站两次请求间隔不低于设置档（JavDB 2 秒
-///   防封 IP）；失败重试有上限（适配器抛错才重试，查不到
-///   不重试、不空打站点）；
+/// - 单站限速（2026-12-15 多线程刮削批改站门）：同站两次
+///   请求的**起始**间隔不低于设置档（JavDB 2 秒防封 IP），
+///   但取数本身多路并行——旧口径站锁罩住整段取数＋重试，
+///   3 个工人打同一站实际串成 1 路（本地库零间隔也被锁串
+///   行）。新站门＝槽位预订（起始时刻排队、等待在锁外）＋
+///   单站在途上限（在线站至多 4 路、本地库按并发数）；失
+///   败重试有上限且带退避（适配器抛错才重试，查不到不重
+///   试、不空打站点），撞限流（429/太频繁）整站槽位后推，
+///   所有工人一起退避、不连环撞墙；
 /// - 增量刮：正缓存认住、不按龄过期（2026-12-04 用户
 ///   报障定版：已刮条目只有本身变了才重刮——变没变由后
 ///   台队列的指纹账判定、指纹变才 force，本层不再拿时间
@@ -40,6 +46,18 @@ typedef PanAvatarFiller = Future<String> Function(String name);
 /// 记录写下时间新＝换过库；文件不在／读不到／任何异常都
 /// 回 false（旧负照认，不因探针失败多打站）。
 typedef PanLocalDbChangedSince = Future<bool> Function(int atMs);
+
+/// 限流判定（与自动队列 isScrapeRateLimitError 同口径，
+/// 队列侧转调本函数防漂移）：错误文案含「太频繁」/「429」/
+/// 「rate limit」/「too many requests」即认限流。服务层撞
+/// 限流整站退避（见站门），队列层撞限流整盘退避。
+bool panScrapeIsRateLimitError(Object error) {
+  final text = error.toString().toLowerCase();
+  return text.contains('太频繁') ||
+      text.contains('429') ||
+      text.contains('rate limit') ||
+      text.contains('too many requests');
+}
 
 /// 一次刮削的结局。
 class PanScrapeOutcome {
@@ -91,10 +109,10 @@ class PanScrapeService {
     PanScrapeLog? scrapeLog,
     Future<void> Function(Duration)? sleeper,
     int Function()? nowMs,
-    // 等站锁放行的上限：站锁是 Completer 链，holder 悬住
-    // （底层取数永不返回）时后来者会永远等下去、整站堵死。
-    // 合法最长持有约 80 秒（3 次 × 25 秒取数超时），取 180 秒
-    // 余量：到时强行越过 holder 继续。
+    // 等单站在途名额的上限：名额 holder 悬住（底层取数永
+    // 不返回）时后来者会永远等下去、整站堵死。合法最长持
+    // 有约 25 秒（单次取数超时），取 180 秒余量：到时强行
+    // 越过名额继续（不占名额跑完不释放）。
     this.lockWaitTimeout = const Duration(seconds: 180),
   }) : deps = deps ?? PanScrapeDeps(),
        adapters = adapters ?? panBuildAdapters(),
@@ -114,9 +132,7 @@ class PanScrapeService {
   /// 一定比它早；mtime 不新＝没换过。
   static Future<bool> _defaultLocalDbChangedSince(int atMs) async {
     try {
-      final signature = filmDbFileSignature(
-        File(await actressWorkingDbPath()),
-      );
+      final signature = filmDbFileSignature(File(await actressWorkingDbPath()));
       final modifiedMs = signature?.modifiedMs;
       if (modifiedMs == null) return false;
       return modifiedMs > atMs;
@@ -130,7 +146,7 @@ class PanScrapeService {
   final Map<String, PanScrapeAdapter> adapters;
   final PanScrapeCache cache;
 
-  /// 等站锁放行的上限（见构造器注释）。
+  /// 等单站在途名额的上限（见构造器注释）。
   final Duration lockWaitTimeout;
   final PanAvatarFiller? _avatarFiller;
   final PanActressNameMatcher? _actressMatcher;
@@ -139,52 +155,101 @@ class PanScrapeService {
   final Future<void> Function(Duration) _sleeper;
   final int Function() _nowMs;
 
-  final _lastHitMs = <String, int>{};
-  final _siteLocks = <String, Future<void>>{};
+  /// 站门账（2026-12-15 多线程刮削批）：每站下一个可起始
+  /// 时刻＋当前在途数＋等名额的队伍。槽位预订在同步段完
+  /// 成（单 isolate 内原子），等待与取数都在锁外并行。
+  final _nextSiteSlotMs = <String, int>{};
+  final _siteInFlight = <String, int>{};
+  final _siteWaiters = <String, List<Completer<void>>>{};
 
   bool get _adultAllowed => settings.adultChainEnabled;
 
   bool _isAdultKind(PanScrapeKind kind) => kind != PanScrapeKind.film;
 
   /// 女优名匹配器（测试注入假件；缺省生产装配，JavDB 请求
-  /// 走本服务的站限速——与站点链共用同一把站锁与上次命中表）。
+  /// 走本服务的站限速——与站点链共用同一本槽位账）。
   PanActressNameMatcher get _matcher =>
       _actressMatcher ??
-      (_productionMatcher ??=
-          PanActressNameMatcher.production(throttleSite: _throttleSite));
+      (_productionMatcher ??= PanActressNameMatcher.production(
+        throttleSite: _throttleSite,
+      ));
 
   PanActressNameMatcher? _productionMatcher;
 
-  /// 等上一把站锁放行：正常几秒内放行；holder 悬住时不等死，
-  /// 到时强行越过（见 [lockWaitTimeout]）。
-  Future<void> _waitForLock(Future<void> previous) async {
-    try {
-      await previous.timeout(lockWaitTimeout);
-    } on TimeoutException {
-      // holder 悬住了：越过它继续跑，免得整站永久堵死。
+  /// 单站在途上限：在线站至多 4 路（起始间隔已由槽位排
+  /// 开，在途再多只会堆在站点限流上）；并发档调低时跟
+  /// 着低。本地库零间隔不设站上限（12＝并发档上限）：实
+  /// 际并行由工人总数（队列泵/墙面 worker）决定，本地读
+  /// 并行不打任何外部站，队列运行时改档也不被旧服务设置
+  /// 里的并发数卡住。
+  int _siteParallelCap(String siteId) {
+    if (settings.rateFor(siteId).minInterval <= Duration.zero) {
+      return 12;
+    }
+    final workers = panScrapeClampConcurrency(settings.concurrency);
+    return workers < 4 ? workers : 4;
+  }
+
+  /// 占一个单站在途名额：满了排队等释放；等超
+  /// [lockWaitTimeout] 强行越过（回 false，跑完不释放，
+  /// 免得悬住的 holder 把整站堵死）。
+  Future<bool> _acquireSite(String siteId) async {
+    final cap = _siteParallelCap(siteId);
+    while ((_siteInFlight[siteId] ?? 0) >= cap) {
+      final completer = Completer<void>();
+      _siteWaiters.putIfAbsent(siteId, () => []).add(completer);
+      try {
+        await completer.future.timeout(lockWaitTimeout);
+      } on TimeoutException {
+        _siteWaiters[siteId]?.remove(completer);
+        return false;
+      }
+    }
+    _siteInFlight[siteId] = (_siteInFlight[siteId] ?? 0) + 1;
+    return true;
+  }
+
+  void _releaseSite(String siteId) {
+    final left = (_siteInFlight[siteId] ?? 1) - 1;
+    if (left <= 0) {
+      _siteInFlight.remove(siteId);
+    } else {
+      _siteInFlight[siteId] = left;
+    }
+    final waiters = _siteWaiters[siteId];
+    if (waiters != null && waiters.isNotEmpty) {
+      final next = waiters.removeAt(0);
+      if (!next.isCompleted) next.complete();
     }
   }
 
-  /// 单站限速（只占等待段）：与 [_fetchWithRateLimit] 共用
-  /// 同一把站锁与上次命中表，JavDB 女优名匹配的 search／
-  /// 详情各占一次（JavDB 2 秒档）。
-  Future<void> _throttleSite(String siteId) async {
-    final previous = _siteLocks[siteId] ?? Future<void>.value();
-    final completer = Completer<void>();
-    _siteLocks[siteId] = completer.future;
-    await _waitForLock(previous);
-    try {
-      final rate = settings.rateFor(siteId);
-      final last = _lastHitMs[siteId];
-      if (last != null && rate.minInterval > Duration.zero) {
-        final wait = rate.minInterval.inMilliseconds - (_nowMs() - last);
-        if (wait > 0) await _sleeper(Duration(milliseconds: wait));
-      }
-      _lastHitMs[siteId] = _nowMs();
-    } finally {
-      completer.complete();
-    }
+  /// 预订本站下一个起始槽位并等到点：起始时刻按最小间隔
+  /// 逐个排开（防封口径不变），但等待不占任何锁——多个工
+  /// 人各自等各自的槽位、到点并行取数。预订在同步段完成，
+  /// 并发调用不会订到同一槽位。
+  Future<void> _awaitSiteSlot(String siteId) async {
+    final interval = settings.rateFor(siteId).minInterval;
+    if (interval <= Duration.zero) return;
+    final now = _nowMs();
+    final next = _nextSiteSlotMs[siteId] ?? 0;
+    final start = now > next ? now : next;
+    _nextSiteSlotMs[siteId] = start + interval.inMilliseconds;
+    final wait = start - now;
+    if (wait > 0) await _sleeper(Duration(milliseconds: wait));
   }
+
+  /// 撞限流整站退避：本站后续槽位整体后推，所有工人一起
+  /// 等，不让没撞墙的工人继续往墙上撞。
+  void _penalizeSite(String siteId, Duration penalty) {
+    final until = _nowMs() + penalty.inMilliseconds;
+    final next = _nextSiteSlotMs[siteId] ?? 0;
+    if (until > next) _nextSiteSlotMs[siteId] = until;
+  }
+
+  /// 单站限速（只占槽位）：与 [_fetchWithRateLimit] 共用同
+  /// 一本槽位账，JavDB 女优名匹配的 search／详情各占一次
+  /// （JavDB 2 秒档）。取数在调用方手里、不占在途名额。
+  Future<void> _throttleSite(String siteId) => _awaitSiteSlot(siteId);
 
   /// 刮一个条目。[itemKey] 是网盘条目唯一键（providerId|
   /// 条目 id），缓存按它与识别钥匙双索引。
@@ -212,20 +277,29 @@ class PanScrapeService {
       // 缓存命中不重复记账（12.92：同一条目日志出现 9 次，
       // 多是墙重建反复读缓存）——只记真跑链/手动强刮。
       if (!outcome.fromCache) {
-        unawaited(_recordLog(identity, itemKey, outcome,
-            sizeBytes: sizeBytes, durationSeconds: durationSeconds));
+        unawaited(
+          _recordLog(
+            identity,
+            itemKey,
+            outcome,
+            sizeBytes: sizeBytes,
+            durationSeconds: durationSeconds,
+          ),
+        );
       }
       return outcome;
     } catch (error) {
-      unawaited(_scrapeLog.record(
-        providerId: _providerOf(itemKey),
-        itemKey: itemKey,
-        rawName: identity.rawName,
-        result: 'error',
-        kind: identity.kind.name,
-        code: identity.code ?? '',
-        reason: '刮削异常：$error',
-      ));
+      unawaited(
+        _scrapeLog.record(
+          providerId: _providerOf(itemKey),
+          itemKey: itemKey,
+          rawName: identity.rawName,
+          result: 'error',
+          kind: identity.kind.name,
+          code: identity.code ?? '',
+          reason: '刮削异常：$error',
+        ),
+      );
       rethrow;
     }
   }
@@ -248,10 +322,10 @@ class PanScrapeService {
     final hasCode =
         (outcome.identity.code ?? '').isNotEmpty ||
         (outcome.identity.cid ?? '').isNotEmpty;
-    final isAd = panNameHasAdKeyword(name) ||
+    final isAd =
+        panNameHasAdKeyword(name) ||
         (!hasCode &&
-            (panNameHasAdBrandDomain(name) ||
-                panNameIsAdDomainFile(name))) ||
+            (panNameHasAdBrandDomain(name) || panNameIsAdDomainFile(name))) ||
         panAutoAdExtensions.contains(fileExtension(name)) ||
         panMp4IsSmallOrShortAd(
           name: name,
@@ -262,8 +336,8 @@ class PanScrapeService {
     final result = isAd
         ? 'ad'
         : meta == null
-            ? (outcome.chainErrored ? 'error' : 'unidentified')
-            : (outcome.complete ? 'identified' : 'partial');
+        ? (outcome.chainErrored ? 'error' : 'unidentified')
+        : (outcome.complete ? 'identified' : 'partial');
     var reason = outcome.reason;
     if (result == 'ad' && reason.isEmpty) {
       reason = '命中广告判定（关键词/品牌域名/裸域名/广告扩展名/小或短 mp4）';
@@ -381,12 +455,7 @@ class PanScrapeService {
                 isFolder: isFolder,
               );
             }
-            return _outcome(
-              identity,
-              meta,
-              fromCache: true,
-              visited: const [],
-            );
+            return _outcome(identity, meta, fromCache: true, visited: const []);
           }
         } else if (cached.identityKey != identity.stableKey) {
           // 识别钥匙变了的旧负记录不认：它回答的是旧识别
@@ -395,50 +464,56 @@ class PanScrapeService {
           // 正片继续钉在未识别（未识别 511 定根）。日期番号
           // 裸日期旧负同此口径。
         } else {
-        // 负记录只是「上次没刮到」：仍按负缓存时长到期
-        // 重试，新片入库/站点恢复后能补上。
-        final age = _nowMs() - cached.atMs;
-        // 女优名文件夹（2026-12-11 报障：大橋未久等夹名在
-        // 「未识别」里出不来）：film 钥匙的负记录回答的是
-        // 「按片名查不到」，不能否决「是不是人名」——女优
-        // 名匹配（演员库→JavDB）没跑过时不认这条负记录，
-        // 放行到下面的女优分支重跑匹配；actress 钥匙的负
-        // 记录才是「人名也查过、影视链也查过」的终局结论，
-        // 照旧认住。film 钥匙的负记录主要来自女优分型落地
-        // 前（2026-12-10 前）的刮削，那时裸人名全走 film。
-        final filmNegativeVeto =
-            identity.kind == PanScrapeKind.actress &&
-            cached.identityKey.startsWith('film:');
-        if (age < settings.negativeCacheTtl.inMilliseconds &&
-            !filmNegativeVeto) {
-          // 换库后负缓存复核（2026-12-11 追补令）：库换过时旧负
-          // 不能否决本地，只重查本地——命中就覆盖旧负回正，
-          // 仍查不到就认旧负、不走在线。
-          final localMeta = await _recheckLocalAfterDbChange(
-            identity,
-            cached.atMs,
-          );
-          if (localMeta != null) {
-            await cache.put(
-              itemKey,
-              identity.stableKey,
-              localMeta,
-              fileName: identity.rawName,
-              isFolder: isFolder,
+          // 负记录只是「上次没刮到」：仍按负缓存时长到期
+          // 重试，新片入库/站点恢复后能补上。
+          final age = _nowMs() - cached.atMs;
+          // 女优名文件夹（2026-12-11 报障：大橋未久等夹名在
+          // 「未识别」里出不来）：film 钥匙的负记录回答的是
+          // 「按片名查不到」，不能否决「是不是人名」——女优
+          // 名匹配（演员库→JavDB）没跑过时不认这条负记录，
+          // 放行到下面的女优分支重跑匹配；actress 钥匙的负
+          // 记录才是「人名也查过、影视链也查过」的终局结论，
+          // 照旧认住。film 钥匙的负记录主要来自女优分型落地
+          // 前（2026-12-10 前）的刮削，那时裸人名全走 film。
+          final filmNegativeVeto =
+              identity.kind == PanScrapeKind.actress &&
+              cached.identityKey.startsWith('film:');
+          if (age < settings.negativeCacheTtl.inMilliseconds &&
+              !filmNegativeVeto) {
+            // 换库后负缓存复核（2026-12-11 追补令）：库换过时旧负
+            // 不能否决本地，只重查本地——命中就覆盖旧负回正，
+            // 仍查不到就认旧负、不走在线。
+            final localMeta = await _recheckLocalAfterDbChange(
+              identity,
+              cached.atMs,
             );
+            if (localMeta != null) {
+              await cache.put(
+                itemKey,
+                identity.stableKey,
+                localMeta,
+                fileName: identity.rawName,
+                isFolder: isFolder,
+              );
+              return _outcome(
+                identity,
+                localMeta,
+                fromCache: false,
+                visited: [
+                  identity.kind == PanScrapeKind.actress
+                      ? 'actress:${localMeta.sourceSite}'
+                      : 'local',
+                ],
+              );
+            }
             return _outcome(
               identity,
-              localMeta,
-              fromCache: false,
-              visited: [
-                identity.kind == PanScrapeKind.actress
-                    ? 'actress:${localMeta.sourceSite}'
-                    : 'local',
-              ],
+              null,
+              fromCache: true,
+              visited: const [],
+              reason: cached.reason,
             );
           }
-          return _outcome(identity, null, fromCache: true, visited: const [], reason: cached.reason);
-        }
         }
       }
     }
@@ -485,7 +560,13 @@ class PanScrapeService {
               visited: ['actress:${localMeta.sourceSite}'],
             );
           }
-          return _outcome(identity, null, fromCache: true, visited: const [], reason: actressNeg.reason);
+          return _outcome(
+            identity,
+            null,
+            fromCache: true,
+            visited: const [],
+            reason: actressNeg.reason,
+          );
         }
       }
       final matched = await _matchActress(name);
@@ -515,7 +596,8 @@ class PanScrapeService {
       );
     }
 
-    final chain = settings.chainFor(effective.chainKey);    final bySite = <String, PanScrapedMeta>{};
+    final chain = settings.chainFor(effective.chainKey);
+    final bySite = <String, PanScrapedMeta>{};
     final visited = <String>[];
     var chainErrored = false;
     PanScrapedMeta? merged;
@@ -572,10 +654,7 @@ class PanScrapeService {
       } else if (merged.actresses.isEmpty) {
         merged = merged.copyWith(
           actresses: [parentName],
-          fieldSources: {
-            ...merged.fieldSources,
-            'actresses': 'folder',
-          },
+          fieldSources: {...merged.fieldSources, 'actresses': 'folder'},
         );
       }
     }
@@ -611,16 +690,21 @@ class PanScrapeService {
         merged.actresses.isNotEmpty) {
       final avatars = Map<String, String>.from(merged.actressAvatars);
       var changed = false;
-      for (final name in merged.actresses) {
-        if (avatars.containsKey(name)) continue;
-        try {
-          final url = await _avatarFiller(name);
-          if (url.isNotEmpty) {
-            avatars[name] = url;
-            changed = true;
-          }
-        } catch (_) {}
-      }
+      // 缺头像的女优名并行补（2026-12-15 多线程批：旧口径
+      // 逐个 await 串行，几个女优就多等几轮网络）。
+      await Future.wait([
+        for (final name in merged.actresses)
+          if (!avatars.containsKey(name))
+            () async {
+              try {
+                final url = await _avatarFiller(name);
+                if (url.isNotEmpty) {
+                  avatars[name] = url;
+                  changed = true;
+                }
+              } catch (_) {}
+            }(),
+      ]);
       if (changed) {
         merged = merged.copyWith(actressAvatars: avatars);
       }
@@ -666,12 +750,10 @@ class PanScrapeService {
     );
   }
 
-  PanScrapedMeta _withFallbackCategory(
-    PanScrapedMeta meta,
-    String category,
-  ) => meta.copyWith(
-    fieldSources: {...meta.fieldSources, 'fallbackCategory': category},
-  );
+  PanScrapedMeta _withFallbackCategory(PanScrapedMeta meta, String category) =>
+      meta.copyWith(
+        fieldSources: {...meta.fieldSources, 'fallbackCategory': category},
+      );
 
   /// 链落空的文件名兜底（见调用处注释）。非视频文件、广告
   /// 形、真判不出类别的回 null 留未识别。
@@ -688,12 +770,10 @@ class PanScrapeService {
     final ext = fileExtension(name);
     if (panIsKnownNonVideoFile(name)) return null;
     final hasCode =
-        (effective.code ?? '').isNotEmpty ||
-        (effective.cid ?? '').isNotEmpty;
+        (effective.code ?? '').isNotEmpty || (effective.cid ?? '').isNotEmpty;
     if (panNameHasAdKeyword(name) ||
         (!hasCode &&
-            (panNameHasAdBrandDomain(name) ||
-                panNameIsAdDomainFile(name))) ||
+            (panNameHasAdBrandDomain(name) || panNameIsAdDomainFile(name))) ||
         panMp4IsSmallOrShortAd(
           name: name,
           sizeBytes: sizeBytes,
@@ -739,8 +819,9 @@ class PanScrapeService {
           if (category == null &&
               ext.isNotEmpty &&
               title.trim().length >= 4 &&
-              RegExp(r'[A-Za-z\u4E00-\u9FFF\u3040-\u30FF]{4}')
-                  .hasMatch(title)) {
+              RegExp(
+                r'[A-Za-z\u4E00-\u9FFF\u3040-\u30FF]{4}',
+              ).hasMatch(title)) {
             category = 'movie';
           }
         }
@@ -812,22 +893,21 @@ class PanScrapeService {
 
   /// 女优匹配结果 → 刮削元数据（女优分支与换库复核共用）：
   /// 标题与 actresses 用库里规范名，卡面图头像优先。
-  PanScrapedMeta _metaOfActressMatch(PanActressMatch matched) =>
-      PanScrapedMeta(
-        title: matched.canonicalName,
-        cover: matched.cover,
-        poster: matched.displayCover,
-        actresses: [matched.canonicalName],
-        actressAvatars: matched.avatar.isNotEmpty
-            ? {matched.canonicalName: matched.avatar}
-            : const {},
-        sourceSite: matched.sourceSite,
-        fieldSources: {
-          'title': matched.sourceSite,
-          'cover': matched.sourceSite,
-          'actresses': matched.sourceSite,
-        },
-      );
+  PanScrapedMeta _metaOfActressMatch(PanActressMatch matched) => PanScrapedMeta(
+    title: matched.canonicalName,
+    cover: matched.cover,
+    poster: matched.displayCover,
+    actresses: [matched.canonicalName],
+    actressAvatars: matched.avatar.isNotEmpty
+        ? {matched.canonicalName: matched.avatar}
+        : const {},
+    sourceSite: matched.sourceSite,
+    fieldSources: {
+      'title': matched.sourceSite,
+      'cover': matched.sourceSite,
+      'actresses': matched.sourceSite,
+    },
+  );
 
   /// 换库后负缓存复核（2026-12-11 追补令：刮削侧读导入库、
   /// 本地优先）：负记录只说明「写记录时本地＋在线都没查到」。
@@ -892,50 +972,60 @@ class PanScrapeService {
     );
   }
 
-  /// 单站取数：串行化同站请求＋最小间隔＋重试上限。
-  /// 返回 (meta, errored)：errored 表示本站是抛错重试用尽
-  /// （与「查不到」回 null 区分，见 [PanScrapeOutcome.chainErrored]）。
+  /// 单站取数：占在途名额＋预订起始槽位＋并行取数＋重试
+  /// 退避。返回 (meta, errored)：errored 表示本站是抛错重
+  /// 试用尽（与「查不到」回 null 区分，见
+  /// [PanScrapeOutcome.chainErrored]）。
+  ///
+  /// 2026-12-15 多线程刮削批：旧口径站锁罩住整段取数＋重
+  /// 试（重试连最小间隔都不等、立即连打），多工人打同一
+  /// 站实际 1 路。新口径每试一次重新占名额＋订槽位，退避
+  /// 期间释放名额让别的条目先跑；普通抛错退避＝max(站间
+  /// 隔, 500ms) 逐次翻倍封顶 8 秒，撞限流退避 5 秒起翻倍
+  /// 封顶 30 秒且整站槽位后推——撞墙不丢任务（重试额度内
+  /// 继续、额度外回 errored 由队列退避重喂）。
   Future<({PanScrapedMeta? meta, bool errored})> _fetchWithRateLimit(
     PanScrapeAdapter adapter,
     PanScrapeIdentity identity,
   ) async {
     final siteId = adapter.id;
-    final previous = _siteLocks[siteId] ?? Future<void>.value();
-    final completer = Completer<void>();
-    _siteLocks[siteId] = completer.future;
-    await _waitForLock(previous);
-    try {
-      final rate = settings.rateFor(siteId);
-      final last = _lastHitMs[siteId];
-      if (last != null && rate.minInterval > Duration.zero) {
-        final wait = rate.minInterval.inMilliseconds - (_nowMs() - last);
-        if (wait > 0) await _sleeper(Duration(milliseconds: wait));
-      }
-      final ctx = PanScrapeContext(
-        identity: identity,
-        settings: settings,
-        deps: deps,
-      );
+    final rate = settings.rateFor(siteId);
+    final ctx = PanScrapeContext(
+      identity: identity,
+      settings: settings,
+      deps: deps,
+    );
+    var attempts = 0;
+    while (true) {
+      attempts++;
+      final held = await _acquireSite(siteId);
       PanScrapedMeta? result;
-      var errored = false;
-      var attempts = 0;
-      while (true) {
-        attempts++;
-        _lastHitMs[siteId] = _nowMs();
-        try {
-          result = await adapter.fetch(ctx);
-          break;
-        } catch (_) {
-          if (attempts > rate.maxRetries) {
-            result = null;
-            errored = true;
-            break;
-          }
-        }
+      Object? error;
+      try {
+        await _awaitSiteSlot(siteId);
+        result = await adapter.fetch(ctx);
+      } catch (e) {
+        error = e;
+      } finally {
+        if (held) _releaseSite(siteId);
       }
-      return (meta: result, errored: errored);
-    } finally {
-      completer.complete();
+      if (error == null) return (meta: result, errored: false);
+      if (attempts > rate.maxRetries) {
+        return (meta: null, errored: true);
+      }
+      final rateLimited = panScrapeIsRateLimitError(error);
+      final baseMs = rateLimited
+          ? 5000
+          : (rate.minInterval.inMilliseconds > 500
+                ? rate.minInterval.inMilliseconds
+                : 500);
+      var backoffMs = baseMs * (1 << (attempts - 1));
+      final capMs = rateLimited ? 30000 : 8000;
+      if (backoffMs > capMs) backoffMs = capMs;
+      if (rateLimited) {
+        _penalizeSite(siteId, Duration(milliseconds: backoffMs));
+      }
+      await _sleeper(Duration(milliseconds: backoffMs));
     }
   }
 }
