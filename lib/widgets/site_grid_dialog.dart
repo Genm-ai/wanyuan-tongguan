@@ -739,7 +739,10 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
         entry,
   ];
 
-  int _zoneEntryCount(int zone) => _zoneEntries(zone).length;
+  /// 区签计数认本区全部站（成人+普通）：只算当前档时，装的全是
+  /// 成人站的扩展区在普通档显「扩展区（0）」，用户以为装没了。
+  int _zoneTotalCount(int zone) =>
+      _visibleEntries.where((entry) => entry.zone == _zones[zone]).length;
 
   @override
   void initState() {
@@ -982,11 +985,22 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
           ]);
         }
       }
+      // 插件区不止 idj/海阔两路：市场 py/jar 与插件站点库行也
+      // 在插件区（siteZone=plugin），对账只重算现算两路、其余
+      // 原样保留——整批换掉会把市场装的站全抹掉（已安装找不到）。
+      final merged = mergePluginZoneEntries(
+        current: _entries,
+        fresh: fresh,
+        // 海阔路没启用的调用点，调用方带进来的海阔行也原样保留。
+        isHikerId: widget.enableHikerInPluginZone
+            ? isHikerSiteId
+            : (_) => false,
+      );
       setState(() {
         _entries = [
           for (final entry in _entries)
             if (entry.zone != SiteGridZone.plugin) entry,
-          ...fresh,
+          ...merged,
         ];
       });
     } catch (_) {
@@ -1888,7 +1902,7 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     Widget tab(int index) {
       final zone = _zones[index];
       final selected = _zoneIndex == index;
-      final count = _zoneEntryCount(index);
+      final count = _zoneTotalCount(index);
       return Expanded(
         child: InkWell(
           key: ValueKey(keys[index]),
@@ -1932,8 +1946,13 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     Color selectedColor,
   ) {
     if (filtered.isEmpty) {
+      // 本区有站但全在另一档（成人/普通）：明说去哪找，不报
+      // 「没有匹配的站点」让用户以为装没了。
+      final otherTabCount = _zoneTotalCount(_zoneIndex);
       final emptyText = searching
           ? '没有匹配的站点'
+          : otherTabCount > 0
+          ? '本区 $otherTabCount 个站点在${_adultZone ? '普通影视区' : '成人区'}，点上方页签切换'
           : _zones[_zoneIndex] == SiteGridZone.import
           ? widget.emptyImportHint
           : _zones[_zoneIndex] == SiteGridZone.builtin &&

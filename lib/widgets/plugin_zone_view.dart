@@ -59,6 +59,31 @@ List<SiteGridEntry> pluginZoneEntriesFromInstalled(
   ];
 }
 
+/// 插件区对账合并（纯函数，可单测）：idj 已装清单与海阔清单是
+/// 两路「现算」来源，进弹窗按现行清单重算；但插件区里还有市场
+/// py/jar 单站包与插件站点库行（siteZone=plugin，调用方组表带
+/// 进来），这两路不在 idj/海阔清单里——对账时整批抹掉就是
+/// 2026-12-15 用户报「已安装 14 个找不到站点」：市场装的站登记
+/// 在、已装列表也在，一开切站弹窗就被对账清掉，扩展区永远空。
+/// 口径：现算两路（idj_ 前缀 / 海阔 id）以新清单为准（卸了就
+/// 消失），其余插件区行原样保留；同 id 新清单优先、不重复列。
+List<SiteGridEntry> mergePluginZoneEntries({
+  required List<SiteGridEntry> current,
+  required List<SiteGridEntry> fresh,
+  required bool Function(String id) isHikerId,
+}) {
+  final freshIds = {for (final entry in fresh) entry.id};
+  return [
+    for (final entry in current)
+      if (entry.zone == SiteGridZone.plugin &&
+          !entry.id.startsWith('idj_') &&
+          !isHikerId(entry.id) &&
+          !freshIds.contains(entry.id))
+        entry,
+    ...fresh,
+  ];
+}
+
 /// 卸载确认框（「我的」页插件管理区段已装网格与市场卡共用）：说清后果——站
 /// 从列表移除、运行数据保留、重装可恢复。
 Future<bool> confirmUninstallPlugin(BuildContext context, String name) async {
