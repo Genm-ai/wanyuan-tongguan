@@ -1077,6 +1077,15 @@ class _CloudPan115OfflinePageState extends State<CloudPan115OfflinePage> {
                   // 没失败任务时禁用如实，不假装能清。
                   OutlinedButton(
                     key: const ValueKey('pan115-clear-failed'),
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      minimumSize: const Size(0, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
                     onPressed: failedTasks.isEmpty || _clearingFailed
                         ? null
                         : () => unawaited(_clearFailed()),
