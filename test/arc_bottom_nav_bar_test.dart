@@ -28,6 +28,17 @@ void main() {
     expect(colors.length, all.length, reason: '每签图标色不重样');
   });
 
+  /// 长按住中间圆钮打开弧形导航（不松手）：松手弧就消失，
+  /// 故打开态断言都须在按住期间做。
+  Future<TestGesture> holdArc(WidgetTester tester) async {
+    final gesture = await tester.startGesture(
+      tester.getCenter(find.byKey(const Key('arc_nav_drama_center'))),
+    );
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump();
+    return gesture;
+  }
+
   Widget host({
     String initial = 'home',
     void Function(String)? onPicked,
@@ -61,68 +72,86 @@ void main() {
     expect(picked, 'mine');
   });
 
-  testWidgets('长按中间圆钮弹出弧形导航，其余页签沿弧排布，点页签直达收起', (tester) async {
+  test('弧横向半径=屏宽一半，两端落在左右边缘（用户令）', () {
+    expect(arcNavRadiusForWidth(390), 195);
+    expect(arcNavRadiusForWidth(430), 215);
+    // 圆心在屏宽正中，半径半屏宽即左端 x=0、右端 x=屏宽。
+    expect(390 / 2 - arcNavRadiusForWidth(390), 0);
+    expect(390 / 2 + arcNavRadiusForWidth(390), 390);
+  });
+
+  testWidgets('长按弹出贴左右边缘的弧形导航，滑动切页松手消失', (tester) async {
+    // 手机尺寸面：弧半径=195 贴左右边，纵向压扁后顶心仍低。
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     String? picked;
     bool? dramaFullscreen;
     await tester.pumpWidget(
       host(onPicked: (id) => picked = id, onDrama: (f) => dramaFullscreen = f),
     );
-    await tester.longPress(find.byKey(const Key('arc_nav_drama_center')));
-    await tester.pumpAndSettle();
+    final gesture = await holdArc(tester);
     // 弧顶心大字 + 弧上页签都在。
     expect(find.byKey(const Key('arc_dial_apex_label')), findsOneWidget);
     // 全部透明不模糊（用户令）：转盘背景无毛玻璃模糊层，
     // 底下页面原样清晰透出。
     expect(find.byType(BackdropFilter), findsNothing);
     // 弧度降低（用户令半圆弧度太高）：纵向压扁成浅弧，
-    // 顶心页签离屏底明显低于正半圆时的位置（600 高测试面
-    // 正半圆顶心约 y=346，压扁后应落在 y>400 的低处）。
+    // 顶心离屏底约 64+195*0.62≈185，844 高面上 y≈659，
+    // 明显低于正半圆（y≈585）的位置。
     expect(kArcNavVerticalScale, lessThan(0.7));
     final apexCenter = tester.getCenter(
       find.byKey(const Key('arc_dial_drama')),
     );
-    expect(apexCenter.dy, greaterThan(400));
+    expect(apexCenter.dy, greaterThan(620));
+    expect(apexCenter.dx, closeTo(195, 1));
     for (final id in ['drama', 'film', 'actress', 'cloud']) {
       expect(find.byKey(Key('arc_dial_$id')), findsOneWidget, reason: id);
     }
     expect(find.text('点播'), findsOneWidget);
 
-    // 点弧上网盘直达并收起。
-    await tester.tap(find.byKey(const Key('arc_dial_cloud')));
-    await tester.pumpAndSettle();
+    // 不松手向左滑约三个页签位：滑到网盘，页面实时显示网盘，
+    // 弧还在；松手弧消失、停在网盘页，不误触全屏流。
+    await gesture.moveBy(const Offset(-100, 0));
+    await tester.pump();
     expect(picked, 'cloud');
+    expect(find.text('page:cloud'), findsOneWidget);
+    expect(find.byKey(const Key('arc_dial_apex_label')), findsOneWidget);
+    await gesture.up();
+    await tester.pumpAndSettle();
     expect(find.byKey(const Key('arc_dial_apex_label')), findsNothing);
+    expect(find.text('page:cloud'), findsOneWidget);
     expect(dramaFullscreen, isNull);
   });
 
-  testWidgets('弧形导航拖动转动，页面跟着旋转到的页签变化', (tester) async {
+  testWidgets('弧形导航滑动到哪个页签页面就显示哪个，松手消失', (tester) async {
     final pickedLog = <String>[];
     await tester.pumpWidget(host(initial: 'film', onPicked: pickedLog.add));
-    await tester.longPress(find.byKey(const Key('arc_nav_drama_center')));
-    await tester.pumpAndSettle();
+    final gesture = await holdArc(tester);
     // 当前页点播在顶心。
     expect(
       tester.widget<Text>(find.byKey(const Key('arc_dial_apex_label'))).data,
       '点播',
     );
+    expect(find.text('page:film'), findsOneWidget);
 
-    // 沿弧向左拖（逆时针）：顶心换到下一个页签演员库，页面实时切。
-    final center = tester.getCenter(find.byKey(const Key('arc_dial_film')));
-    await tester.dragFrom(
-      center + const Offset(120, 40),
-      const Offset(-160, 0),
-    );
-    await tester.pumpAndSettle();
+    // 不松手向左滑：顶心换页签，页面实时跟着显示，弧还在。
+    await gesture.moveBy(const Offset(-90, 0));
+    await tester.pump();
     expect(pickedLog, isNotEmpty);
     expect(
       tester.widget<Text>(find.byKey(const Key('arc_dial_apex_label'))).data,
       isNot('点播'),
     );
+    expect(find.text('page:film'), findsNothing);
+    expect(find.byKey(const Key('arc_dial_apex_label')), findsOneWidget);
 
-    // 点弧外空白收起，页面停在转到的页签。
-    await tester.tapAt(const Offset(30, 60));
+    // 松手半圆导航消失，页面停在滑到的页签。
+    await gesture.up();
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('arc_dial_apex_label')), findsNothing);
+    expect(find.text('page:${pickedLog.last}'), findsOneWidget);
   });
 
   testWidgets('长按不松手横拖转动弧形导航', (tester) async {
@@ -135,20 +164,17 @@ void main() {
         onDrama: (f) => dramaFullscreen = f,
       ),
     );
-    final gesture = await tester.startGesture(
-      tester.getCenter(find.byKey(const Key('arc_nav_drama_center'))),
-    );
-    await tester.pump(const Duration(milliseconds: 600));
-    await tester.pumpAndSettle();
+    final gesture = await holdArc(tester);
     expect(find.byKey(const Key('arc_dial_apex_label')), findsOneWidget);
-    // 向左横拖约两个页签位：顶心从小说转到听书方向，页面跟着切。
+    // 向左滑：顶心从小说往后转，页面跟着切。
     await gesture.moveBy(const Offset(-120, 0));
     await tester.pump();
     expect(pickedLog, isNotEmpty);
     await gesture.up();
     await tester.pumpAndSettle();
-    // 松手吸附，弧仍开着可继续转/点选，不误触全屏流。
-    expect(find.byKey(const Key('arc_dial_apex_label')), findsOneWidget);
+    // 松手弧消失、停在滑到的页签，不误触全屏流。
+    expect(find.byKey(const Key('arc_dial_apex_label')), findsNothing);
+    expect(find.text('page:${pickedLog.last}'), findsOneWidget);
     expect(dramaFullscreen, isNull);
   });
 }
