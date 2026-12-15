@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/widgets/arc_bottom_nav_bar.dart';
@@ -140,6 +142,54 @@ void main() {
     expect(find.byKey(const Key('arc_dial_cloud')), findsNothing);
     expect(find.text('page:cloud'), findsOneWidget);
     expect(dramaFullscreen, isNull);
+  });
+
+  test('页签名称内圈几何：中心朝圆心内收、转角沿弧切线（用户令）', () {
+    const center = Offset(195, 780);
+    const iconPos = Offset(195, 780 - 195 * kArcNavVerticalScale);
+    final label = arcNavInnerLabelCenter(center, iconPos);
+    expect((label - center).distance, lessThan((iconPos - center).distance));
+    expect((iconPos - label).distance, closeTo(kArcNavLabelInnerOffset, 0.001));
+    expect(label.dy, greaterThan(iconPos.dy), reason: '顶心名称在图标下方内侧');
+    // 转角沿切线：顶心水平，两侧渐转竖排且不倒置。
+    expect(arcNavLabelRotation(-math.pi / 2, 195, 121), closeTo(0, 0.001));
+    expect(arcNavLabelRotation(0, 195, 121).abs(), closeTo(math.pi / 2, 0.001));
+    expect(
+      arcNavLabelRotation(math.pi, 195, 121).abs(),
+      closeTo(math.pi / 2, 0.001),
+    );
+    for (var a = -math.pi; a <= 0; a += 0.1) {
+      expect(
+        arcNavLabelRotation(a, 195, 121).abs(),
+        lessThanOrEqualTo(math.pi / 2),
+      );
+    }
+  });
+
+  testWidgets('页签名称按弧度排在内圈、外圈无名称（用户令）', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(host());
+    final gesture = await holdArc(tester);
+    // 圆心在底栏中间圆钮处：(195, 844-64)。
+    const center = Offset(195, 780);
+    for (final id in ['drama', 'film', 'actress', 'cloud']) {
+      final iconCenter = tester.getCenter(find.byKey(Key('arc_dial_$id')));
+      final labelFinder = find.byKey(Key('arc_dial_label_$id'));
+      expect(labelFinder, findsOneWidget, reason: id);
+      final labelCenter = tester.getCenter(labelFinder);
+      expect(
+        (labelCenter - center).distance,
+        lessThan((iconCenter - center).distance),
+        reason: '$id 名称在图标内侧内圈',
+      );
+      // 名称只出现一份（内圈那份），外圈不另显。
+      expect(find.text(arcNavLabel(id)), findsOneWidget, reason: id);
+    }
+    await gesture.up();
+    await tester.pumpAndSettle();
   });
 
   testWidgets('弧形导航滑动到哪个页签页面就显示哪个，松手消失', (tester) async {

@@ -24,7 +24,7 @@ import '../actress/actress_database.dart';
 import '../actress/actress_film_library.dart';
 import '../actress/actress_magnet_import.dart';
 import '../actress/actress_magnet_web_sources.dart';
-import '../actress/actress_models.dart' show canonicalAvCodeKey;
+import '../actress/actress_models.dart' show avCodesMatch, canonicalAvCodeKey;
 import '../actress/javdb_api.dart';
 import '../auth/tg_group_auth.dart';
 import 'auto_offline.dart';
@@ -1281,6 +1281,46 @@ class MpAutoOfflineStore extends ChangeNotifier {
     final removedIds = {for (final t in removed) t.id};
     tasks = [for (final t in tasks) if (!removedIds.contains(t.id)) t];
     _tombstone(removed);
+    await save();
+    return removed;
+  }
+
+  /// 网盘离线弹窗「一键清除失败」连带清账本（2026-12-15
+  /// 用户截图令）：115 远端失败任务删掉后，按 infohash
+  /// （任务链接/失败链接/候选池）或任务名提取的番号，把
+  /// 账本里对应的**失败**记录一并删并记墓碑，订阅查新
+  /// 不会把它们建回来（重新订阅可再离线）。等待/离线中/
+  /// 已入库的同番号行一概不动；同番号还有留存行时账本
+  /// 本身挡查新重复建，不记墓碑、不关订阅。回删掉的任务。
+  Future<List<MpAutoTask>> deleteFailedTasksMatching({
+    required Set<String> infoHashes,
+    required Set<String> codes,
+  }) async {
+    await ensureLoaded();
+    final hashes = {
+      for (final h in infoHashes) h.trim().toLowerCase(),
+    }..remove('');
+    bool matches(MpAutoTask t) {
+      if (t.status != MpTaskStatus.failed) return false;
+      final links = [t.link, t.failedLink, ...t.candidateLinks];
+      if (links.any((l) => hashes.contains(pan115InfoHashOf(l)))) {
+        return true;
+      }
+      return codes.any((c) => avCodesMatch(t.code, c));
+    }
+
+    final removed = [for (final t in tasks) if (matches(t)) t];
+    if (removed.isEmpty) return const [];
+    final removedIds = {for (final t in removed) t.id};
+    tasks = [for (final t in tasks) if (!removedIds.contains(t.id)) t];
+    final remainingKeys = {
+      for (final t in tasks)
+        if (t.codeKey.isNotEmpty) t.codeKey,
+    };
+    _tombstone([
+      for (final t in removed)
+        if (t.codeKey.isEmpty || !remainingKeys.contains(t.codeKey)) t,
+    ]);
     await save();
     return removed;
   }

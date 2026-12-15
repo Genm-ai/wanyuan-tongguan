@@ -13,7 +13,9 @@ import 'editable_bottom_nav_bar.dart';
 /// 导航消失、停在滑到的页签（2026-12-15 用户令）。支持
 /// 360 度来回滑动旋转：转过头尾自动绕回、一直转一直换页签，
 /// 反向滑即反向转回（2026-12-15 用户令）。图标上方不显
-/// 页签大字（2026-12-15 用户令）。鉴权版
+/// 页签大字（2026-12-15 用户令）；页签名称按弧度排在
+/// 内圈（图标内侧朝圆心方向、沿弧切线转角），外圈不
+/// 显示名称（2026-12-15 用户令）。鉴权版
 /// 不用此栏（仍分组底栏），
 /// 测试版其余整树与鉴权版同版覆盖，只差导航。
 ///
@@ -82,6 +84,37 @@ double arcNavWrappedDelta(double index, double rotation) {
 
 /// 旋转量对应的顶心页签下标（360 度取模，负向转也绕回）。
 int arcNavApexIndex(double rotation) => rotation.round() % kArcNavTabIds.length;
+
+/// 页签名称内圈偏移（2026-12-15 用户令：名称按弧度显示
+/// 在内圈、外圈不显示）：名称中心沿圆心方向比图标中心
+/// 内收这么多像素，排在图标内侧的内圈上。
+const double kArcNavLabelInnerOffset = 38;
+
+/// 名称中心：图标中心朝圆心内收 [kArcNavLabelInnerOffset]，
+/// 恒比图标更靠近圆心（内圈），外圈不出现名称。
+Offset arcNavInnerLabelCenter(Offset center, Offset iconPos) {
+  final delta = iconPos - center;
+  final dist = delta.distance;
+  if (dist == 0) return iconPos;
+  return iconPos - delta / dist * kArcNavLabelInnerOffset;
+}
+
+/// 名称转角：沿椭圆弧切线排（按弧度显示），归一到
+/// [-90°, 90°] 保证字不倒置。顶心处为 0（水平），
+/// 两侧渐转竖排跟弧走。
+double arcNavLabelRotation(double angle, double radius, double vRadius) {
+  var rotation = math.atan2(
+    vRadius * math.cos(angle),
+    -radius * math.sin(angle),
+  );
+  while (rotation > math.pi / 2) {
+    rotation -= math.pi;
+  }
+  while (rotation <= -math.pi / 2) {
+    rotation += math.pi;
+  }
+  return rotation;
+}
 
 class ArcBottomNavBar extends StatefulWidget {
   const ArcBottomNavBar({
@@ -312,7 +345,8 @@ class _ArcBottomNavBarState extends State<ArcBottomNavBar> {
 /// 两端落在手机左、右边缘；纵向按 kArcNavVerticalScale 压扁
 /// 成浅弧（弧度太高用户令降低），页签沿上半弧排布，弧顶心
 /// （正上方）为当前页签。360 度来回滑动旋转、转过头尾绕回，
-/// 页面实时跟着顶心页签变，松手转盘消失。图标上方不显大字。
+/// 页面实时跟着顶心页签变，松手转盘消失。图标上方不显大字，
+/// 页签名称按弧度排在内圈（图标内侧朝圆心），外圈无名称。
 class _ArcDial extends StatefulWidget {
   const _ArcDial({
     super.key,
@@ -465,17 +499,17 @@ class _ArcDialState extends State<_ArcDial> {
               ),
             ),
           ),
-          // 图标上方不显页签大字（用户令）：只留弧上图标
-          // 与图标下方小字，顶心靠放大+光晕认当前页签。
-          // 沿弧排布的页签。
+          // 图标上方不显页签大字（用户令）；页签名称按弧度
+          // 排在内圈（图标内侧朝圆心、沿切线转角），外圈
+          // 不显示名称。顶心靠放大+光晕认当前页签。
           for (var i = 0; i < kArcNavTabIds.length; i++)
-            _arcItem(i, center, radius, vRadius),
+            ..._arcItem(i, center, radius, vRadius),
         ],
       ),
     );
   }
 
-  Widget _arcItem(int i, Offset center, double radius, double vRadius) {
+  List<Widget> _arcItem(int i, Offset center, double radius, double vRadius) {
     final id = kArcNavTabIds[i];
     final def = bottomNavTabDef(id);
     // 顶心为 -90°，环形下标差乘间隔沿弧展开（360 度循环，
@@ -484,7 +518,7 @@ class _ArcDialState extends State<_ArcDial> {
     final angle = -math.pi / 2 + delta * _step;
     final dist = delta.abs();
     // 超出半圆可见范围（约 ±80°）不画。
-    if (dist * _step > 1.42) return const SizedBox.shrink();
+    if (dist * _step > 1.42) return const [];
     final pos = Offset(
       center.dx + radius * math.cos(angle),
       center.dy + vRadius * math.sin(angle),
@@ -493,27 +527,29 @@ class _ArcDialState extends State<_ArcDial> {
     final scale = (1.25 - dist * 0.16).clamp(0.72, 1.25);
     final opacity = (1.0 - dist * 0.22).clamp(0.35, 1.0);
     const itemSize = 64.0;
-    return Positioned(
-      left: pos.dx - itemSize / 2,
-      top: pos.dy - itemSize / 2,
-      width: itemSize,
-      height: itemSize,
-      child: Opacity(
-        opacity: opacity,
-        child: Transform.scale(
-          scale: scale,
-          child: GestureDetector(
-            key: Key('arc_dial_$id'),
-            behavior: HitTestBehavior.opaque,
-            onTap: () => widget.onPick(id),
-            onPanStart: (d) => _panStart(d, center),
-            onPanUpdate: (d) => _panUpdate(d, center),
-            onPanEnd: _panEnd,
-            onPanCancel: _panCancel,
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Container(
+    final labelPos = arcNavInnerLabelCenter(center, pos);
+    const labelWidth = 72.0;
+    const labelHeight = 20.0;
+    return [
+      Positioned(
+        left: pos.dx - itemSize / 2,
+        top: pos.dy - itemSize / 2,
+        width: itemSize,
+        height: itemSize,
+        child: Opacity(
+          opacity: opacity,
+          child: Transform.scale(
+            scale: scale,
+            child: GestureDetector(
+              key: Key('arc_dial_$id'),
+              behavior: HitTestBehavior.opaque,
+              onTap: () => widget.onPick(id),
+              onPanStart: (d) => _panStart(d, center),
+              onPanUpdate: (d) => _panUpdate(d, center),
+              onPanEnd: _panEnd,
+              onPanCancel: _panCancel,
+              child: Center(
+                child: Container(
                   width: 42,
                   height: 42,
                   decoration: BoxDecoration(
@@ -555,9 +591,30 @@ class _ArcDialState extends State<_ArcDial> {
                     ],
                   ),
                 ),
-                const SizedBox(height: 2),
-                Text(
+              ),
+            ),
+          ),
+        ),
+      ),
+      // 名称内圈（用户令）：中心朝圆心内收、沿弧切线转角，
+      // 外圈不出现名称；不挡手势（点选/拖转走图标与背景）。
+      Positioned(
+        left: labelPos.dx - labelWidth / 2,
+        top: labelPos.dy - labelHeight / 2,
+        width: labelWidth,
+        height: labelHeight,
+        child: IgnorePointer(
+          child: Opacity(
+            opacity: opacity,
+            child: Transform.rotate(
+              angle: arcNavLabelRotation(angle, radius, vRadius),
+              child: Transform.scale(
+                scale: scale,
+                child: Text(
                   arcNavLabel(id),
+                  key: Key('arc_dial_label_$id'),
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: apex ? FontWeight.w700 : FontWeight.w500,
@@ -567,12 +624,12 @@ class _ArcDialState extends State<_ArcDial> {
                     shadows: const [Shadow(blurRadius: 8, color: Colors.black)],
                   ),
                 ),
-              ],
+              ),
             ),
           ),
         ),
       ),
-    );
+    ];
   }
 }
 

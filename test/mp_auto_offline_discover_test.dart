@@ -292,6 +292,55 @@ void main() {
     expect(await reloaded.deleteSubscription('code:DEL1'), isFalse);
   });
 
+  test('一键清除失败连带清账本：只删对应失败记墓碑不动等待已入库', () async {
+    SharedPreferences.setMockInitialValues({
+      'mp_auto_tasks_v1': jsonEncode([
+        const MpAutoTask(id: 'f1', code: 'FAIL-001', title: '失败作一',
+            status: MpTaskStatus.failed,
+            link: 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA').toJson(),
+        const MpAutoTask(id: 'f2', code: 'FAIL-002', title: '失败作二',
+            status: MpTaskStatus.failed).toJson(),
+        const MpAutoTask(id: 'w1', code: 'FAIL-002', title: '失败作二',
+            status: MpTaskStatus.waiting).toJson(),
+        const MpAutoTask(id: 'i1', code: 'KEEP-003', title: '已入库作',
+            status: MpTaskStatus.ingested,
+            link: 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA').toJson(),
+        const MpAutoTask(id: 'f3', code: 'OTHER-004', title: '无关失败作',
+            status: MpTaskStatus.failed).toJson(),
+      ]),
+      'mp_auto_subs_v1': jsonEncode([
+        const MpSubscription(kind: MpSubKind.code, key: 'code:FAIL1',
+            name: '失败作一', code: 'FAIL-001').toJson(),
+        const MpSubscription(kind: MpSubKind.code, key: 'code:FAIL2',
+            name: '失败作二', code: 'FAIL-002').toJson(),
+      ]),
+    });
+    final store = MpAutoOfflineStore();
+    // f1 按 infohash 命中，f2 按番号命中；同 hash 的已入库 i1、
+    // 同番号的等待 w1、无关失败 f3 都不动。
+    final removed = await store.deleteFailedTasksMatching(
+      infoHashes: {'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'},
+      codes: {'FAIL-002'},
+    );
+    expect(removed.map((t) => t.id), containsAll(['f1', 'f2']));
+    expect(removed.length, 2);
+    expect(store.tasks.map((t) => t.id), containsAll(['w1', 'i1', 'f3']));
+    expect(store.tasks.length, 3);
+    // f1 删完同番号无留存：记墓碑+关订阅防查新复活；
+    // f2 同番号还有等待行：不记墓碑、不关订阅。
+    expect(store.deletedKeys, contains('FAIL1'));
+    expect(store.deletedKeys, isNot(contains('FAIL2')));
+    expect(store.subs.firstWhere((e) => e.code == 'FAIL-001').enabled,
+        isFalse);
+    expect(store.subs.firstWhere((e) => e.code == 'FAIL-002').enabled,
+        isTrue);
+    // 墓碑落盘。
+    final reloaded = MpAutoOfflineStore();
+    await reloaded.ensureLoaded();
+    expect(reloaded.deletedKeys, contains('FAIL1'));
+    expect(reloaded.tasks.map((t) => t.id), containsAll(['w1', 'i1', 'f3']));
+  });
+
   testWidgets('任务列表删除离线任务与清空本类', (tester) async {
     SharedPreferences.setMockInitialValues({});
     tester.view.physicalSize = const Size(400, 900);

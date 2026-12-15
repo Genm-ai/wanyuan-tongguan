@@ -38,6 +38,7 @@ import 'cloud_drive_types.dart';
 import 'cloud_provider_pikpak.dart';
 import 'cloud_providers.dart';
 import 'magnet_offline.dart';
+import 'mp_auto_offline.dart';
 import 'torrent_file.dart';
 import 'torrent_scan.dart';
 
@@ -52,6 +53,19 @@ typedef Pan115ClipboardReader = Future<String?> Function();
 
 /// 删除一条离线任务：回 true 才算真删成。
 typedef Pan115TaskDeleter = Future<bool> Function(Pan115OfflineTask task);
+
+/// 一键清除失败连带清自动化账本：入参是 115 远端真删成的
+/// 失败任务，回账本里一并删掉的失败记录条数（记墓碑防
+/// 订阅查新复活，口径见 MpAutoOfflineStore）。
+typedef Pan115FailedAutoClearer =
+    Future<int> Function(List<Pan115OfflineTask> cleared);
+
+/// 任务列表里的离线失败任务（一键清除失败只清这些，
+/// 等待/下载中/已完成一概不动）。
+List<Pan115OfflineTask> pan115FailedTasksOf(List<Pan115OfflineTask> tasks) => [
+  for (final t in tasks)
+    if (t.failed) t,
+];
 
 /// 离线提交目标：按已登录网盘自动扩展（2026-12-12
 /// 用户令）：登入哪家出哪家档，档位行按本枚举顺序
@@ -107,6 +121,7 @@ class CloudPan115OfflinePage extends StatefulWidget {
     this.guangyaSubmit,
     this.loadTargets,
     this.deleteTask,
+    this.clearFailedAutoTasks,
   });
 
   /// 注入接缝（组件测试用）；为空走引擎单例的生产实现。
@@ -145,6 +160,10 @@ class CloudPan115OfflinePage extends StatefulWidget {
 
   /// 删任务接缝（测试注入）；为空走 115 离线客户端。
   final Pan115TaskDeleter? deleteTask;
+
+  /// 一键清除失败连带清账本接缝（测试注入）；为空走
+  /// 自动化离线账本单例。
+  final Pan115FailedAutoClearer? clearFailedAutoTasks;
 
   static Future<List<Pan115OfflineTask>> _defaultLoadTasks() async {
     final engine = await CloudDriveFactory.engine();
@@ -225,6 +244,21 @@ class CloudPan115OfflinePage extends StatefulWidget {
     return client.deleteTask(task.infoHash);
   }
 
+  /// 一键清除失败连带清账本（生产）：按 infohash/任务名
+  /// 番号删账本对应失败记录并记墓碑，防订阅查新复活。
+  static Future<int> _defaultClearFailedAutoTasks(
+    List<Pan115OfflineTask> cleared,
+  ) async {
+    final removed = await MpAutoOfflineStore.instance.deleteFailedTasksMatching(
+      infoHashes: {for (final t in cleared) t.infoHash},
+      codes: {
+        for (final t in cleared)
+          if (pan115ExtractCode(t.name) != null) pan115ExtractCode(t.name)!,
+      },
+    );
+    return removed.length;
+  }
+
   static Future<String?> _defaultClipboard() async {
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     return data?.text;
@@ -284,6 +318,7 @@ class _CloudPan115OfflinePageState extends State<CloudPan115OfflinePage> {
   PanOfflineTarget _target = PanOfflineTarget.pan115;
   Set<PanOfflineTarget>? _targets;
   bool _deletingTask = false;
+  bool _clearingFailed = false;
 
   Pan115TasksLoader get _loadTasks =>
       widget.loadTasks ?? CloudPan115OfflinePage._defaultLoadTasks;
@@ -313,6 +348,9 @@ class _CloudPan115OfflinePageState extends State<CloudPan115OfflinePage> {
 
   Pan115TaskDeleter get _deleteTask =>
       widget.deleteTask ?? CloudPan115OfflinePage._defaultDeleteTask;
+  Pan115FailedAutoClearer get _clearFailedAutoTasks =>
+      widget.clearFailedAutoTasks ??
+      CloudPan115OfflinePage._defaultClearFailedAutoTasks;
   Pan115ClipboardReader get _clipboard =>
       widget.readClipboard ?? CloudPan115OfflinePage._defaultClipboard;
   Pan115TorrentPicker get _pickTorrents =>
@@ -717,6 +755,85 @@ class _CloudPan115OfflinePageState extends State<CloudPan115OfflinePage> {
     }
   }
 
+  /// 一键清除失败（2026-12-15 用户截图令「这里要添加一键
+  /// 清楚失败的」）：只清离线失败任务，逐条走 task_del
+  /// （flag 0 只删任务记录不删网盘文件），等待/下载中/
+  /// 已完成不动；没 infohash 的接口删不了、留行明说。
+  /// 远端真删成的连带清自动化账本对应失败记录并记墓碑，
+  /// 防订阅查新复活。清前确认报条数，清完报清了几条。
+  Future<void> _clearFailed() async {
+    if (_clearingFailed || _deletingTask) return;
+    final failed = pan115FailedTasksOf(_tasks ?? const []);
+    if (failed.isEmpty) return;
+    final noHash = failed.where((t) => t.infoHash.trim().isEmpty).length;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => XpAlertDialog(
+        title: const Text('一键清除失败任务？'),
+        content: Text(
+          '将清除 ${failed.length} 条离线失败任务。'
+          '只删任务记录，不删网盘文件；等待中、下载中、'
+          '已完成的任务不动。'
+          '${noHash > 0 ? '其中 $noHash 条没有 infohash，接口删不了，会留在列表里。' : ''}'
+          '对应的自动化离线失败记录一并删除，订阅查新不会'
+          '把它们建回来（重新订阅可再离线）。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('pan115-clear-failed-confirm'),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('清除失败'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _clearingFailed = true);
+    final cleared = <Pan115OfflineTask>[];
+    var notCleared = 0;
+    for (final task in failed) {
+      if (task.infoHash.trim().isEmpty) {
+        notCleared++;
+        continue;
+      }
+      try {
+        if (await _deleteTask(task)) {
+          cleared.add(task);
+        } else {
+          notCleared++;
+        }
+      } catch (_) {
+        notCleared++;
+      }
+    }
+    var autoNote = '';
+    if (cleared.isNotEmpty) {
+      try {
+        await _clearFailedAutoTasks(cleared);
+      } catch (_) {
+        autoNote = '；自动化账本清理失败，订阅查新可能还会建回来';
+      }
+    }
+    if (!mounted) return;
+    final clearedHashes = {for (final t in cleared) t.infoHash};
+    setState(() {
+      _clearingFailed = false;
+      _tasks = [
+        for (final t in _tasks ?? const <Pan115OfflineTask>[])
+          if (!(t.failed && clearedHashes.contains(t.infoHash))) t,
+      ];
+    });
+    _snack(
+      '已清除 ${cleared.length} 条离线失败任务'
+      '${notCleared > 0 ? '，$notCleared 条没清掉还在列表里' : ''}'
+      '$autoNote',
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (widget.embedded) return _buildBody();
@@ -781,6 +898,7 @@ class _CloudPan115OfflinePageState extends State<CloudPan115OfflinePage> {
     }
     final tasks = _tasks;
     final rows = tasks ?? const <Pan115OfflineTask>[];
+    final failedTasks = pan115FailedTasksOf(rows);
     final isPikpak = _target != PanOfflineTarget.pan115;
     return RefreshIndicator(
       onRefresh: _refresh,
@@ -941,13 +1059,36 @@ class _CloudPan115OfflinePageState extends State<CloudPan115OfflinePage> {
             ),
             const SizedBox(height: 8),
           ],
-          if (!isPikpak && _quota != null)
+          if (!isPikpak && tasks != null)
             Padding(
-              key: const ValueKey('pan115-offline-quota'),
               padding: const EdgeInsets.only(bottom: 12),
-              child: Text(
-                '离线配额：已用 ${_quota!.used} / 共 ${_quota!.total}',
-                style: const TextStyle(fontWeight: FontWeight.bold),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: _quota == null
+                        ? const SizedBox.shrink()
+                        : Text(
+                            '离线配额：已用 ${_quota!.used} / 共 ${_quota!.total}',
+                            key: const ValueKey('pan115-offline-quota'),
+                            style: const TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                  ),
+                  // 一键清除失败（2026-12-15 用户截图令）：
+                  // 没失败任务时禁用如实，不假装能清。
+                  OutlinedButton(
+                    key: const ValueKey('pan115-clear-failed'),
+                    onPressed: failedTasks.isEmpty || _clearingFailed
+                        ? null
+                        : () => unawaited(_clearFailed()),
+                    child: Text(
+                      _clearingFailed
+                          ? '清除中…'
+                          : failedTasks.isEmpty
+                          ? '一键清除失败'
+                          : '一键清除失败（${failedTasks.length}）',
+                    ),
+                  ),
+                ],
               ),
             ),
           if (!isPikpak && tasks != null && rows.isEmpty)
