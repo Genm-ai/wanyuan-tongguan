@@ -453,11 +453,15 @@ class _PlayletDanmakuLayerState extends State<PlayletDanmakuLayer>
 
   void _scheduleEntries() {
     _entries = List.of(widget.entries);
-    final sorted = List.of(_entries)
-      ..sort((a, b) {
-        final offset = a.offsetMs.compareTo(b.offsetMs);
-        return offset == 0 ? a.id.compareTo(b.id) : offset;
-      });
+    // 弹幕屏蔽词：命中的整条不进调度（滚动与静态同口径）。
+    final sorted =
+        _entries
+            .where((entry) => !widget.settings.isBlocked(entry.text))
+            .toList()
+          ..sort((a, b) {
+            final offset = a.offsetMs.compareTo(b.offsetMs);
+            return offset == 0 ? a.id.compareTo(b.id) : offset;
+          });
     // 静态弹幕（顶部/底部）不进滚动调度，单独走静态窗口。
     _staticEntries = [
       for (final entry in sorted)
@@ -560,8 +564,7 @@ class _PlayletDanmakuLayerState extends State<PlayletDanmakuLayer>
     // 静态弹幕：窗口 [offsetMs, offsetMs + 静态时长)；同模式按 offset
     // 顺序逐条占行，过期释放行位。
     final staticVisible = <_StaticPlacement>[];
-    final staticDurationMs =
-        widget.settings.staticDurationSecClamped * 1000;
+    final staticDurationMs = widget.settings.staticDurationSecClamped * 1000;
     final lanesUsed = <int, int>{4: 0, 5: 0};
     for (final entry in _staticEntries) {
       if (entry.offsetMs > now) {

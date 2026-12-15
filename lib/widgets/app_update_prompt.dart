@@ -141,6 +141,14 @@ class _AppUpdateDialogState extends State<_AppUpdateDialog> {
               '当前版本 ${widget.current} → 最新版本 ${latest.version}',
               style: const TextStyle(fontSize: 13),
             ),
+            if (appUpdateMetaLine(latest) != null) ...[
+              const SizedBox(height: 6),
+              Text(
+                appUpdateMetaLine(latest)!,
+                key: const ValueKey('app-update-meta'),
+                style: const TextStyle(fontSize: 13),
+              ),
+            ],
             if (widget.force) ...[
               const SizedBox(height: 8),
               Text(
@@ -170,10 +178,7 @@ class _AppUpdateDialogState extends State<_AppUpdateDialog> {
               const SizedBox(height: 8),
               Text(
                 _error!,
-                style: TextStyle(
-                  color: XpPalette.destructiveInk,
-                  fontSize: 12,
-                ),
+                style: TextStyle(color: XpPalette.destructiveInk, fontSize: 12),
               ),
             ],
           ],

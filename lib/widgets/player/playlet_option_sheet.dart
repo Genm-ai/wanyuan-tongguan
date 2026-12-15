@@ -20,21 +20,96 @@ Future<double?> showPlayletRateSheet(
 }) => _showOptionSheet<double>(
   context,
   dark: dark,
-  child: PlayletOptionSheet<double>(
-    sheetKey: 'player-rate-sheet',
-    title: '倍速',
-    dark: dark,
-    isSelected: (value) => value == rate,
-    options: [
-      for (final value in PlayerPreferences.playbackRates)
-        PlayletOption(
-          // 档位文案用 chip 形（1x 而不是底栏上的「倍速」）。
-          label: '${formatPlaybackRate(value)}x',
-          value: value,
-        ),
-    ],
-  ),
+  child: _PlayletRateSheet(rate: rate, dark: dark),
 );
+
+/// 倍速弹层：常规档位 + 自定义微调（滑杆 0.01 步进、两侧 ± 钮，
+/// 松手/点按即生效并收起；当前是自定义值时档位不误标选中）。
+class _PlayletRateSheet extends StatefulWidget {
+  const _PlayletRateSheet({required this.rate, required this.dark});
+
+  final double rate;
+  final bool dark;
+
+  @override
+  State<_PlayletRateSheet> createState() => _PlayletRateSheetState();
+}
+
+class _PlayletRateSheetState extends State<_PlayletRateSheet> {
+  late double _custom = normalizePlaybackRate(widget.rate);
+
+  void _apply(double value) =>
+      Navigator.pop(context, normalizePlaybackRate(value));
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        PlayletOptionSheet<double>(
+          sheetKey: 'player-rate-sheet',
+          title: '倍速',
+          dark: widget.dark,
+          shrinkWrap: true,
+          isSelected: (value) => value == widget.rate,
+          options: [
+            for (final value in PlayerPreferences.playbackRates)
+              PlayletOption(
+                label: '${formatPlaybackRate(value)}x',
+                value: value,
+              ),
+          ],
+        ),
+        SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+            child: Row(
+              children: [
+                const Text(
+                  '自定义',
+                  style: TextStyle(fontSize: 15, color: Colors.white),
+                ),
+                IconButton(
+                  key: const ValueKey('player-rate-custom-minus'),
+                  icon: const Icon(Icons.remove, color: Colors.white),
+                  onPressed: () => _apply(_custom - 0.01),
+                ),
+                Expanded(
+                  child: Slider(
+                    key: const ValueKey('player-rate-custom-slider'),
+                    value: _custom,
+                    min: 0.5,
+                    max: 3,
+                    divisions: 250,
+                    label: '${formatPlaybackRate(_custom)}x',
+                    activeColor: const Color(0xFFFA6725),
+                    onChanged: (value) =>
+                        setState(() => _custom = normalizePlaybackRate(value)),
+                    onChangeEnd: _apply,
+                  ),
+                ),
+                IconButton(
+                  key: const ValueKey('player-rate-custom-plus'),
+                  icon: const Icon(Icons.add, color: Colors.white),
+                  onPressed: () => _apply(_custom + 0.01),
+                ),
+                SizedBox(
+                  width: 52,
+                  child: Text(
+                    '${formatPlaybackRate(_custom)}x',
+                    textAlign: TextAlign.end,
+                    style: const TextStyle(fontSize: 15, color: Colors.white),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
+}
 
 Future<EpisodeVariant?> showPlayletQualitySheet(
   BuildContext context, {
@@ -82,6 +157,7 @@ class PlayletOptionSheet<T> extends StatelessWidget {
     required this.isSelected,
     required this.sheetKey,
     this.dark = true,
+    this.shrinkWrap = false,
   });
 
   final String title;
@@ -94,6 +170,10 @@ class PlayletOptionSheet<T> extends StatelessWidget {
 
   /// 深色（`#1C1C1C`）或浅色（`#FAFAFA`）皮肤，与视频设置面板同源。
   final bool dark;
+
+  /// 嵌在别的 Column 里（如倍速弹层下方还有自定义行）时列表按内容收紧，
+  /// 不用 Flexible 抢高度，避免无界高度溢出。
+  final bool shrinkWrap;
 
   static const _accent = Color(0xFFFA6725);
 
@@ -134,46 +214,45 @@ class PlayletOptionSheet<T> extends StatelessWidget {
             ),
           ),
         ),
-        Flexible(
-          child: ListView.builder(
-            shrinkWrap: true,
-            padding: const EdgeInsets.only(bottom: 8),
-            itemCount: options.length,
-            itemBuilder: (context, index) {
-              final option = options[index];
-              final selected = isSelected(option.value);
-              return InkWell(
-                key: ValueKey('$sheetKey-$index'),
-                onTap: () => Navigator.pop(context, option.value),
-                child: SizedBox(
-                  height: 48,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 20),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            option.label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 15,
-                              color: selected ? _accent : _foreground,
-                            ),
-                          ),
-                        ),
-                        if (selected)
-                          const Icon(Icons.check, size: 18, color: _accent),
-                      ],
+        if (shrinkWrap) _optionsList() else Flexible(child: _optionsList()),
+      ],
+    ),
+  );
+
+  Widget _optionsList() => ListView.builder(
+    shrinkWrap: true,
+    padding: const EdgeInsets.only(bottom: 8),
+    itemCount: options.length,
+    itemBuilder: (context, index) {
+      final option = options[index];
+      final selected = isSelected(option.value);
+      return InkWell(
+        key: ValueKey('$sheetKey-$index'),
+        onTap: () => Navigator.pop(context, option.value),
+        child: SizedBox(
+          height: 48,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    option.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 15,
+                      color: selected ? _accent : _foreground,
                     ),
                   ),
                 ),
-              );
-            },
+                if (selected) const Icon(Icons.check, size: 18, color: _accent),
+              ],
+            ),
           ),
         ),
-      ],
-    ),
+      );
+    },
   );
 }
 

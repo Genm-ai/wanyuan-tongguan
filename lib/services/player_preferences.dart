@@ -323,10 +323,10 @@ class DecoderPreferenceCache {
   }
 }
 
+/// 倍速归一：常规档位之外允许 0.01 微调自定义（如 1.03，借鉴糖果
+/// 自定义倍速，自研实现），钳在 0.5..3 并四舍五入到百分位落盘，
+/// 切集/重启保持，不再吸附回最近档位。
 double normalizePlaybackRate(double value) {
   if (!value.isFinite || value <= 0) return 1;
-  return PlayerPreferences.playbackRates.reduce(
-    (best, candidate) =>
-        (candidate - value).abs() < (best - value).abs() ? candidate : best,
-  );
+  return (value.clamp(0.5, 3.0) * 100).round() / 100;
 }

@@ -36,6 +36,8 @@ class DanmakuSettings {
     this.fontWeightValue = 400,
     this.strokeWidth = 0,
     this.displayAreaPercent = 0,
+    this.blockEnabled = true,
+    this.blockWords = const [],
   });
 
   /// 0..255；面板以 20..100% 呈现。
@@ -82,6 +84,34 @@ class DanmakuSettings {
   /// 非 0 时钳 10..100，轨道数按屏高 × 本值% / 行距算。
   final int displayAreaPercent;
 
+  /// 弹幕屏蔽总开关（借鉴糖果弹幕屏蔽：独立开关+屏蔽词+计数，自研实现）。
+  /// 关掉时屏蔽词保留但不生效。
+  final bool blockEnabled;
+
+  /// 屏蔽词表：弹幕文本包含任一词（不分大小写）就不显示。
+  final List<String> blockWords;
+
+  /// 屏蔽词归一：去空白、去重（不分大小写）、单词截 30 字、最多 100 个。
+  static List<String> normalizeBlockWords(Iterable<String> words) {
+    final seen = <String>{};
+    final out = <String>[];
+    for (final raw in words) {
+      var word = raw.trim();
+      if (word.isEmpty) continue;
+      if (word.length > 30) word = word.substring(0, 30);
+      if (!seen.add(word.toLowerCase())) continue;
+      out.add(word);
+      if (out.length >= 100) break;
+    }
+    return List.unmodifiable(out);
+  }
+
+  bool isBlocked(String text) {
+    if (!blockEnabled || blockWords.isEmpty || text.isEmpty) return false;
+    final lower = text.toLowerCase();
+    return blockWords.any((w) => lower.contains(w.toLowerCase()));
+  }
+
   /// 官方键之外的本地开关（官方气泡底色写死）。
   static const transparentKey = 'key_bg_transparent';
 
@@ -109,8 +139,7 @@ class DanmakuSettings {
       100;
 
   int get fontPercentClamped => fontPercent.clamp(50, 200);
-  int get fullscreenFontPercentClamped =>
-      fullscreenFontPercent.clamp(50, 250);
+  int get fullscreenFontPercentClamped => fullscreenFontPercent.clamp(50, 250);
   double get scrollDurationSecClamped =>
       normalizeScrollDurationSec(scrollDurationSec);
   double get staticDurationSecClamped => staticDurationSec.clamp(2.0, 10.0);
@@ -160,6 +189,8 @@ class DanmakuSettings {
     int? fontWeightValue,
     double? strokeWidth,
     int? displayAreaPercent,
+    bool? blockEnabled,
+    List<String>? blockWords,
   }) => DanmakuSettings(
     alpha: alpha ?? this.alpha,
     speedTier: speedTier ?? this.speedTier,
@@ -188,6 +219,8 @@ class DanmakuSettings {
     displayAreaPercent: normalizeDisplayAreaPercent(
       displayAreaPercent ?? this.displayAreaPercent,
     ),
+    blockEnabled: blockEnabled ?? this.blockEnabled,
+    blockWords: normalizeBlockWords(blockWords ?? this.blockWords),
   );
 
   /// 官方 `a(alpha)=(alpha*100+127)/255`：不透明度百分比。
@@ -214,27 +247,29 @@ class DanmakuSettings {
       sizeTier: read('key_text_size', 3).clamp(1, 5),
       transparentBackground: store.getBool('$spName/$transparentKey') ?? false,
       fontPercent: read('key_font_percent', 100).clamp(50, 200),
-      fullscreenFontPercent: read('key_fullscreen_font_percent', 120).clamp(
-        50,
-        250,
-      ),
+      fullscreenFontPercent: read(
+        'key_fullscreen_font_percent',
+        120,
+      ).clamp(50, 250),
       scrollDurationSec: normalizeScrollDurationSec(
         readDouble('key_scroll_duration_sec', 0),
       ),
-      staticDurationSec: readDouble('key_static_duration_sec', 4).clamp(
-        2.0,
-        10.0,
-      ),
-      lineHeightFactor: readDouble('key_line_height_factor', 1.6).clamp(
-        1.0,
-        2.5,
-      ),
+      staticDurationSec: readDouble(
+        'key_static_duration_sec',
+        4,
+      ).clamp(2.0, 10.0),
+      lineHeightFactor: readDouble(
+        'key_line_height_factor',
+        1.6,
+      ).clamp(1.0, 2.5),
       fontWeightValue: normalizeFontWeightValue(read('key_font_weight', 400)),
-      strokeWidth: normalizeStrokeWidth(
-        readDouble('key_stroke_width', 0),
-      ),
+      strokeWidth: normalizeStrokeWidth(readDouble('key_stroke_width', 0)),
       displayAreaPercent: normalizeDisplayAreaPercent(
         read('key_display_area_percent', 0),
+      ),
+      blockEnabled: store.getBool('$spName/key_block_enabled') ?? true,
+      blockWords: normalizeBlockWords(
+        store.getStringList('$spName/key_block_words') ?? const [],
       ),
     );
   }
@@ -267,11 +302,22 @@ class DanmakuSettings {
       '$spName/key_line_height_factor',
       settings.lineHeightFactorClamped,
     );
-    await store.setInt('$spName/key_font_weight', settings.fontWeightValueClamped);
-    await store.setDouble('$spName/key_stroke_width', settings.strokeWidthClamped);
+    await store.setInt(
+      '$spName/key_font_weight',
+      settings.fontWeightValueClamped,
+    );
+    await store.setDouble(
+      '$spName/key_stroke_width',
+      settings.strokeWidthClamped,
+    );
     await store.setInt(
       '$spName/key_display_area_percent',
       settings.displayAreaPercentClamped,
+    );
+    await store.setBool('$spName/key_block_enabled', settings.blockEnabled);
+    await store.setStringList(
+      '$spName/key_block_words',
+      normalizeBlockWords(settings.blockWords),
     );
   }
 }
@@ -404,6 +450,7 @@ class _PlayletDanmakuSettingsPanelState
                         _update(_settings.copyWith(sizeTier: v.round() + 1)),
                   ),
                   _backgroundRow(),
+                  _blockRow(),
                   _sliderRow(
                     key: 'danmaku-settings-display-area',
                     label: '显示区域%',
@@ -505,7 +552,14 @@ class _PlayletDanmakuSettingsPanelState
               key: const ValueKey('danmaku-settings-reset'),
               onTap: () {
                 // 官方恢复默认回五键出厂值并 Toast「设置成功」。
-                _update(const DanmakuSettings());
+                _update(
+                  _settings.blockWords.isEmpty && _settings.blockEnabled
+                      ? const DanmakuSettings()
+                      : DanmakuSettings(
+                          blockEnabled: _settings.blockEnabled,
+                          blockWords: _settings.blockWords,
+                        ),
+                );
                 widget.onReset?.call();
               },
               child: Container(
@@ -557,6 +611,117 @@ class _PlayletDanmakuSettingsPanelState
       ),
     ),
   );
+
+  /// 弹幕屏蔽：独立开关 + 屏蔽词管理（点行进词表，词数即已屏蔽计数）。
+  Widget _blockRow() => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 2, 10, 2),
+    child: Row(
+      children: [
+        Expanded(
+          child: GestureDetector(
+            key: const ValueKey('danmaku-settings-block-words'),
+            behavior: HitTestBehavior.opaque,
+            onTap: _editBlockWords,
+            child: Text(
+              _settings.blockWords.isEmpty
+                  ? '弹幕屏蔽词（未添加）'
+                  : '弹幕屏蔽词（已屏蔽 ${_settings.blockWords.length} 个词）',
+              style: _labelStyle,
+            ),
+          ),
+        ),
+        Switch(
+          key: const ValueKey('danmaku-settings-block-enabled'),
+          value: _settings.blockEnabled,
+          onChanged: (value) =>
+              _update(_settings.copyWith(blockEnabled: value)),
+        ),
+      ],
+    ),
+  );
+
+  Future<void> _editBlockWords() async {
+    final controller = TextEditingController();
+    var words = List<String>.of(_settings.blockWords);
+    final result = await showDialog<List<String>>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('弹幕屏蔽词'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('弹幕包含这些词就不显示，一次可加多个（空格或逗号分隔）。'),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const ValueKey('danmaku-block-word-input'),
+                        controller: controller,
+                        decoration: const InputDecoration(hintText: '输入屏蔽词'),
+                      ),
+                    ),
+                    TextButton(
+                      key: const ValueKey('danmaku-block-word-add'),
+                      onPressed: () {
+                        final added = controller.text
+                            .split(RegExp(r'[\s,，、]+'))
+                            .where((w) => w.trim().isNotEmpty);
+                        setDialogState(() {
+                          words = DanmakuSettings.normalizeBlockWords([
+                            ...words,
+                            ...added,
+                          ]);
+                        });
+                        controller.clear();
+                      },
+                      child: const Text('添加'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                if (words.isEmpty)
+                  const Text('还没有屏蔽词')
+                else
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final word in words)
+                        Chip(
+                          label: Text(word),
+                          onDeleted: () => setDialogState(
+                            () =>
+                                words = words.where((w) => w != word).toList(),
+                          ),
+                        ),
+                    ],
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              key: const ValueKey('danmaku-block-word-save'),
+              onPressed: () => Navigator.pop(dialogContext, words),
+              child: const Text('保存'),
+            ),
+          ],
+        ),
+      ),
+    );
+    controller.dispose();
+    if (result != null && mounted) {
+      _update(_settings.copyWith(blockWords: result));
+    }
+  }
 
   Widget _sliderRow({
     required String key,

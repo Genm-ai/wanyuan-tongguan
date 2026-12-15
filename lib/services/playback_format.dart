@@ -9,5 +9,10 @@ String formatPlaybackTime(Duration value) {
 }
 
 /// `1` instead of `1.0`, `1.25` kept as-is — matching the official rate menus.
-String formatPlaybackRate(double rate) =>
-    rate == rate.roundToDouble() ? rate.toInt().toString() : rate.toString();
+String formatPlaybackRate(double rate) {
+  if (rate == rate.roundToDouble()) return rate.toInt().toString();
+  // 自定义倍速百分位：1.03 原样、1.50 收成 1.5，不带浮点尾巴。
+  var text = rate.toStringAsFixed(2);
+  if (text.endsWith('0')) text = text.substring(0, text.length - 1);
+  return text;
+}

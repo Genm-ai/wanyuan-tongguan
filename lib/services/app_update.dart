@@ -96,6 +96,7 @@ class AppReleaseInfo {
     this.apkName,
     this.apkSize,
     this.apkSha256,
+    this.publishedAt,
   });
 
   final AppVersion version;
@@ -107,6 +108,10 @@ class AppReleaseInfo {
   final String? apkName;
   final int? apkSize;
   final String? apkSha256;
+
+  /// Release 发布时间（GitHub `published_at`）；解析不出为 null，
+  /// 界面整行隐藏不编造。
+  final DateTime? publishedAt;
 
   bool get hasApk => apkUrl != null && apkName != null;
 }
@@ -161,6 +166,7 @@ AppReleaseInfo? selectAppRelease(List<dynamic> releasesJson) {
       apkName: apkName,
       apkSize: apkSize,
       apkSha256: apkSha256,
+      publishedAt: DateTime.tryParse(raw['published_at']?.toString() ?? ''),
     );
     if (best == null || info.version > best.version) best = info;
   }
@@ -319,7 +325,10 @@ class ResumableDownloader {
     final client = _clientFactory();
     try {
       final request = await client.getUrl(url);
-      request.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
+      request.headers.set(
+        HttpHeaders.acceptHeader,
+        'application/vnd.github+json',
+      );
       request.headers.set(HttpHeaders.userAgentHeader, 'xiuxian-app-update');
       if (existing > 0) {
         request.headers.set(HttpHeaders.rangeHeader, 'bytes=$existing-');
@@ -393,7 +402,10 @@ class AppUpdateChecker {
     final client = _clientFactory();
     try {
       final request = await client.getUrl(Uri.parse(appUpdateReleasesApiUrl));
-      request.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
+      request.headers.set(
+        HttpHeaders.acceptHeader,
+        'application/vnd.github+json',
+      );
       request.headers.set(HttpHeaders.userAgentHeader, 'xiuxian-app-update');
       final response = await request.close().timeout(
         const Duration(seconds: 30),
@@ -494,4 +506,28 @@ class AppUpdateChecker {
     }
     return file;
   }
+}
+
+/// 安装包大小人话格式（更新弹窗预显用）：85.5 MB / 512 KB / 900 B。
+String formatApkSize(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
+}
+
+/// 更新弹窗的包大小+发布时间行；两样都缺返回 null 整行隐藏，
+/// 只缺一样就只显有的一样（借鉴糖果更新弹窗，自研实现）。
+String? appUpdateMetaLine(AppReleaseInfo info) {
+  final parts = <String>[];
+  final size = info.apkSize;
+  if (size != null && size > 0) parts.add('安装包 ${formatApkSize(size)}');
+  final at = info.publishedAt?.toLocal();
+  if (at != null) {
+    String two(int v) => v.toString().padLeft(2, '0');
+    parts.add(
+      '发布于 ${at.year}-${two(at.month)}-${two(at.day)} '
+      '${two(at.hour)}:${two(at.minute)}',
+    );
+  }
+  return parts.isEmpty ? null : parts.join(' · ');
 }

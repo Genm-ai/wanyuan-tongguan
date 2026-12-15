@@ -92,20 +92,37 @@ class _CachedDramasPageState extends State<CachedDramasPage> {
       return;
     }
     await _store.removeDrama(summary.drama.id);
+    _reportFreed(summary.bytes);
+  }
+
+  /// 清理后报释放量；只删可重新下载的缓存，不动历史/收藏/配置。
+  void _reportFreed(int bytes) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已清理，释放 ${formatCacheBytes(bytes)}')),
+    );
   }
 
   Future<void> _deleteEpisode(CachedEpisode episode) async {
-    if (!await _confirm('删除这一集', '联网后可重新缓存。')) return;
+    if (!await _confirm(
+      '删除这一集',
+      '联网后可重新缓存。将释放 ${formatCacheBytes(episode.bytes)}。',
+    )) {
+      return;
+    }
     await _store.removeEpisode(episode.itemId);
+    _reportFreed(episode.bytes);
   }
 
   Future<void> _clearAll() async {
     if (!await _confirm('清空全部离线缓存', '所有已下载的剧集会从设备删除，联网后可重新缓存。')) {
       return;
     }
+    final freed = _dramas.fold(0, (sum, item) => sum + item.bytes);
     for (final summary in _dramas) {
       await _store.removeDrama(summary.drama.id);
     }
+    _reportFreed(freed);
   }
 
   /// 尚未落成 [CachedEpisode]、仍属于本剧的在途任务。

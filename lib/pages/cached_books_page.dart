@@ -88,13 +88,26 @@ class _CachedBooksPageState extends State<CachedBooksPage> {
     final confirmed = await showSettingsConfirmDialog(
       context: context,
       title: book == null ? '清空全部章节缓存' : '删除这本书的缓存',
-      message: '只清理缓存正文与目录，阅读历史和排版设置会保留。',
+      message:
+          '只清理缓存正文与目录，阅读历史和排版设置会保留。'
+          '将释放 ${formatCacheBytes((book == null ? _books.fold(0, (sum, item) => sum + item.stats.byteCount) : _books.where((item) => item.book.id == book.id).fold(0, (sum, item) => sum + item.stats.byteCount)))}。',
       confirmLabel: '删除',
       destructive: true,
     );
     if (!confirmed || !mounted) return;
+    // 清理前先记占用，清理后报释放量（借鉴糖果清缓存报释放量）。
+    final freed = book == null
+        ? _books.fold(0, (sum, item) => sum + item.stats.byteCount)
+        : _books
+              .where((item) => item.book.id == book.id)
+              .fold(0, (sum, item) => sum + item.stats.byteCount);
     try {
       await _store.clear(bookId: book?.id);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已清理，释放 ${formatCacheBytes(freed)}')),
+        );
+      }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(
