@@ -51,14 +51,15 @@ class NvkuEntryCache {
   /// 过期了先上旧页、后台悄悄刷。
   static const worksTtl = Duration(minutes: 5);
 
-  /// 作品第一页最多留 8 个 key（分类 + 搜索词组合），超了淘汰
-  /// 最久没用的一个；一页只有 30 条 Drama，内存可忽略。
-  static const _maxWorksKeys = 8;
+  /// 作品第一页最多留 32 个 key（分类 + 搜索词组合），超了
+  /// 淘汰最久没用的一个；一页只有 30 条 Drama，内存可忽略。
+  /// 8 个不够（2026-12-15 加载慢）：分类行 40 来个胶囊来回
+  /// 点，8 页缓存转眼淘汰光，每次切分类都重查转圈。
+  static const _maxWorksKeys = 32;
 
   static final _folders =
       <String, ({List<(String, int)> folders, Map<String, String> covers})>{};
-  static final _tags =
-      <String, ({String key, List<(String, int)> values})>{};
+  static final _tags = <String, ({String key, List<(String, int)> values})>{};
   static final _siteCategories =
       <String, ({List<CatalogCategory> items, bool offline})>{};
   static final _localCategories = <String, List<CatalogCategory>>{};
@@ -74,8 +75,7 @@ class NvkuEntryCache {
   /// 计数种类 + 过滤条件拼串，值 + 存入时间；5 分钟内算新鲜。
   /// 最多留 32 个 key，超了淘汰最久没用的一个。
   static const _maxCountKeys = 32;
-  static final _counts =
-      <String, ({int value, DateTime savedAt})>{};
+  static final _counts = <String, ({int value, DateTime savedAt})>{};
 
   /// 库文件指纹（mtime + 大小 + 同名 -wal 文件大小）：文件打不开/
   /// 不存在时回 ''，调用方仍按路径分 key，只是不再靠指纹防内容
@@ -105,18 +105,18 @@ class NvkuEntryCache {
     String genericTagKey = '',
   }) => '$stamp|$videoTag|$category|$genericTagKey';
 
-  static ({List<(String, int)> folders, Map<String, String> covers})?
-  folders(
+  static ({List<(String, int)> folders, Map<String, String> covers})? folders(
     String stamp, {
     String videoTag = '',
     String category = '',
     String genericTagKey = '',
-  }) => _folders[_foldersKey(
-    stamp,
-    videoTag: videoTag,
-    category: category,
-    genericTagKey: genericTagKey,
-  )];
+  }) =>
+      _folders[_foldersKey(
+        stamp,
+        videoTag: videoTag,
+        category: category,
+        genericTagKey: genericTagKey,
+      )];
 
   static void putFolders(
     String stamp, {
@@ -131,7 +131,10 @@ class NvkuEntryCache {
       videoTag: videoTag,
       category: category,
       genericTagKey: genericTagKey,
-    )] = (folders: folders, covers: covers);
+    )] = (
+      folders: folders,
+      covers: covers,
+    );
   }
 
   static String _tagsKey(String stamp, {required bool strict}) =>
@@ -165,21 +168,22 @@ class NvkuEntryCache {
   static List<CatalogCategory>? localCategories(String stamp) =>
       _localCategories[stamp];
 
-  static void putLocalCategories(
-    String stamp,
-    List<CatalogCategory> items,
-  ) {
+  static void putLocalCategories(String stamp, List<CatalogCategory> items) {
     _localCategories[stamp] = items;
+    // 分类清单落盘（2026-12-15 加载慢定根）：本地清单里含
+    // 厂牌聚合——对 81 万行 videos 全表 GROUP BY 番号前缀，
+    // 真库桌面实测 270–445ms、真机冷盘数秒，每次冷启进库
+    // 都重跑且挡着分类胶囊与映射。按库指纹落盘后，冷启
+    // 直接命中，换库指纹变自然失效。
+    if (stamp.isNotEmpty) _scheduleDiskSave();
   }
 
   static List<CatalogCategory>? mainCategories(String stamp) =>
       _mainCategories[stamp];
 
-  static void putMainCategories(
-    String stamp,
-    List<CatalogCategory> items,
-  ) {
+  static void putMainCategories(String stamp, List<CatalogCategory> items) {
     _mainCategories[stamp] = items;
+    if (stamp.isNotEmpty) _scheduleDiskSave();
   }
 
   static String _worksKey(String category, String query, String scope) =>
@@ -275,12 +279,7 @@ class NvkuEntryCache {
     return null;
   }
 
-  static void putCount(
-    String stamp,
-    String kind,
-    String filters,
-    int value,
-  ) {
+  static void putCount(String stamp, String kind, String filters, int value) {
     final key = '$stamp|$kind|$filters';
     _counts.remove(key);
     while (_counts.length >= _maxCountKeys) {
@@ -384,6 +383,29 @@ class NvkuEntryCache {
                 );
               }
             }
+            // 分类清单落盘份（见 putLocalCategories）：只认
+            // 带库指纹的那一份，指纹对不上当前库时调用方按
+            // stamp 查不到、自然重查，不会串库。
+            void restoreCategories(
+              Object? raw,
+              Map<String, List<CatalogCategory>> target,
+            ) {
+              if (raw is! Map) return;
+              final stamp = raw['stamp']?.toString() ?? '';
+              final items = raw['items'];
+              if (stamp.isEmpty || items is! List) return;
+              target.putIfAbsent(
+                stamp,
+                () => [
+                  for (final item in items)
+                    if (item is List && item.length >= 2)
+                      CatalogCategory(item[0].toString(), item[1].toString()),
+                ],
+              );
+            }
+
+            restoreCategories(decoded['localCategories'], _localCategories);
+            restoreCategories(decoded['mainCategories'], _mainCategories);
           }
         }
       } catch (_) {
@@ -402,6 +424,22 @@ class NvkuEntryCache {
         _diskSaveQueued = false;
         try {
           final file = await _diskFile();
+          Map<String, Object?>? categoriesJson(
+            Map<String, List<CatalogCategory>> source,
+          ) {
+            // 只落最近一份（当前库的），旧指纹的清单不带进盘。
+            for (final entry in source.entries.toList().reversed) {
+              if (entry.key.isEmpty) continue;
+              return {
+                'stamp': entry.key,
+                'items': [
+                  for (final item in entry.value) [item.id, item.name],
+                ],
+              };
+            }
+            return null;
+          }
+
           await file.writeAsString(
             jsonEncode({
               'v': 2,
@@ -413,6 +451,8 @@ class NvkuEntryCache {
                 for (final entry in _persons.entries)
                   entry.key: entry.value.toJson(),
               },
+              'localCategories': categoriesJson(_localCategories),
+              'mainCategories': categoriesJson(_mainCategories),
             }),
           );
         } catch (_) {
@@ -466,7 +506,10 @@ Map<String, Object?> dramaToCacheJson(Drama drama, {bool shallow = false}) {
     'folderId': drama.folderId,
     'peers': shallow
         ? const []
-        : [for (final peer in drama.peers) dramaToCacheJson(peer, shallow: true)],
+        : [
+            for (final peer in drama.peers)
+              dramaToCacheJson(peer, shallow: true),
+          ],
   };
 }
 
@@ -534,9 +577,7 @@ ActressPerson personFromCacheJson(Map<String, dynamic> json) {
     ],
     sex: json['sex']?.toString() ?? '',
     avatarUrl: json['avatarUrl']?.toString() ?? '',
-    tags: [
-      for (final t in (json['tags'] as List?) ?? const []) t.toString(),
-    ],
+    tags: [for (final t in (json['tags'] as List?) ?? const []) t.toString()],
     worksCount: (json['worksCount'] as num?)?.toInt() ?? 0,
     rosterWorks: (json['rosterWorks'] as num?)?.toInt() ?? 0,
     fromChaoliu: json['fromChaoliu'] == true,

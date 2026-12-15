@@ -149,4 +149,29 @@ void main() {
     expect(restored.hasMore, isTrue);
     expect(restored.rawOffset, 60);
   });
+
+  test('分类清单落盘：冷启恢复、指纹不对不串库', () async {
+    // 2026-12-15 加载慢：厂牌聚合全表扫只跑一次，清单按
+    // 库指纹落盘，冷启直接命中。
+    NvkuEntryCache.putLocalCategories('stamp1', const [
+      CatalogCategory('brand:abc', 'ABC · 12'),
+    ]);
+    NvkuEntryCache.putMainCategories('stamp1', const [
+      CatalogCategory('main:日本无码', '日本无码 · 21761'),
+    ]);
+    await _flushSaves();
+    NvkuEntryCache.clearForTestMemoryOnly();
+    NvkuEntryCache.resetDiskForTest();
+    await NvkuEntryCache.ensureDiskLoaded();
+    expect(
+      NvkuEntryCache.localCategories('stamp1')!.single.id,
+      'brand:abc',
+    );
+    expect(
+      NvkuEntryCache.mainCategories('stamp1')!.single.name,
+      '日本无码 · 21761',
+    );
+    expect(NvkuEntryCache.localCategories('stamp2'), isNull);
+    expect(NvkuEntryCache.mainCategories('stamp2'), isNull);
+  });
 }

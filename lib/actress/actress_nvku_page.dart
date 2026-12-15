@@ -641,7 +641,10 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
     // 到位，那段时间点任何映射类都只有空列表。在线目录
     // 在本页只喂「离线」标记，放到最后慢慢来。
     // 进库不重载：本地/主分类清单在会话缓存里（按库文件
-    // 指纹），命中直接用，不跑 GROUP BY。
+    // 指纹），命中直接用，不跑 GROUP BY。落盘份先读进来
+    // （2026-12-15 加载慢：厂牌聚合全表扫不再每冷启重跑）。
+    await NvkuEntryCache.ensureDiskLoaded();
+    if (!mounted) return;
     var local = NvkuEntryCache.localCategories(_dbStamp);
     var mainCats = NvkuEntryCache.mainCategories(_dbStamp);
     if (local == null || mainCats == null) {

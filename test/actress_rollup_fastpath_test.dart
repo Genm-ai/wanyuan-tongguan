@@ -116,6 +116,13 @@ void main() {
     final names = {for (final r in indexes) r['name'].toString()};
     expect(names, contains('idx_actress_rollup_works'));
     expect(names, contains('idx_actresses_name'));
+    // 2026-12-15 加载慢：video_actress 主键首列就是 vod_id，
+    // 不许再建一份纯重复的 idx_va_vod 拖住首开；瘦身库没有
+    // video_category/video_tag 表，相关索引不许盲建。
+    expect(names, isNot(contains('idx_va_vod')));
+    expect(names, isNot(contains('idx_vc_category')));
+    expect(names, isNot(contains('idx_vt_tag')));
+    expect(names, contains('idx_videos_category'));
   });
 
   test('签名命中二次调用不重建', () async {

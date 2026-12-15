@@ -1464,8 +1464,11 @@ class FilmLibraryService implements FilmDbFallbackProvider {
       ].join('|');
       final cachedCount = NvkuEntryCache.count(stamp, 'countFilms', filterKey);
       if (cachedCount != null) return cachedCount;
+      // vod_id 是主键、谓词全是 IN/EXISTS 无 JOIN 放大，
+      // COUNT(DISTINCT) 是纯浪费：真库 81 万行实测 48ms→
+      // 12ms，开库每次都要付（2026-12-15 加载慢定根）。
       final rows = await db.rawQuery(
-        'SELECT COUNT(DISTINCT v.vod_id) AS c FROM videos v '
+        'SELECT COUNT(*) AS c FROM videos v '
         '${where.isEmpty ? '' : 'WHERE ${where.join(' AND ')}'}',
         args,
       );

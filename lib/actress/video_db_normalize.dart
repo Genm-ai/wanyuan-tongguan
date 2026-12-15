@@ -134,18 +134,13 @@ Future<bool> ensureActressDbFastPathsOnDb(Database db) async {
         !names.contains('video_actress')) {
       return false;
     }
-    // 索引先补（单条失败跳过：表/列不存在的形态各异）。
-    for (final sql in const [
-      ..._videoDbIndexSql,
-      'CREATE INDEX IF NOT EXISTS idx_videos_category '
-          'ON videos(category)',
-      'CREATE INDEX IF NOT EXISTS idx_actresses_name_cate '
-          'ON actresses(name, cate_id)',
-    ]) {
-      try {
-        await db.execute(sql);
-      } catch (_) {}
-    }
+    // 索引先补（2026-12-15 加载慢定根）：此前每进程首次开库
+    // 都把十条 CREATE INDEX 盲发一遍——瘦身库缺表/缺列的几条
+    // 必失败重演，idx_va_vod 还要在 81 万行上真建一份与主键
+    // 前缀完全重复的索引，建索引的写锁把并发的分类列表查询
+    // 一起拖住。改成先探现有索引/表列/主键：已有的不发、
+    // 表列不存在的不发、主键前缀已覆盖的不建，只补真缺的。
+    await _ensureFastPathIndexes(db, names);
     final counts = await db.rawQuery(
       'SELECT (SELECT COUNT(*) FROM actresses) AS a, '
       '(SELECT COUNT(*) FROM video_actress) AS v',
@@ -153,31 +148,34 @@ Future<bool> ensureActressDbFastPathsOnDb(Database db) async {
     final aCount = (counts.first['a'] as num?)?.toInt() ?? 0;
     final vCount = (counts.first['v'] as num?)?.toInt() ?? 0;
     final signature = '$actressRollupSignatureVersion:$aCount/$vCount';
-    await db.execute(
-      'CREATE TABLE IF NOT EXISTS actress_rollup ('
-      'name TEXT PRIMARY KEY, '
-      'first_rowid INTEGER NOT NULL, '
-      "avatar TEXT NOT NULL DEFAULT '', "
-      'works INTEGER NOT NULL DEFAULT 0, '
-      "sex TEXT NOT NULL DEFAULT '', "
-      "last_date TEXT NOT NULL DEFAULT '')",
-    );
-    await db.execute(
-      'CREATE TABLE IF NOT EXISTS actress_rollup_meta ('
-      'key TEXT PRIMARY KEY, value TEXT NOT NULL)',
-    );
+    // 汇总表已在就不发建表语句：签名命中路全程零写入，
+    // 不与并发读查询抢写锁（加载慢定根同上）。
+    if (!names.contains('actress_rollup')) {
+      await db.execute(
+        'CREATE TABLE IF NOT EXISTS actress_rollup ('
+        'name TEXT PRIMARY KEY, '
+        'first_rowid INTEGER NOT NULL, '
+        "avatar TEXT NOT NULL DEFAULT '', "
+        'works INTEGER NOT NULL DEFAULT 0, '
+        "sex TEXT NOT NULL DEFAULT '', "
+        "last_date TEXT NOT NULL DEFAULT '')",
+      );
+    }
+    if (!names.contains('actress_rollup_meta')) {
+      await db.execute(
+        'CREATE TABLE IF NOT EXISTS actress_rollup_meta ('
+        'key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+      );
+    }
     final meta = await db.rawQuery(
       "SELECT value FROM actress_rollup_meta WHERE key = 'signature' "
       'LIMIT 1',
     );
-    final current = meta.isEmpty
-        ? ''
-        : (meta.first['value']?.toString() ?? '');
+    final current = meta.isEmpty ? '' : (meta.first['value']?.toString() ?? '');
     final rollupRows = await db.rawQuery(
       'SELECT COUNT(*) AS c FROM actress_rollup',
     );
-    final rollupCount =
-        (rollupRows.first['c'] as num?)?.toInt() ?? 0;
+    final rollupCount = (rollupRows.first['c'] as num?)?.toInt() ?? 0;
     if (current == signature && rollupCount > 0) {
       await _ensureRollupWorksIndex(db);
       return true;
@@ -209,9 +207,7 @@ Future<bool> ensureActressDbFastPathsOnDb(Database db) async {
         ? "CASE WHEN SUM(CASE WHEN a.sex = 'male' THEN 1 ELSE 0 END) > 0 "
               "THEN 'male' ELSE '' END"
         : "''";
-    final dateExpr = hasPubdate
-        ? "COALESCE(MAX(v.vod_pubdate), '')"
-        : "''";
+    final dateExpr = hasPubdate ? "COALESCE(MAX(v.vod_pubdate), '')" : "''";
     final dateJoin = hasPubdate
         ? 'LEFT JOIN videos v ON v.vod_id = va.vod_id '
         : '';
@@ -260,9 +256,91 @@ Future<bool> ensureActressDbFastPathsOnDb(Database db) async {
 
 Future<void> _ensureRollupWorksIndex(Database db) async {
   try {
+    final rows = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'index' "
+      "AND name = 'idx_actress_rollup_works'",
+    );
+    if (rows.isNotEmpty) return;
     await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_actress_rollup_works '
       'ON actress_rollup(works DESC, name ASC)',
     );
+  } catch (_) {}
+}
+
+/// 快路索引规格：索引名、表、依赖列。补之前先探（见
+/// [ensureActressDbFastPathsOnDb] 加载慢定根注释）。
+const _fastPathIndexSpecs =
+    <({String name, String table, List<String> columns})>[
+      (name: 'idx_va_vod', table: 'video_actress', columns: ['vod_id']),
+      (name: 'idx_va_cate', table: 'video_actress', columns: ['cate_id']),
+      (
+        name: 'idx_vc_category',
+        table: 'video_category',
+        columns: ['main_category'],
+      ),
+      (name: 'idx_vt_tag', table: 'video_tag', columns: ['tag_name']),
+      (name: 'idx_actresses_name', table: 'actresses', columns: ['name']),
+      (name: 'idx_moyi_v_pubdate', table: 'videos', columns: ['vod_pubdate']),
+      (name: 'idx_moyi_vc_vod', table: 'video_category', columns: ['vod_id']),
+      (
+        name: 'idx_moyi_v_play_from',
+        table: 'videos',
+        columns: ['vod_play_from'],
+      ),
+      (name: 'idx_videos_category', table: 'videos', columns: ['category']),
+      (
+        name: 'idx_actresses_name_cate',
+        table: 'actresses',
+        columns: ['name', 'cate_id'],
+      ),
+    ];
+
+/// 只补真缺的快路索引：已有同名索引跳过；表/列不存在跳过；
+/// 单列索引的列已是该表主键首列时主键本身就是这份索引
+/// （瘦身库 video_actress 主键 (vod_id, cate_id)，再建
+/// idx_va_vod 是 81 万行纯重复），跳过不建。单条失败跳过，
+/// 永不抛错。
+Future<void> _ensureFastPathIndexes(Database db, Set<String> tableNames) async {
+  try {
+    final indexRows = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'index'",
+    );
+    final existing = {for (final row in indexRows) row['name'].toString()};
+    final columnsByTable = <String, Set<String>>{};
+    final pkFirstByTable = <String, String>{};
+    Future<Set<String>> columnsOf(String table) async {
+      final cached = columnsByTable[table];
+      if (cached != null) return cached;
+      final rows = await db.rawQuery('PRAGMA table_info($table)');
+      final columns = <String>{};
+      for (final row in rows) {
+        final name = row['name']?.toString() ?? '';
+        if (name.isEmpty) continue;
+        columns.add(name);
+        if ((row['pk'] as num?)?.toInt() == 1) {
+          pkFirstByTable[table] = name;
+        }
+      }
+      columnsByTable[table] = columns;
+      return columns;
+    }
+
+    for (final spec in _fastPathIndexSpecs) {
+      if (existing.contains(spec.name)) continue;
+      if (!tableNames.contains(spec.table)) continue;
+      final columns = await columnsOf(spec.table);
+      if (!spec.columns.every(columns.contains)) continue;
+      if (spec.columns.length == 1 &&
+          pkFirstByTable[spec.table] == spec.columns.first) {
+        continue;
+      }
+      try {
+        await db.execute(
+          'CREATE INDEX IF NOT EXISTS ${spec.name} '
+          'ON ${spec.table}(${spec.columns.join(', ')})',
+        );
+      } catch (_) {}
+    }
   } catch (_) {}
 }
