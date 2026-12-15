@@ -43,6 +43,9 @@ class PanScrapeSettings {
     required this.realMoveEnabled,
     this.autoOrganize = true,
     this.tgNotifyGroup = true,
+    // 2026-12-15 选网盘刮削批：出厂全选，老存档无此键同口径；
+    // 用户在设置页取消哪家，哪家就不进后台刮削。
+    this.enabledDriveIds = panScrapeAllDriveIds,
     // 2026-12-11 手动启动批：启动开关版本标记（见
     // [scrapeStartVersion]），新档默认 1。
     this.scrapeStartVersion = 1,
@@ -177,6 +180,17 @@ class PanScrapeSettings {
   /// 一条汇总防刷屏；关掉不发。未绑定 TG 身份不发。
   final bool tgNotifyGroup;
 
+  /// 勾选要刮削的网盘 id（2026-12-15 用户令「刮削设置选择
+  /// 网盘来刮削」）：后台发现/刮削/处置/整理只跑勾选且已
+  /// 登录的网盘；没勾的盘不列目录、不入队，已排队的留队
+  /// 暂停、重新勾上再续。空集＝一家都不刮（不是全刮）。
+  /// 老存档没有此键时读出厂全选，升级不改变原行为。
+  final Set<String> enabledDriveIds;
+
+  /// 某家网盘是否在刮削选择内。
+  bool scrapeDriveEnabled(String providerId) =>
+      enabledDriveIds.contains(providerId);
+
   List<String> chainFor(String kind) => [
     for (final site in chains[kind] ?? const <String>[])
       if (enabledSites.contains(site)) site,
@@ -200,6 +214,7 @@ class PanScrapeSettings {
     bool? realMoveEnabled,
     bool? autoOrganize,
     bool? tgNotifyGroup,
+    Set<String>? enabledDriveIds,
     int? scrapeStartVersion,
     int? concurrency,
   }) {
@@ -226,6 +241,7 @@ class PanScrapeSettings {
       realMoveEnabled: realMoveEnabled ?? this.realMoveEnabled,
       autoOrganize: autoOrganize ?? this.autoOrganize,
       tgNotifyGroup: tgNotifyGroup ?? this.tgNotifyGroup,
+      enabledDriveIds: enabledDriveIds ?? this.enabledDriveIds,
       scrapeStartVersion: scrapeStartVersion ?? this.scrapeStartVersion,
     );
   }
@@ -243,6 +259,7 @@ class PanScrapeSettings {
     'realMoveEnabled': realMoveEnabled,
     'autoOrganize': autoOrganize,
     'tgNotifyGroup': tgNotifyGroup,
+    'enabledDriveIds': enabledDriveIds.toList(),
     'concurrency': concurrency,
   };
 
@@ -306,6 +323,14 @@ class PanScrapeSettings {
           json['realMoveEnabled'] as bool? ?? defaults.realMoveEnabled,
       autoOrganize: json['autoOrganize'] as bool? ?? defaults.autoOrganize,
       tgNotifyGroup: json['tgNotifyGroup'] as bool? ?? defaults.tgNotifyGroup,
+      // 老存档没有选盘键：读出厂全选；存过空集就是一家都
+      // 不刮，不能把空集误读成全选。未知 id 过滤掉。
+      enabledDriveIds: json['enabledDriveIds'] is List
+          ? setOf(
+              json['enabledDriveIds'],
+              const <String>{},
+            ).intersection(panScrapeAllDriveIds)
+          : defaults.enabledDriveIds,
       // 老存档没有并发键（此前没暴露档位）：读出厂默认档，
       // 多线程提升对存量用户直接生效；存过档位的按存档走。
       concurrency: json['concurrency'] is num
@@ -314,6 +339,33 @@ class PanScrapeSettings {
     );
   }
 }
+
+/// 可选刮削的网盘（id＋显示名，顺序与网盘登录页一致）：
+/// 设置页逐家勾选，队列按 id 把关。新增网盘时这里加一行，
+/// 出厂全选集随之包含它；老用户存档里没有新 id 时不会自动
+/// 刮新盘，须到设置页勾上（选择权在用户）。
+const List<({String id, String label})> panScrapeDriveOptions = [
+  (id: 'pan115', label: '115网盘'),
+  (id: 'quark', label: '夸克网盘'),
+  (id: 'aliyun', label: '阿里云盘'),
+  (id: 'baidu', label: '百度网盘'),
+  (id: 'yun139', label: '移动云盘'),
+  (id: 'pikpak', label: 'PikPak网盘'),
+  (id: 'guangya', label: '光鸭云盘'),
+  (id: 'telegram', label: 'TG网盘'),
+];
+
+/// 出厂全选的网盘 id 集。
+const Set<String> panScrapeAllDriveIds = {
+  'pan115',
+  'quark',
+  'aliyun',
+  'baidu',
+  'yun139',
+  'pikpak',
+  'guangya',
+  'telegram',
+};
 
 /// 刮削并发档位（设置页可选）：2 省流量、6 出厂默认、
 /// 12 拉满。档位外的值（旧存档/手改）夹到 1–12 照用。
@@ -632,6 +684,7 @@ abstract final class PanScrapeDefaults {
     archiveViewEnabled: true,
     realMoveEnabled: true,
     autoOrganize: true,
+    enabledDriveIds: panScrapeAllDriveIds,
   );
 }
 

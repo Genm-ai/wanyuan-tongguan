@@ -624,8 +624,12 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
     }
     final identity = panIdentify(entry.item.title);
     final PanScrapeOutcome outcome;
-    if (!_scrapeSettings.autoScrape && !force) {
-      // 自动刮关：只认缓存里已有的结果，不发新请求。
+    if ((!_scrapeSettings.autoScrape ||
+            !_scrapeSettings.scrapeDriveEnabled(entry.providerId)) &&
+        !force) {
+      // 自动刮关或这个网盘没被选来刮削：只认缓存里已有的
+      // 结果上墙，不发新刮削请求。长按单条手动重刮（force）
+      // 是用户当场点名，仍可刮这一条。
       final cached =
           await service.cache.byItem(entry.key) ??
           await service.cache.byIdentity(identity.stableKey);
@@ -668,7 +672,7 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
         remark: base.remark,
       );
     });
-    _maybeArchive(entry, outcome);
+    _maybeArchive(entry, outcome, force: force);
   }
 
   PanScrapeArchiver get _archiverInstance {
@@ -690,8 +694,17 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
   /// 默（归档是补数动作、不挡浏览，逐条原因在归档器记账
   /// 里）。注意：条目移走后当前页的展示副本仍在，刷新/
   /// 重进文件夹后以网盘实况为准。
-  void _maybeArchive(_PanEntry entry, PanScrapeOutcome outcome) {
+  void _maybeArchive(
+    _PanEntry entry,
+    PanScrapeOutcome outcome, {
+    bool force = false,
+  }) {
     if (!_scrapeSettings.realMoveEnabled) return;
+    // 没选来刮削的网盘不因缓存命中就真实移动文件；长按手
+    // 动重刮（force）同刮削口径放行。
+    if (!force && !_scrapeSettings.scrapeDriveEnabled(entry.providerId)) {
+      return;
+    }
     if (_fakePipeline) return;
     if (entry.item.id.startsWith('folder:')) return;
     unawaited(_archive(entry, outcome));

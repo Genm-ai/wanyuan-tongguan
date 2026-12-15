@@ -3,6 +3,8 @@
 /// （主链全勾、冷门不勾），不是空设置等用户填。
 ///
 /// 结构：
+/// - 选网盘区（2026-12-15 用户令）：逐家勾选要刮削的网盘，
+///   只刮勾选且已登录的盘，没勾的不发现不刮削；
 /// - 刮削速度区（2026-12-15 多线程批）：并发档位勾选式，
 ///   落盘存得住、改完立即生效（队列运行时改并发）；
 /// - 开关区（勾选式）：启动刮削（2026-12-11 手动启动批：
@@ -23,6 +25,9 @@ library;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'cloud_credential_store.dart';
 import 'pan_scrape_adapter.dart';
 import 'pan_scrape_archive.dart';
 import 'pan_scrape_auto_queue.dart';
@@ -41,6 +46,7 @@ class PanScrapeSettingsPage extends StatefulWidget {
     this.progressOverride,
     this.scrapeLog,
     this.exportSink = const PlatformTxtSink(),
+    this.loggedInDriveIdsOverride,
   });
 
   final PanScrapeSettings initial;
@@ -62,6 +68,9 @@ class PanScrapeSettingsPage extends StatefulWidget {
   /// TXT 导出通道（复用日志页/书籍导出同一路）。
   final TxtSink exportSink;
 
+  /// 已登录网盘 id（测试注入；缺省读本机凭证存储标登录态）。
+  final Set<String>? loggedInDriveIdsOverride;
+
   @override
   State<PanScrapeSettingsPage> createState() => _PanScrapeSettingsPageState();
 }
@@ -79,10 +88,32 @@ class _PanScrapeSettingsPageState extends State<PanScrapeSettingsPage> {
   ValueListenable<PanScrapeProgressSnapshot>? _progress;
   var _exportingLog = false;
 
+  /// 已登录网盘（选盘区标登录态用；读不到按未登录标，
+  /// 不挡勾选——没登录的盘勾上后登录了就刮）。
+  Set<String> _loggedInDriveIds = const {};
+
   @override
   void initState() {
     super.initState();
     _refreshProgress();
+    _loadLoggedInDrives();
+  }
+
+  Future<void> _loadLoggedInDrives() async {
+    final override = widget.loggedInDriveIdsOverride;
+    if (override != null) {
+      _loggedInDriveIds = override;
+      return;
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final ids = CloudCredentialStore(
+        prefs,
+      ).loggedInProviderIds(panScrapeAllDriveIds).toSet();
+      if (mounted) setState(() => _loggedInDriveIds = ids);
+    } catch (_) {
+      // 凭证读不到只影响登录态标注，不挡选盘。
+    }
   }
 
   @override
@@ -115,6 +146,9 @@ class _PanScrapeSettingsPageState extends State<PanScrapeSettingsPage> {
       return '刮削中：${aggregate.scrapeDone}/${aggregate.scrapeTotal}，'
           '关掉即停';
     }
+    if (_settings.enabledDriveIds.isEmpty) {
+      return '还没选要刮削的网盘，先在下面勾选网盘再打开';
+    }
     return '打开后开始刮削（从头重刮一遍）；关掉即停；'
         '进网盘页不再自动刮削';
   }
@@ -122,6 +156,9 @@ class _PanScrapeSettingsPageState extends State<PanScrapeSettingsPage> {
   Future<void> _apply(PanScrapeSettings next) async {
     final wasOn = _settings.autoScrape;
     final concurrencyChanged = next.concurrency != _settings.concurrency;
+    final drivesChanged =
+        next.enabledDriveIds.length != _settings.enabledDriveIds.length ||
+        !next.enabledDriveIds.containsAll(_settings.enabledDriveIds);
     setState(() => _settings = next);
     await _store.save(next);
     _refreshProgress();
@@ -131,10 +168,12 @@ class _PanScrapeSettingsPageState extends State<PanScrapeSettingsPage> {
       await PanScrapeAutoBootstrap.reloadSettings(next);
       await (widget.onStartScrape ?? PanScrapeAutoBootstrap.startScrape)();
       _refreshProgress();
-    } else if ((!next.autoScrape && wasOn) || concurrencyChanged) {
-      // 关掉即停／并发档改动：立刻喂新设置（泵停取新任务、
-      // 前台服务撤掉／并发运行时改档多起工人），不等返回设
-      // 置页才生效。
+    } else if ((!next.autoScrape && wasOn) ||
+        concurrencyChanged ||
+        drivesChanged) {
+      // 关掉即停／并发档／选盘改动：立刻喂新设置（泵停取新
+      // 任务、前台服务撤掉／并发运行时改档／取消勾选的盘停
+      // 刮、新勾上的盘起轮续刮），不等返回设置页才生效。
       await PanScrapeAutoBootstrap.reloadSettings(next);
       _refreshProgress();
     }
@@ -205,12 +244,14 @@ class _PanScrapeSettingsPageState extends State<PanScrapeSettingsPage> {
 
   Future<void> _resetDefaults() async {
     final wasOn = _settings.autoScrape;
+    final drivesChanged =
+        _settings.enabledDriveIds.length != panScrapeAllDriveIds.length;
     await _store.reset();
     setState(() {
       _settings = PanScrapeDefaults.settings;
       _cookieController.text = '';
     });
-    if (wasOn) {
+    if (wasOn || drivesChanged) {
       await PanScrapeAutoBootstrap.reloadSettings(_settings);
       _refreshProgress();
     }
@@ -237,6 +278,58 @@ class _PanScrapeSettingsPageState extends State<PanScrapeSettingsPage> {
               onChanged: (v) =>
                   _apply(_settings.copyWith(autoScrape: v ?? true)),
             ),
+            _sectionTitle('选择要刮削的网盘'),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 0, 16, 4),
+              child: Text(
+                '只刮勾选且已登录的网盘；没勾的网盘不发现、不刮削，'
+                '已排队的任务暂停保留，重新勾上接着刮。'
+                '没登录的网盘也可以先勾上，登录后就刮。',
+              ),
+            ),
+            CheckboxListTile(
+              key: const ValueKey('pan-setting-drive-select-all'),
+              title: Text(
+                '全部网盘（${_settings.enabledDriveIds.length}/'
+                '${panScrapeDriveOptions.length} 家）',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              value:
+                  _settings.enabledDriveIds.length ==
+                  panScrapeDriveOptions.length,
+              onChanged: (v) => _apply(
+                _settings.copyWith(
+                  enabledDriveIds: (v ?? false)
+                      ? panScrapeAllDriveIds
+                      : const <String>{},
+                ),
+              ),
+            ),
+            for (final drive in panScrapeDriveOptions)
+              CheckboxListTile(
+                key: ValueKey('pan-setting-drive-${drive.id}'),
+                title: Text(drive.label),
+                subtitle: Text(
+                  _loggedInDriveIds.contains(drive.id)
+                      ? '已登录，勾选后刮削这个网盘'
+                      : '未登录，勾选后登录了就刮',
+                ),
+                value: _settings.enabledDriveIds.contains(drive.id),
+                onChanged: (v) {
+                  final next = Set<String>.from(_settings.enabledDriveIds);
+                  if (v ?? false) {
+                    next.add(drive.id);
+                  } else {
+                    next.remove(drive.id);
+                  }
+                  _apply(_settings.copyWith(enabledDriveIds: next));
+                },
+              ),
+            if (_settings.enabledDriveIds.isEmpty)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Text('还没选网盘：打开启动刮削也不会刮任何网盘。'),
+              ),
             CheckboxListTile(
               key: const ValueKey('pan-setting-adult'),
               title: const Text('成人（番号）链'),

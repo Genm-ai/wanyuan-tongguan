@@ -896,12 +896,18 @@ class PanScrapeAutoQueue {
   /// 与位置保留），负记录 6h 期限由 force 绕过；广告类仍
   /// 按原口径跳过、不占刮削次数。开关没开时不做任何事；
   /// 还没登录盘时只记下请求，登录时补消费。
+  /// 选盘把关（2026-12-15 选网盘刮削批）：没勾选的网盘
+  /// 不发现、不刮削、不处置、不整理。
+  bool _driveEnabled(String providerId) =>
+      _service.settings.scrapeDriveEnabled(providerId);
+
   void requestRescrape() {
     if (!_service.settings.autoScrape) return;
     _rescanPending = true;
-    if (_loggedIn.isEmpty) return;
+    final targets = _loggedIn.where(_driveEnabled).toSet();
+    if (targets.isEmpty) return;
     _rescanPending = false;
-    unawaited(_rescan(_loggedIn.toSet()));
+    unawaited(_rescan(targets));
   }
 
   /// 全量重刮的执行步（异步）：先同步准备（杀轮、清已办账、
@@ -912,7 +918,7 @@ class PanScrapeAutoQueue {
     prepareRescrape(providerIds);
     await _restoreUnidentified(providerIds);
     for (final providerId in providerIds) {
-      if (_loggedIn.contains(providerId)) {
+      if (_loggedIn.contains(providerId) && _driveEnabled(providerId)) {
         unawaited(startRound(providerId));
       }
     }
@@ -1004,8 +1010,49 @@ class PanScrapeAutoQueue {
   /// 并发档一并对齐新设置并催泵（调高立即多起工人，调低
   /// 在途跑完自然收敛，不杀在途任务）。
   void reloadSettings(PanScrapeService next) {
+    final before = _service.settings.enabledDriveIds;
     _service = next;
+    // 选盘变更立即生效：取消勾选的盘停发现轮、待刮留队暂
+    // 停（不丢任务）；新勾上的盘已登录且开关开着就起发现
+    // 轮续刮，不用等回网盘页或重启。
+    for (final providerId in before.difference(next.settings.enabledDriveIds)) {
+      _pauseProvider(providerId);
+    }
     setConcurrency(next.settings.concurrency);
+    if (next.settings.autoScrape) {
+      for (final providerId in next.settings.enabledDriveIds.difference(
+        before,
+      )) {
+        if (_loggedIn.contains(providerId)) {
+          unawaited(startRound(providerId));
+        }
+      }
+      // 重刮请求此前因没选盘/没登录挂着：现在有可选已登
+      // 录盘就补消费，只消费一次。
+      if (_rescanPending) {
+        final targets = _loggedIn.where(_driveEnabled).toSet();
+        if (targets.isNotEmpty) {
+          _rescanPending = false;
+          unawaited(_rescan(targets));
+        }
+      }
+    }
+    _emitProgress();
+    _pump();
+  }
+
+  /// 暂停一家网盘（取消勾选）：发现轮代号+1 在页边界自停，
+  /// 限流/续轮账清掉；待刮/处置/整理任务留队不丢，重新
+  /// 勾上后泵与发现轮会接着跑。在途任务跑完只落缓存，
+  /// 不再触发通知/整理（见 _afterScrapeSuccess 把关）。
+  void _pauseProvider(String providerId) {
+    _discoveryGen[providerId] = (_discoveryGen[providerId] ?? 0) + 1;
+    _discovering.remove(providerId);
+    _rescanProviders.remove(providerId);
+    _rateLimited.remove(providerId);
+    _rateLimitedUntilMs.remove(providerId);
+    _rateLimitStreak.remove(providerId);
+    _discoveryRetryAtMs.remove(providerId);
   }
 
   /// 运行时改刮削并发（设置页档位）：夹到 1–12，改完催泵。
@@ -1090,15 +1137,16 @@ class PanScrapeAutoQueue {
     for (final providerId in removed) {
       _purgeProvider(providerId);
     }
-    if (_rescanPending && added.isNotEmpty) {
+    final addedEnabled = added.where(_driveEnabled).toSet();
+    if (_rescanPending && addedEnabled.isNotEmpty) {
       // 开关打开时还没登录盘：登录补消费重刮请求（清已办账、
       // 回退未识别、重喂强制首跑），只消费一次；起轮由 _rescan
       // 负责——重刮旗在 _rescan 同步准备步里已置位，下面循环
       // 认得出来、跳过这些网盘，不重复起轮。
       _rescanPending = false;
-      unawaited(_rescan(added));
+      unawaited(_rescan(addedEnabled));
     }
-    for (final providerId in added) {
+    for (final providerId in addedEnabled) {
       if (_rescanProviders.contains(providerId)) continue;
       unawaited(startRound(providerId));
     }
@@ -1116,6 +1164,7 @@ class PanScrapeAutoQueue {
     if (!_service.settings.autoScrape) return;
     final now = _nowMs();
     for (final providerId in _loggedIn) {
+      if (!_driveEnabled(providerId)) continue;
       if (_discovering.contains(providerId)) continue;
       // 限流退避：没到点不续（不去撞限流），到点自动续跑
       // ——刮削开着就不停死（12.117）。
@@ -1187,6 +1236,7 @@ class PanScrapeAutoQueue {
   Future<void> startRound(String providerId) async {
     if (!_service.settings.autoScrape) return;
     if (!_loggedIn.contains(providerId)) return;
+    if (!_driveEnabled(providerId)) return;
     if (_discovering.contains(providerId)) return;
     final root = rootFolderIdOf(providerId);
     if (root.isEmpty) return;
@@ -1231,6 +1281,7 @@ class PanScrapeAutoQueue {
   bool _roundAlive(String providerId, int gen) =>
       _discoveryGen[providerId] == gen &&
       _loggedIn.contains(providerId) &&
+      _driveEnabled(providerId) &&
       // 手动停：轮在页边界自停，在途刮完只落缓存、不回队。
       _service.settings.autoScrape;
 
@@ -1520,6 +1571,7 @@ class PanScrapeAutoQueue {
     required List<CloudDriveFile> files,
   }) {
     if (!_loggedIn.contains(providerId)) return const {};
+    if (!_driveEnabled(providerId)) return const {};
     if (folderName == panAdFolderName) return const {}; // 广告夹内不再处理
     final enqueued = <String>{};
     final parentIdentity = folderName.isEmpty ? null : panIdentify(folderName);
@@ -1756,6 +1808,8 @@ class PanScrapeAutoQueue {
     final now = _nowMs();
     for (var i = 0; i < _pending.length; i++) {
       final job = _pending[i];
+      // 没勾选的盘待刮留队暂停，不占并发槽、不挡别家。
+      if (!_driveEnabled(job.providerId)) continue;
       if (job.isFolder && !_confirmedFolderKeys.contains(job.itemKey)) {
         continue;
       }
@@ -1948,18 +2002,33 @@ class PanScrapeAutoQueue {
   bool _hasDuePending() {
     final now = _nowMs();
     return _pending.any(
-      (job) => job.nextAtMs <= now && !_inFlight.containsKey(job.itemKey),
+      (job) =>
+          _driveEnabled(job.providerId) &&
+          job.nextAtMs <= now &&
+          !_inFlight.containsKey(job.itemKey),
     );
   }
 
   Future<void> _maybeRunDisposals() async {
     if (_disposing) return;
     if (_inFlight.isNotEmpty || _hasDuePending()) return;
-    if (_disposals.isEmpty) return;
+    if (!_disposals.any(
+      (job) =>
+          _loggedIn.contains(job.providerId) && _driveEnabled(job.providerId),
+    )) {
+      return;
+    }
     _disposing = true;
     try {
-      while (_disposals.isNotEmpty && _inFlight.isEmpty && !_hasDuePending()) {
-        final job = _disposals.removeAt(0);
+      while (_inFlight.isEmpty && !_hasDuePending()) {
+        // 只处置勾选且已登录的盘；没勾的留队，不挡别家。
+        final idx = _disposals.indexWhere(
+          (job) =>
+              _loggedIn.contains(job.providerId) &&
+              _driveEnabled(job.providerId),
+        );
+        if (idx < 0) break;
+        final job = _disposals.removeAt(idx);
         await _runDisposal(job);
         unawaited(_persist());
       }
@@ -2041,6 +2110,8 @@ class PanScrapeAutoQueue {
   /// 规划判「已在目标夹」的不入队。文件夹只刮名补封面、
   /// 永不整理；非视频文件不整理。
   void _afterScrapeSuccess(PanAutoJob job, PanScrapeOutcome outcome) {
+    // 在途期间取消勾选：结果已落缓存，不再发通知/整理移动。
+    if (!_driveEnabled(job.providerId)) return;
     final meta = outcome.meta!;
     // 新入库群通知（2026-12-14 用户令「发群里」；20:29
     // 「刮削好的和磁力离线成功的都是入库成功」两路都报）：
@@ -2112,20 +2183,27 @@ class PanScrapeAutoQueue {
   Future<void> _maybeRunOrganizes() async {
     if (_organizing) return;
     if (!_organizeEnabled || _organizeMover == null) return;
-    if (_pending.isNotEmpty || _inFlight.isNotEmpty) return;
-    if (_disposing || _disposals.isNotEmpty) return;
+    if (_pending.any((job) => _driveEnabled(job.providerId)) ||
+        _inFlight.isNotEmpty) {
+      return;
+    }
+    if (_disposing || _disposals.any((job) => _driveEnabled(job.providerId))) {
+      return;
+    }
     if (_organizes.isEmpty) return;
     _organizing = true;
     try {
-      while (_pending.isEmpty &&
+      while (!_pending.any((job) => _driveEnabled(job.providerId)) &&
           _inFlight.isEmpty &&
-          _disposals.isEmpty &&
+          !_disposals.any((job) => _driveEnabled(job.providerId)) &&
           !_disposing) {
         // 只取已登录网盘的任务：落盘续跑时登录集合可能还
         // 没喂进来，未登录的留在队里等登录差分到达再跑，
         // 不许静默丢掉。
         final idx = _organizes.indexWhere(
-          (job) => _loggedIn.contains(job.providerId),
+          (job) =>
+              _loggedIn.contains(job.providerId) &&
+              _driveEnabled(job.providerId),
         );
         if (idx < 0) break;
         final job = _organizes.removeAt(idx);
@@ -2275,11 +2353,13 @@ class PanScrapeAutoQueue {
   }
 
   void _emitProgress() {
+    // 没勾选的盘不进进度：待刮留队暂停若还计数，进度条与
+    // 前台保活会永远显在跑。重新勾上后计数自然回来。
     final providers = <String>{
-      ..._loggedIn,
-      ..._discoveredCount.keys,
-      ..._scrapeDoneCount.keys,
-      ..._rateLimited,
+      ..._loggedIn.where(_driveEnabled),
+      ..._discoveredCount.keys.where(_driveEnabled),
+      ..._scrapeDoneCount.keys.where(_driveEnabled),
+      ..._rateLimited.where(_driveEnabled),
     };
     final map = <String, PanScrapeProviderProgress>{};
     for (final providerId in providers) {
