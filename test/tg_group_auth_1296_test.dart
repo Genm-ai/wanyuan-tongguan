@@ -111,6 +111,7 @@ void main() {
     AuthGate.instance.resetBootForTest();
     auth.debugEnforcedOverride = true;
     auth.debugPublicKeyJwkOverride = signer.publicJwk;
+    auth.debugNegativeConfirmDelay = const Duration(milliseconds: 50);
   });
   tearDown(() => auth.resetForTest());
 
@@ -333,7 +334,7 @@ void main() {
     expect(sha256.convert(key).toString().length, 64);
   });
 
-  test('服务器明确不在频道 → 立即锁并清缓存', () async {
+  test('服务器明确不在群 → 二次确认后锁并清缓存（单次阴性不弹页）', () async {
     final device = await auth.deviceId();
     var inGroup = true;
     auth.debugPostOverride = (path, body) async => inGroup
@@ -342,11 +343,85 @@ void main() {
     await auth.claimRegId('ABCDEFGHJK');
     expect(auth.state.value, TgAuthState.unlocked);
     inGroup = false;
+    // 单次阴性（KV 读滞后/读副本未传播的等价场景）：凭证还
+    // 有效不锁不弹鉴权页，自动排一轮确认复查。
+    await auth.checkNow();
+    expect(auth.state.value, TgAuthState.unlocked);
+    expect(auth.sourceKey, isNotNull);
+    // 连续第二次阴性确认真不在群：锁并清缓存。
     await auth.checkNow();
     expect(auth.state.value, TgAuthState.locked);
     expect(auth.sourceKey, isNull);
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getString('tg_auth_credential_v1'), isNull);
+  });
+
+  test('验证后复查误报未绑定：确认轮认绑定不反复弹鉴权页', () async {
+    final device = await auth.deviceId();
+    var boundVisible = true;
+    auth.debugPostOverride = (path, body) async => boundVisible
+        ? signer.unlockResponse(device)
+        : {'in_group': false, 'reason': 'unbound'};
+    await auth.claimRegId('ABCDEFGHJK');
+    expect(auth.state.value, TgAuthState.unlocked);
+    boundVisible = false; // 绑定刚写、读副本还没传播到。
+    await auth.checkNow();
+    expect(auth.state.value, TgAuthState.unlocked);
+    boundVisible = true; // 确认轮读到绑定，阴性计数清零。
+    await auth.checkNow();
+    expect(auth.state.value, TgAuthState.unlocked);
+    boundVisible = false; // 再单次阴性仍不锁（计数已重置）。
+    await auth.checkNow();
+    expect(auth.state.value, TgAuthState.unlocked);
+    expect(auth.sourceKey, isNotNull);
+  });
+
+  test('旧复查在途时验证通过：旧阴性结果作废不打回鉴权页', () async {
+    final device = await auth.deviceId();
+    final gate = Completer<void>();
+    auth.debugPostOverride = (path, body) async {
+      if (path == '/check') {
+        await gate.future;
+        return {'in_group': false, 'reason': 'unbound'};
+      }
+      return signer.unlockResponse(device);
+    };
+    auth.state.value = TgAuthState.unbound;
+    final staleCheck = auth.checkNow(); // 验证页自动轮询先发。
+    final ok = await auth.claimRegId('ABCDEFGHJK'); // 用户填 ID 验证好。
+    expect(ok.ok, isTrue);
+    expect(auth.state.value, TgAuthState.unlocked);
+    gate.complete(); // 旧复查后到回未绑定：不许清新凭证。
+    await staleCheck;
+    expect(auth.state.value, TgAuthState.unlocked);
+    expect(auth.sourceKey, isNotNull);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('tg_auth_credential_v1'), isNotNull);
+  });
+
+  test('复查回包凭证验不过/未知原因：旧凭证有效不降级反复弹页', () async {
+    final device = await auth.deviceId();
+    var mode = 'ok';
+    auth.debugPostOverride = (path, body) async {
+      if (mode == 'bad_cred') {
+        final res = signer.unlockResponse(device);
+        res['credential'] = '${res['credential']}x';
+        return res;
+      }
+      if (mode == 'unknown') {
+        return {'in_group': false, 'reason': 'something_new'};
+      }
+      return signer.unlockResponse(device);
+    };
+    await auth.claimRegId('ABCDEFGHJK');
+    expect(auth.state.value, TgAuthState.unlocked);
+    mode = 'bad_cred'; // 服务端认在群但回包验不过。
+    await auth.checkNow();
+    expect(auth.state.value, TgAuthState.unlocked);
+    mode = 'unknown'; // 未知阴性原因按瞬时故障，不清凭证。
+    await auth.checkNow();
+    expect(auth.state.value, TgAuthState.unlocked);
+    expect(auth.sourceKey, isNotNull);
   });
 
   test('一路未绑定另一路没通 → 不清凭证不锁（面板已绑定壳不弹窗）', () async {

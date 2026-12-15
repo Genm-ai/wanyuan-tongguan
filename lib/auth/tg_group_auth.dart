@@ -286,6 +286,34 @@ class TgGroupAuth {
   Future<TgAuthState>? _checkInFlight;
   final Random _rnd = Random.secure();
 
+  /// 解锁代次：每次成功解锁（claim/check/哈希）+1。复查在途
+  /// 期间用户填 ID 验证通过时，在途那次复查读的是绑定落盘前
+  /// 的旧状态（或 KV 读滞后），回 unbound/not_member 是旧账，
+  /// 不许拿它清掉刚验证好的凭证把人打回鉴权页（用户报「验证
+  /// 好了进入软件，一会又出现 TG 鉴权页面，一直反复」定根之一：
+  /// 验证页 5 秒自动轮询的复查与手动 claim 竞态，旧复查后到
+  /// 清凭证锁人，自动轮询又认绑定解锁，来回反复）。
+  int _authGeneration = 0;
+
+  /// 连续阴性复查计数：已解锁且本机凭证仍有效时，单次
+  /// unbound/not_member 不立即清凭证锁人（服务端 KV 读滞后、
+  /// 绑定刚写还没传播到读副本时复查会误报未绑定），隔
+  /// [debugNegativeConfirmDelay] 自动复查确认，连续两次阴性
+  /// 才锁（真退群/真换绑顶掉延迟一轮确认照样锁）。无有效
+  /// 凭证时阴性照旧立即锁，2 分钟退出门不受影响。
+  int _negativeStreak = 0;
+  Timer? _negativeConfirmTimer;
+
+  /// 阴性复查确认间隔（单测可调小）。
+  @visibleForTesting
+  Duration debugNegativeConfirmDelay = const Duration(seconds: 30);
+
+  void _resetNegativeStreak() {
+    _negativeStreak = 0;
+    _negativeConfirmTimer?.cancel();
+    _negativeConfirmTimer = null;
+  }
+
   /// 解锁后回调（主批接内置源重装载）；每次进入 unlocked 触发。
   void Function()? onUnlocked;
 
@@ -309,6 +337,9 @@ class TgGroupAuth {
     _watchdogTimer?.cancel();
     _tickTimer = null;
     _watchdogTimer = null;
+    _resetNegativeStreak();
+    _authGeneration = 0;
+    debugNegativeConfirmDelay = const Duration(seconds: 30);
     _onExpire = null;
     _deadline = null;
     remainingSeconds.value = null;
@@ -592,6 +623,8 @@ class TgGroupAuth {
     _unlockRoute = 'hash';
     checkinGate.value = false;
     _checkinPending = false;
+    _authGeneration++;
+    _resetNegativeStreak();
     _setState(TgAuthState.unlocked);
     return true;
   }
@@ -803,23 +836,32 @@ class TgGroupAuth {
 
   Future<TgAuthState> _checkNowInner() async {
     if (!enforced) return state.value;
+    final generationAtStart = _authGeneration;
     final res = await _post('/check', {
       'device_id': await deviceId(),
       if ((await deviceName()).isNotEmpty) 'device_name': await deviceName(),
     }, continueReasons: const {
       'unbound',
+      // 一路说不在群不许短路：绑定可能在另一路（部署/存储
+      // 分叉时第一路查到的 tg 与第二路不同），切下一路再判，
+      // 任一路认绑定即解锁；全路阴性才进阴性确认计数。
+      'not_member',
       'quota_exceeded',
       'lookup_failed',
     });
-    // 联网失败/服务器额度满/查群失败：不锁已有有效凭证（额度满
-    // 不是退群），凭证过期才掉锁定。
-    if (res == null ||
-        res['reason'] == 'quota_exceeded' ||
-        res['reason'] == 'lookup_failed' ||
-        // 一路说未绑定、另一路没通（额度满/连不上）：绑定可能在
-        // 没通那路，面板显已绑定时壳不许清凭证重复弹窗（12.118）。
-        // 全路都明确未绑定才锁；验证页自动轮询，路通了自认绑定。
-        (res['reason'] == 'unbound' && res['_partial'] == true)) {
+    // 复查在途期间刚验证通过（代次变了）：本次结果读的是
+    // 绑定落盘前的旧状态，整份作废，不许清新凭证锁人。
+    if (_authGeneration != generationAtStart) return state.value;
+    final reason = '${res?['reason'] ?? ''}';
+    // 明确阴性只有未绑定/不在群两种；其余（连不上/额度满/
+    // 查群失败/未知原因/一路阴性另一路没通）都是瞬时故障：
+    // 不锁已有有效凭证，凭证过期才掉锁定。
+    final definitiveNegative =
+        res != null &&
+        res['in_group'] != true &&
+        (reason == 'unbound' || reason == 'not_member') &&
+        res['_partial'] != true;
+    if (!definitiveNegative && res?['in_group'] != true) {
       // 签到状态未知时接口故障不锁人：启动盖页确认失败撤页
       // 放行（凭证有效期内）；已明确未签到盖页的不撤，页内
       // 轮询等签完自动放行。
@@ -827,21 +869,42 @@ class TgGroupAuth {
         _checkinPending = false;
         checkinGate.value = false;
       }
-      if (state.value == TgAuthState.unlocked && !_credentialStillValid()) {
+      if (state.value == TgAuthState.unlocked &&
+          !_credentialStillValid() &&
+          !await _hashUnlockValid()) {
         _setState(_tgId == null ? TgAuthState.unbound : TgAuthState.locked);
       }
       return state.value;
     }
-    if (res['in_group'] == true) {
+    if (res!['in_group'] == true) {
       if (!await _applyUnlock(res)) {
-        _setState(TgAuthState.locked);
+        // 服务端认在群、回包凭证验不过（签发钥轮换/回包残缺）：
+        // 本机旧凭证还有效就不降级锁人——旧口径直接 locked，
+        // 运行时触发又凭旧凭证解锁，下轮复查再锁，鉴权页
+        // 反复弹。旧凭证也无效才锁。
+        if (!_credentialStillValid() && !await _hashUnlockValid()) {
+          _setState(TgAuthState.locked);
+        }
       }
     } else if (await _hashUnlockValid()) {
+      _resetNegativeStreak();
       _setState(TgAuthState.unlocked); // 第四路哈希兜底不被服务器路锁。
+    } else if (state.value == TgAuthState.unlocked &&
+        _credentialStillValid() &&
+        ++_negativeStreak < 2) {
+      // 已验证进入软件后单次阴性：多为绑定 KV 读滞后/读副本
+      // 还没传播到，不清凭证不弹鉴权页，隔一轮自动复查确认；
+      // 连续第二次阴性才真锁（真退群/换绑顶掉照样锁）。
+      _negativeConfirmTimer?.cancel();
+      _negativeConfirmTimer = Timer(debugNegativeConfirmDelay, () {
+        _negativeConfirmTimer = null;
+        unawaited(checkNow());
+      });
     } else {
+      _resetNegativeStreak();
       await _clearCachedUnlock();
       _setState(
-        res['reason'] == 'unbound' ? TgAuthState.unbound : TgAuthState.locked,
+        reason == 'unbound' ? TgAuthState.unbound : TgAuthState.locked,
       );
     }
     return state.value;
@@ -885,6 +948,8 @@ class TgGroupAuth {
     );
     await _applyCheckinStatus(res);
     _applyLatest(res);
+    _authGeneration++;
+    _resetNegativeStreak();
     _setState(TgAuthState.unlocked);
     return true;
   }
@@ -989,6 +1054,8 @@ class TgGroupAuth {
     await _clearCachedUnlock();
     checkinGate.value = false;
     _checkinPending = false;
+    _authGeneration++;
+    _resetNegativeStreak();
     _setState(enforced ? TgAuthState.unbound : TgAuthState.dormant);
   }
 
