@@ -45,11 +45,12 @@ void main() {
         SourceKind.legadoImport,
         contentType: 'novel',
       ),
+      _entry('hope1', 'Hope 站', SourceKind.hopePlugin),
       _entry('b1', '预置内置 Jar', SourceKind.jarImport, builtin: true),
     ]);
     expect(
       groups.map((g) => g.title),
-      ['JSON 网页源', 'JS 内容源', 'Python 内容源', 'Jar 内容源', 'XBPQ', '本地网页', '阅读书源'],
+      ['JSON 网页源', 'JS 内容源', 'Python 内容源', 'Jar 内容源', 'XBPQ', '本地网页', '阅读书源', '站点 zip 插件'],
     );
     expect(groups[0].entries.map((e) => e.id), ['m1', 'r1']);
     expect(groups[1].entries.map((e) => e.id), ['j1']);
@@ -58,6 +59,7 @@ void main() {
     expect(groups[4].entries.map((e) => e.id), ['x1']);
     expect(groups[5].entries.map((e) => e.id), ['h1']);
     expect(groups[6].entries.map((e) => e.id), ['l1']);
+    expect(groups[7].entries.map((e) => e.id), ['hope1']);
     // 旧的按类型分组名不在新分组里。
     expect(
       groups.map((g) => g.title),

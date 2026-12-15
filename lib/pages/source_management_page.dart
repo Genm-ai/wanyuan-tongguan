@@ -77,6 +77,20 @@ managementTechGroups(List<SourceEntry> custom) {
       emptyTitle: '暂无阅读书源',
       entries: byKind(SourceKind.legadoImport),
     ),
+    // 站点 zip 插件（2026-12-15 用户报「没有入口」）：Hope 单站/合包
+    // zip 装好的站此前不在任何技术组里，管理页看不见也卸不掉。
+    (
+      title: '站点 zip 插件',
+      emptyTitle: '暂无站点 zip 插件，点上方「导入站点 zip 插件」选 zip 包安装',
+      entries: own
+          .where(
+            (e) =>
+                e.kind == SourceKind.hopePlugin ||
+                e.kind == SourceKind.idjPlugin ||
+                e.kind == SourceKind.wasmPlugin,
+          )
+          .toList(),
+    ),
   ];
 }
 
@@ -649,12 +663,26 @@ class _SourceManagementPageState extends State<SourceManagementPage> {
   /// 弹一次汇总（成功几个、失败几个、失败原因、每个站分到哪个区）。
   /// 选文件器本身起不来/读不到时弹“选文件失败：原因”，不静默。
   Future<void> _importLocalFiles() async {
+    await _pickAndImport(
+      label: '本地源文件',
+      extensions: ['py', 'json', 'html', 'htm', 'js', 'xbpq', 'zip'],
+    );
+  }
+
+  /// 站点 zip 插件导入（2026-12-15 用户报「没有入口」）：明摆入口
+  /// 只选 .zip，Hope 单站包与 133 合包都直接选，装完登记成站
+  /// 进下方「站点 zip 插件」组与各区切站。
+  Future<void> _importZipPlugins() async {
+    await _pickAndImport(label: '站点 zip 插件', extensions: ['zip']);
+  }
+
+  Future<void> _pickAndImport({
+    required String label,
+    required List<String> extensions,
+  }) async {
     List<PickedTextFile> picked;
     try {
-      picked = await pickTextFiles(
-        label: '本地源文件',
-        extensions: ['py', 'json', 'html', 'htm', 'js', 'xbpq'],
-      );
+      picked = await pickTextFiles(label: label, extensions: extensions);
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(
@@ -714,6 +742,29 @@ class _SourceManagementPageState extends State<SourceManagementPage> {
                 children: [
                   if (_lastFailure != null) _failureCard(_lastFailure!),
                   ..._section('import', '导入', [
+                    _rowCard(
+                      ListTile(
+                        key: const ValueKey('source-management-import-zip'),
+                        leading: Icon(
+                          Icons.folder_zip_outlined,
+                          color: moyiGold,
+                        ),
+                        title: Text(
+                          '导入站点 zip 插件',
+                          style: TextStyle(color: moyiBodyOnDark),
+                        ),
+                        subtitle: Text(
+                          '选 Hope 单站 zip 或合包 zip（如 133 站合包），'
+                          '装完自动登记成站；重复导入同站覆盖更新',
+                          style: TextStyle(color: moyiMutedOnDark),
+                        ),
+                        trailing: Icon(
+                          Icons.chevron_right,
+                          color: moyiMutedOnDark,
+                        ),
+                        onTap: _importZipPlugins,
+                      ),
+                    ),
                     _rowCard(
                       ListTile(
                         key: const ValueKey('source-management-detect'),
@@ -886,12 +937,26 @@ class _SourceManagementPageState extends State<SourceManagementPage> {
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
                     child: OutlinedButton(
+                      key: const ValueKey(
+                        'source-management-import-zip-bottom',
+                      ),
+                      onPressed: _importZipPlugins,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: moyiGold,
+                        side: BorderSide(color: moyiDarkCardBorder),
+                      ),
+                      child: const Text('导入站点 zip 插件（Hope 单站 / 合包）'),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                    child: OutlinedButton(
                       onPressed: _importLocalFiles,
                       style: OutlinedButton.styleFrom(
                         foregroundColor: moyiGold,
                         side: BorderSide(color: moyiDarkCardBorder),
                       ),
-                      child: const Text('批量导入本地文件（.py / .json / .html）'),
+                      child: const Text('批量导入本地文件（.py / .json / .html / .zip）'),
                     ),
                   ),
                   Padding(
@@ -1092,7 +1157,8 @@ class _SourceManagementPageState extends State<SourceManagementPage> {
         entry.kind == SourceKind.pyImport ||
         entry.kind == SourceKind.jarImport ||
         entry.kind == SourceKind.jsImport ||
-        entry.kind == SourceKind.xbpqImport;
+        entry.kind == SourceKind.xbpqImport ||
+        entry.kind == SourceKind.hopePlugin;
   }
 
   Widget _customTile(SourceEntry entry) {
@@ -1186,7 +1252,17 @@ class _SourceManagementPageState extends State<SourceManagementPage> {
             IconButton(
               icon: Icon(Icons.delete_outline, color: moyiMutedOnDark),
               onPressed: () async {
-                await SourceRegistry.instance.removeCustom(entry.id);
+                if (entry.kind == SourceKind.hopePlugin) {
+                  // Hope 站登记行只是指针，只删行会对账复活；
+                  // 卸插件本体，装/卸回调自动撤登记。
+                  final pluginId = entry.extra['pluginId'] as String? ?? '';
+                  if (pluginId.isNotEmpty) {
+                    await SourceRegistry.instance.hopeStore.uninstall(pluginId);
+                    await SourceRegistry.instance.syncHopePluginSites();
+                  }
+                } else {
+                  await SourceRegistry.instance.removeCustom(entry.id);
+                }
                 await _refresh();
               },
             ),
