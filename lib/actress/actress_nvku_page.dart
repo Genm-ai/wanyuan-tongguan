@@ -453,6 +453,12 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
         });
       case ActressDbOnlineAutoOutcome.loaded:
       case ActressDbOnlineAutoOutcome.updated:
+        // 加载完立即更新显示（2026-12-15 用户报：加载完没
+        // 有立即加载出来、小退重进才好）：不只靠 revision
+        // 监听（通知可能赶在主连接重读前、或本页进页首查
+        // 已落超时/空态），自动加载一落终局就显式排一轮
+        // 全量刷新（代次 bump 女优/本地页签换 key 重读）。
+        _scheduleLibraryRefresh(sourceChanged: true);
         setState(() {
           _onlineDbAutoRunning = false;
           _onlineDbAutoMessage = result.message;
@@ -580,8 +586,23 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
       _worksScope = null;
       _mountsStampFuture = null;
       if (bumpEpoch) setState(() => _dbEpoch++);
-      unawaited(_boot(refresh: true));
+      unawaited(_refreshAfterLibraryChange(resetLocalLibrary: bumpEpoch));
     });
+  }
+
+  /// 库变更后的全量刷新：导入库换动时先重置本地库单例
+  /// （它加载过一次就恒认旧模式：没库时内置索引顶上、
+  /// 数据库加载完作品流仍吃内置索引，2026-12-15 立即
+  /// 更新定根），再走 _boot(refresh) 重查作品/分类。
+  /// 测试注入的 localLibrary 不重置（假库数据不在文件里）。
+  Future<void> _refreshAfterLibraryChange({
+    required bool resetLocalLibrary,
+  }) async {
+    if (resetLocalLibrary && widget.localLibrary == null) {
+      await WhosLocalLibrary.shared.resetForReload();
+      if (!mounted) return;
+    }
+    await _boot(refresh: true);
   }
 
   Future<void> _boot({bool refresh = false}) async {

@@ -31,6 +31,7 @@ import 'actress_sql_import_section.dart';
 import 'actress_db_import.dart';
 import 'actress_db_kind.dart';
 import 'actress_db_manage_page.dart';
+import 'actress_db_source.dart';
 import 'actress_adapter_models.dart';
 import 'whos_crawl_section.dart';
 import 'whos_fallback.dart';
@@ -396,6 +397,14 @@ class _ActressListPageState extends State<ActressListPage> {
     _seenSwapGeneration = _taskController.swapGeneration;
     _seenDataGeneration = _taskController.dataGeneration;
     _taskController.addListener(_onTaskControllerChanged);
+    // 在线/管理页导入的就绪通知（2026-12-15 立即更新定
+    // 根）：这类导入走 ImportJobService、不经上面的任务
+    // 控制器抬代次，本页此前只靠宿主页换 key 重建，通知
+    // 赶在主连接重读前或宿主不在时就停在超时/空态。直接
+    // 订阅来源 revision，库一就绪就静默重读名单。
+    ActressDbSource.instance.revision.addListener(
+      _onLibrarySourceChanged,
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _consumeImportNotice();
     });
@@ -417,6 +426,9 @@ class _ActressListPageState extends State<ActressListPage> {
     widget.onLeadingChanged?.call(null);
     unawaited(_filmDbService?.close());
     _taskController.removeListener(_onTaskControllerChanged);
+    ActressDbSource.instance.revision.removeListener(
+      _onLibrarySourceChanged,
+    );
     widget.store.removeListener(_onStoreChanged);
     _scrollController.dispose();
     widget.externalSearch?.removeListener(_onSearchChanged);
@@ -559,11 +571,14 @@ class _ActressListPageState extends State<ActressListPage> {
     }
   }
 
-  /// 名单进程级缓存的 key 前缀：库实例身份 + 换库/数据代次。
-  /// 代次任一变了 key 就不同，旧名单串不到新库——应用内一切换库/
-  /// 改数据路径（.sql 导入换库、表格更新、管理页恢复/删除）都经
-  /// 任务控制器抬代次，没有绕过控制器的改库路径；实例身份让测试
-  /// 注入的内存库彼此隔离（生产是单例，身份恒定）。
+  /// 名单进程级缓存的 key 前缀：库实例身份 + 换库/数据代次
+  /// + 来源 revision。代次任一变了 key 就不同，旧名单串不
+  /// 到新库——.sql 导入/表格更新经任务控制器抬代次，在线
+  /// 自动加载/管理页统一导入/合并文件经 ImportJobService
+  /// 换库、不抬控制器代次，靠来源 revision 区分（2026-12-15
+  /// 立即更新定根：此前 stamp 不含 revision，宿主页换 key
+  /// 重建名单页也会命中旧名单缓存，加载完不更新）；实例
+  /// 身份让测试注入的内存库彼此隔离（生产是单例，身份恒定）。
   /// 不把库文件指纹放进 key：解析文件路径要走平台通道，不许它
   /// 堵名单首屏；带 -wal 分量的文件指纹在连接侧
   /// （SqfliteActressDatabase.reloadIfChanged）守着，管的是连接
@@ -571,7 +586,8 @@ class _ActressListPageState extends State<ActressListPage> {
   String get _personsCacheStamp =>
       '${identityHashCode(_db)}'
       '|${_taskController.swapGeneration}'
-      '|${_taskController.dataGeneration}';
+      '|${_taskController.dataGeneration}'
+      '|${ActressDbSource.instance.revision.value}';
 
   String _entryPersonsKey() => '$_personsCacheStamp|${_pageCacheKey()}';
 
@@ -624,7 +640,7 @@ class _ActressListPageState extends State<ActressListPage> {
   /// _startSqlImport 内部调用，导完刷新列表；不再对外提供“热换库”
   /// 入口（设置里的重新加载按钮与绑定行已删）。重读失败留旧库并
   /// 报原因，不崩、不丢数据；还没导入过库时报“还没有导入数据库”。
-  Future<void> _manualReloadDb() async {
+  Future<void> _manualReloadDb({bool quiet = false}) async {
     if (_reloadingDb) return;
     _reloadingDb = true;
     try {
@@ -635,9 +651,11 @@ class _ActressListPageState extends State<ActressListPage> {
         setState(() {
           _noLibraryDb = noDb;
         });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(actressReloadErrorText(result.error!))),
-        );
+        if (!quiet) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(actressReloadErrorText(result.error!))),
+          );
+        }
         // 库被删掉/回到未导入：名单切回 JavDB 合并段（本地侧
         // 为空），与进页未导入同一口径。
         if (noDb) _syncJavdbMerge();
@@ -650,7 +668,7 @@ class _ActressListPageState extends State<ActressListPage> {
         _noLibraryDb = false;
       });
       await _refreshAfterSync();
-      if (!mounted) return;
+      if (!mounted || quiet) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(result.reloaded ? '已重新加载数据库' : '数据库没有变化')),
       );
@@ -798,6 +816,18 @@ class _ActressListPageState extends State<ActressListPage> {
       unawaited(_manualReloadDb());
     }
     _consumeImportNotice();
+  }
+
+  /// 来源库就绪通知（在线自动加载/管理页导入/合并文件导
+  /// 完，ImportJobService 最终通知）：清缓存静默重读名单，
+  /// 加载完立即显示，不停在首查超时/空态等小退重进
+  /// （2026-12-15 用户报）。重读进行中又来通知时
+  /// _manualReloadDb 自带单飞守卫，那一轮读的已是新库。
+  void _onLibrarySourceChanged() {
+    if (!mounted) return;
+    _clearListCaches();
+    NvkuEntryCache.clear();
+    unawaited(_manualReloadDb(quiet: true));
   }
 
   /// 导入完成提示只弹一次：活着的页面导完立刻弹；导入期间页面

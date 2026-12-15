@@ -544,15 +544,14 @@ class ActressDbImportService {
       try {
         info = (await _dbVersionChecker(importedPath)).info;
       } catch (_) {}
-      await _source.markActivated(
-        origin: 'import',
-        libraryVersion: info.libraryVersion,
-        formatVersion: info.formatVersion,
-        coreVersion: info.coreVersion,
-      );
-      // 名单快路在激活时建好（汇总表+索引），进演员库首查
+      // 名单快路在激活通知前建好（汇总表+索引），进演员库首查
       // 不再现算全表（2026-12-15 加载超时定根）；建不上不
-      // 挡激活，开库自愈还会再试。
+      // 挡激活，开库自愈还会再试。激活记录与 revision 通知
+      // 必须排在建索引/登记分类之后（2026-12-15 立即更新
+      // 定根）：此前先 markActivated 发通知，页面防抖 600ms
+      // 就重建名单页撞上还在建索引/登记的半成品库（主连接
+      // 已关、写连接占库），首查超时/空态后导入真完成却再
+      // 没第二声通知，用户只能小退重进才出数据。
       onProgress?.call(
         const ActressSqlImportProgress(
           phase: '正在建女优名单索引',
@@ -569,6 +568,12 @@ class ActressDbImportService {
           sourceName ?? sqlPath.split('/').last.split('\\').last,
         ),
       ];
+      await _source.markActivated(
+        origin: 'import',
+        libraryVersion: info.libraryVersion,
+        formatVersion: info.formatVersion,
+        coreVersion: info.coreVersion,
+      );
     }
     return ActressDbImportOutcome(
       ok: result.ok,
@@ -797,18 +802,22 @@ class ActressDbImportService {
     try {
       info = (await _dbVersionChecker(importedPath)).info;
     } catch (_) {}
-    await _source.markActivated(
-      origin: 'import',
-      libraryVersion: info.libraryVersion,
-      formatVersion: info.formatVersion,
-      coreVersion: info.coreVersion,
-    );
+    // 激活记录与 revision 通知排在建索引/登记分类之后
+    // （2026-12-15 立即更新定根，与 .sql 路同口径）：通知
+    // 是「库已就绪、页面立即刷新」的信号，先发会让页面在
+    // 半成品库上首查超时/空态，导完又没第二声通知。
     reportPhase('正在建女优名单索引', full: true);
     await ensureActressDbFastPaths(importedPath);
     reportPhase('正在登记分类（大库要等一会儿）', full: true);
     final regWarnings = await _autoRegisterMagnets(
       importedPath,
       sourceName ?? pickedPath.split('/').last.split('\\').last,
+    );
+    await _source.markActivated(
+      origin: 'import',
+      libraryVersion: info.libraryVersion,
+      formatVersion: info.formatVersion,
+      coreVersion: info.coreVersion,
     );
     return ActressDbImportOutcome(
       ok: true,

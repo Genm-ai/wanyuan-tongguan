@@ -164,6 +164,11 @@ class WhosLocalLibrary {
   Map<String, WhosLocalWork>? _byCode;
   Future<bool>? _loading;
 
+  /// 加载代次：[resetForReload] 抬一格，在途的旧加载回来
+  /// 时认出自己已过期，清掉半成品状态按新库重加载，不把
+  /// 换库前的模式（无库时内置索引顶上/旧库连接）钉回去。
+  var _loadGeneration = 0;
+
   /// 最近一次加载失败的真实原因（打开库时底层给出的原话，如
   /// “未找到外置数据库：MYTV/db/女优库.db”）。上层报错直接透出它，
   /// 不再拿一句笼统的“没读出来”盖住真原因（魔蚁 5523531 同款修法，
@@ -206,13 +211,50 @@ class WhosLocalLibrary {
   /// 落地就清掉 _loading，下次调用重新真读（魔蚁 5523531 同款）。
   Future<bool> ensureLoaded() {
     if (isLoaded) return Future.value(true);
-    return _loading ??= _load().then((ok) {
+    final generation = _loadGeneration;
+    return _loading ??= _load().then((ok) async {
+      if (generation != _loadGeneration) {
+        // 加载途中库被换掉并重置：这轮结果是旧库/无库时
+        // 的模式，清掉后按新库重加载（2026-12-15 立即
+        // 更新定根）。
+        _loading = null;
+        await _clearLoadedState();
+        return ensureLoaded();
+      }
       if (!ok) _loading = null;
       return ok;
     }).catchError((Object _) {
       _loading = null;
       return false;
     });
+  }
+
+  /// 库换动后重置（2026-12-15 立即更新定根）：本单例此前
+  /// 加载过一次就恒 isLoaded——没库时内置 who's 索引顶上
+  /// 也算加载成功，数据库随后加载/导入完成，作品流仍吃
+  /// 内置索引/旧库连接，页面刷新多少次都不换新库。导入
+  /// 激活通知到时调本方法清掉模式与缓存，下一次
+  /// [ensureLoaded] 按当前库文件重新探（有库走库模式）。
+  Future<void> resetForReload() async {
+    _loadGeneration++;
+    _loading = null;
+    await _clearLoadedState();
+  }
+
+  Future<void> _clearLoadedState() async {
+    final service = _dbService;
+    _dbService = null;
+    _dbTotal = null;
+    _dbFacets = null;
+    _assetIndex = null;
+    _assetByBrand = null;
+    _works.clear();
+    _byBrand = null;
+    _byCode = null;
+    _loadFailureNote = null;
+    try {
+      await service?.close();
+    } catch (_) {}
   }
 
   Future<bool> _load() async {

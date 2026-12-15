@@ -730,11 +730,18 @@ class UnifiedImportDispatch {
     final hook = onLibraryChanged;
     if (hook != null) {
       await hook();
-      return;
+    } else {
+      try {
+        await SqfliteActressDatabase.instance.reloadIfChanged(force: true);
+      } catch (_) {}
     }
-    try {
-      await SqfliteActressDatabase.instance.reloadIfChanged(force: true);
-    } catch (_) {}
+    // 最终就绪通知（2026-12-15 立即更新定根）：激活通知在
+    // 导入收尾时已发过一轮，但主连接强制重读排在它后面，
+    // 页面若赶在重读完成前重查，撞上的仍是已关/旧连接，
+    // 首查超时/空态后就再没人叫它刷新（用户小退重进才
+    // 好）。重读落定后再 bump 一次 revision，演员库各页
+    // 监听到必然按新库重查，加载完立即显示。
+    source.notifyChanged();
   }
 
   /// 认库＋分发，产出统一口汇总结果。
@@ -1065,7 +1072,14 @@ class UnifiedImportDispatch {
         },
         isCancelled: isCancelled,
       );
-      if (outcome.ok) await _syncSqlSites();
+      if (outcome.ok) {
+        await _syncSqlSites();
+        // 合并文件各段落位时各自发过通知，但段与段之间还
+        // 在写库、主连接也没重读：整份导完再走一遍最终
+        // 就绪通知（重读+revision），页面按成品库立即刷新，
+        // 不停在半成品首查的超时/空态（2026-12-15 定根）。
+        await _notifyLibraryChanged();
+      }
       return (
         ok: outcome.ok,
         text: outcome.ok
