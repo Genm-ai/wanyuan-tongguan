@@ -457,6 +457,40 @@ PanScrapeIdentity panIdentify(String rawName) {
   );
 }
 
+/// 祖先文件夹里的番号身份（2026-12-15 未识别 511 定根）：
+/// 离线入库的正片文件名常是站点域名＋乱码尾巴
+/// （`hhd800.com@498DDHP123.mp4`），番号只在父/祖父文件夹名
+/// 里（`SNOS-472-C …/hash子夹/正片.mp4`）。只按文件名识别会
+/// 把正片判 film/广告品牌、终局未识别甚至被处置移走；父夹
+/// 番号是用户/离线任务自己分的归属，与父夹女优名同口径透
+/// 传。由近到远查 folderName 与 folderPath 各段，首个带
+/// code/cid 的非 film/actress 身份即认；都没有回 null。
+PanScrapeIdentity? panAncestorCodeIdentity(
+  String folderName,
+  String folderPath,
+) {
+  final candidates = <String>[
+    folderName,
+    ...folderPath.split('/').reversed,
+  ];
+  final seen = <String>{};
+  for (final candidate in candidates) {
+    final name = candidate.trim();
+    if (name.isEmpty || !seen.add(name)) continue;
+    if (panIsSystemFolderName(name)) continue;
+    final identity = panIdentify(name);
+    if (identity.kind == PanScrapeKind.film ||
+        identity.kind == PanScrapeKind.actress) {
+      continue;
+    }
+    if ((identity.code ?? '').isNotEmpty ||
+        (identity.cid ?? '').isNotEmpty) {
+      return identity;
+    }
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // 番号 → DMM cid 换算（DMM 高清封面升级链的钥匙，调查 §3.3）
 // ---------------------------------------------------------------------------

@@ -59,14 +59,29 @@ String panAutoFingerprint(String providerId, CloudDriveFile file) =>
 /// 文件夹里有没有可播正片（2026-12-15 用户令：没有视频
 /// 一个文件夹名就刮太草率）。确定性广告/小短 mp4/疑似广告
 /// 都不算正片；只有图片、字幕、广告片的文件夹不刮成作品。
-bool panFolderHasPlayableVideo(List<CloudDriveFile> files) {
+///
+/// 祖先夹带番号时（2026-12-15 未识别 511 定根）：正片名常
+/// 是站点域名＋乱码尾巴，品牌域名/裸域名/疑似评分会把真
+/// 正片一并判广告，番号夹因此被判「没正片」整夹不刮。番
+/// 号归属已明确时只认硬信号（广告关键词/小短 mp4），域名
+/// 噪声不再否决正片。
+bool panFolderHasPlayableVideo(
+  List<CloudDriveFile> files, {
+  String folderName = '',
+  String folderPath = '',
+}) {
+  final hasCodeAncestor =
+      panAncestorCodeIdentity(folderName, folderPath) != null;
   for (final file in files) {
     if (file.isFolder || file.kind != CloudFileKind.video) continue;
     if (panNameHasAdKeyword(file.name) ||
-        panNameHasAdBrandDomain(file.name) ||
-        panNameIsAdDomainFile(file.name) ||
-        panFileIsSmallOrShortMp4Ad(file) ||
-        isSuspectedAdVideo(file)) {
+        panFileIsSmallOrShortMp4Ad(file)) {
+      continue;
+    }
+    if (!hasCodeAncestor &&
+        (panNameHasAdBrandDomain(file.name) ||
+            panNameIsAdDomainFile(file.name) ||
+            isSuspectedAdVideo(file))) {
       continue;
     }
     return true;
@@ -83,7 +98,10 @@ bool panFolderHasPlayableVideo(List<CloudDriveFile> files) {
 /// 代际：0 = 12.79 及以前（没写过代际戳的旧账）；1 = 刮削识别代际。
 // 代际 2（12.92）：日期番号厂商识别＋文件名兜底归类＋非视频
 // 不入队，旧已办账整批重喂一次。
-const int kPanScrapeRecognitionEpoch = 2;
+// 代际 3（2026-12-15）：父/祖父夹番号透传给夹内乱码名正片＋
+// 番号夹内域名噪声不再判广告跳过＋嵌套子夹正片向上确认父
+// 夹。旧已办账里被广告筛跳过/判未识别的正片整批重喂一次。
+const int kPanScrapeRecognitionEpoch = 3;
 
 /// 限流判定（2026-11-30 镜像批件①，火蚁定版口径）：错误
 /// 文案含「太频繁」/「429」/「rate limit」/「too many
@@ -1278,6 +1296,49 @@ class PanScrapeAutoQueue {
     _folderPaths['$providerId|$rootId'] = '';
     final visited = <String>{};
     var firstRequest = true;
+    // 嵌套文件夹确认账（2026-12-15 未识别 511 定根）：父夹
+    // 本层只有子夹、正片在子夹里时，旧口径列完父夹就判
+    // 「没正片」清记录，番号父夹永远不刮、子夹乱码名判未
+    // 识别。本层无正片但有子夹的先挂起，轮尾按子夹实况向
+    // 上确认；子夹没列完（撞上限/限流/列取失败）不判死、
+    // 不清记录，留待续轮。
+    final directPlayableIds = <String>{};
+    final completedFolderIds = <String>{};
+    final childFolderIds = <String, Set<String>>{};
+    final deferredFolderIds = <String>{};
+    final settledFolderIds = <String>{};
+
+    bool subtreePlayable(String folderId, Set<String> visiting) {
+      if (directPlayableIds.contains(folderId)) return true;
+      if (!visiting.add(folderId)) return false;
+      final playable = (childFolderIds[folderId] ?? const <String>{})
+          .any((child) => subtreePlayable(child, visiting));
+      visiting.remove(folderId);
+      return playable;
+    }
+
+    bool subtreeComplete(String folderId, Set<String> visiting) {
+      if (!completedFolderIds.contains(folderId)) return false;
+      if (!visiting.add(folderId)) return false;
+      final complete = (childFolderIds[folderId] ?? const <String>{})
+          .every((child) => subtreeComplete(child, visiting));
+      visiting.remove(folderId);
+      return complete;
+    }
+
+    void settleDeferredFolders() {
+      for (final folderId in deferredFolderIds.toList()) {
+        if (settledFolderIds.contains(folderId)) continue;
+        if (subtreePlayable(folderId, <String>{})) {
+          settledFolderIds.add(folderId);
+          _settleFolderOffer(providerId, folderId, true);
+        } else if (subtreeComplete(folderId, <String>{})) {
+          settledFolderIds.add(folderId);
+          _settleFolderOffer(providerId, folderId, false);
+        }
+        // 子树没列完：offer 留着，续轮列完再结算，不清记录。
+      }
+    }
 
     Future<({List<CloudDriveFile> files, bool hasMore})?> listPage(
       String folderId,
@@ -1299,6 +1360,7 @@ class PanScrapeAutoQueue {
       return null;
     }
 
+    try {
     while (queue.isNotEmpty) {
       if (!_roundAlive(providerId, gen)) return;
       if (visited.length >= maxFoldersPerRound) {
@@ -1310,6 +1372,10 @@ class PanScrapeAutoQueue {
       final current = queue.removeAt(0);
       if (!visited.add(current.id)) continue;
       var folderHasPlayable = false;
+      final currentChildIds = childFolderIds.putIfAbsent(
+        current.id,
+        () => <String>{},
+      );
       // 广告夹本身不下钻：已移走的别再发现再判。
       if (current.name == panAdFolderName) continue;
       for (var page = 1; page <= maxPagesPerFolder; page++) {
@@ -1346,8 +1412,13 @@ class PanScrapeAutoQueue {
           for (final job in _disposals) job.itemKey,
           ..._disposedKeys,
         };
-        if (panFolderHasPlayableVideo(result.files)) {
+        if (panFolderHasPlayableVideo(
+          result.files,
+          folderName: current.name,
+          folderPath: current.path,
+        )) {
           folderHasPlayable = true;
+          directPlayableIds.add(current.id);
         }
         final newScrapeKeys = offerFiles(
           providerId,
@@ -1368,6 +1439,7 @@ class PanScrapeAutoQueue {
               : '${current.path}/${file.name}';
           _folderPaths['$providerId|${file.id}'] = childPath;
           if (file.name != panAdFolderName) {
+            currentChildIds.add(file.id);
             queue.add((id: file.id, name: file.name, path: childPath));
           }
         }
@@ -1383,16 +1455,33 @@ class PanScrapeAutoQueue {
         await _waitPageUnit(newScrapeKeys, pageDisposalKeys);
         if (!_roundAlive(providerId, gen)) return;
         if (!result.hasMore) {
-          _settleFolderOffer(providerId, current.id, folderHasPlayable);
+          completedFolderIds.add(current.id);
+          if (folderHasPlayable || currentChildIds.isEmpty) {
+            settledFolderIds.add(current.id);
+            _settleFolderOffer(providerId, current.id, folderHasPlayable);
+          } else {
+            // 本层没正片但有子夹：挂起等轮尾向上确认。
+            deferredFolderIds.add(current.id);
+          }
           break;
         }
         if (page == maxPagesPerFolder) {
           _discoveryCapped[providerId] = true;
           _markDiscoveryIncomplete(providerId);
           _emitProgress();
+          // 已见正片就先确认入刮；没见到的不判死，续轮再列。
+          if (folderHasPlayable) {
+            settledFolderIds.add(current.id);
+            _settleFolderOffer(providerId, current.id, true);
+          } else {
+            deferredFolderIds.add(current.id);
+          }
           break; // 已到页数上限：不再发下一页请求，余量续轮
         }
       }
+    }
+    } finally {
+      settleDeferredFolders();
     }
   }
 
@@ -1436,6 +1525,9 @@ class PanScrapeAutoQueue {
         parentIdentity != null &&
         parentIdentity.kind != PanScrapeKind.film &&
         (parentIdentity.code != null || parentIdentity.cid != null);
+    // 祖先番号（父夹或更上层）：夹内乱码名正片靠它识别，
+    // 域名噪声不许在入队筛就把正片跳过（未识别 511 定根）。
+    final ancestorCode = panAncestorCodeIdentity(folderName, folderPath);
     for (final file in files) {
       final itemKey = panAutoItemKey(providerId, file.id);
       if (_disposedKeys.contains(itemKey)) continue;
@@ -1497,8 +1589,9 @@ class PanScrapeAutoQueue {
       // xuu62.com.mp4 报障）：不入刮削队列、不占刮削
       // 次数；指纹记下，改名前不再反复入队。
       if (panNameHasAdKeyword(file.name) ||
-          panNameHasAdBrandDomain(file.name) ||
-          panNameIsAdDomainFile(file.name)) {
+          (ancestorCode == null &&
+              (panNameHasAdBrandDomain(file.name) ||
+                  panNameIsAdDomainFile(file.name)))) {
         _doneFp[itemKey] = fingerprint;
         continue;
       }
@@ -1675,7 +1768,26 @@ class PanScrapeAutoQueue {
 
   Future<void> _runJob(PanAutoJob job) async {
     try {
-      final identity = panIdentify(job.name);
+      var identity = panIdentify(job.name);
+      // 夹内文件自身认不出番号、祖先夹带番号：按祖先番号刮
+      // （正片名是域名＋乱码尾巴、番号只在文件夹名里）。
+      // rawName 保留文件名，日志/墙种子仍是真名。
+      if ((identity.code ?? '').isEmpty && (identity.cid ?? '').isEmpty) {
+        final ancestor = panAncestorCodeIdentity(
+          job.folderName,
+          job.folderPath,
+        );
+        if (ancestor != null) {
+          identity = PanScrapeIdentity(
+            kind: ancestor.kind,
+            rawName: job.name,
+            code: ancestor.code,
+            cid: ancestor.cid,
+            parsed: ancestor.parsed,
+            studio: ancestor.studio,
+          );
+        }
+      }
       // 父文件夹是纯女优名时把人名透传给服务层（2026-12-11）：
       // 夹内文件链查不到时按文件夹归属关联，不进未识别。
       final parent = job.folderName.isEmpty

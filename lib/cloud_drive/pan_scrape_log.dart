@@ -15,6 +15,29 @@ import 'package:path_provider/path_provider.dart';
 
 import '../services/app_log.dart';
 
+/// 日志里当前仍未识别的条目数（2026-12-15 未识别 511
+/// 定根）：旧口径数全部历史行，同条目重刮多次、后来刮成
+/// 的旧行都算进去，数字只涨不落、与墙上实况对不上。改按
+/// item 取最新一条结果，最新仍是 unidentified 才计数。
+int panScrapeLogUnidentifiedCount(String text) {
+  final latestByItem = <String, String>{};
+  for (final line in text.split('\n')) {
+    if (!line.contains(' | result=')) continue;
+    String? result;
+    String? item;
+    for (final field in line.split(' | ')) {
+      if (field.startsWith('result=')) {
+        result = field.substring('result='.length);
+      } else if (field.startsWith('item=')) {
+        item = field.substring('item='.length);
+      }
+    }
+    if (result == null || item == null || item.isEmpty) continue;
+    latestByItem[item] = result;
+  }
+  return latestByItem.values.where((r) => r == 'unidentified').length;
+}
+
 class PanScrapeLog {
   PanScrapeLog({
     Future<Directory> Function()? directoryProvider,
@@ -205,9 +228,7 @@ class PanScrapeLog {
   Future<String> exportText() async {
     final body = await readText();
     final lines = body.split('\n').where((e) => e.trim().isNotEmpty).toList();
-    final unidentified = lines
-        .where((e) => e.contains('| result=unidentified |'))
-        .length;
+    final unidentified = panScrapeLogUnidentifiedCount(body);
     final ads = lines.where((e) => e.contains('| result=ad |')).length;
     return '鸿蒙视界网盘刮削日志\n'
         '导出时间：${_now().toIso8601String()}\n'

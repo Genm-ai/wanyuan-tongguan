@@ -243,9 +243,15 @@ class PanScrapeService {
     required int? durationSeconds,
   }) async {
     final name = identity.rawName;
+    // 已认出番号的条目（番号在父夹、文件名是域名乱码）不因
+    // 域名噪声记广告——它刮的是真作品。
+    final hasCode =
+        (outcome.identity.code ?? '').isNotEmpty ||
+        (outcome.identity.cid ?? '').isNotEmpty;
     final isAd = panNameHasAdKeyword(name) ||
-        panNameHasAdBrandDomain(name) ||
-        panNameIsAdDomainFile(name) ||
+        (!hasCode &&
+            (panNameHasAdBrandDomain(name) ||
+                panNameIsAdDomainFile(name))) ||
         panAutoAdExtensions.contains(fileExtension(name)) ||
         panMp4IsSmallOrShortAd(
           name: name,
@@ -324,9 +330,8 @@ class PanScrapeService {
     }
 
     if (!force) {
-      final cached =
-          await cache.byItem(itemKey) ??
-          await cache.byIdentity(identity.stableKey);
+      final byItem = await cache.byItem(itemKey);
+      final cached = byItem ?? await cache.byIdentity(identity.stableKey);
       if (cached != null) {
         // 正记录认住：刮到过就是刮到过，不看记录年龄——
         // 过期重刮的正当理由只有条目本身变了（队列指纹
@@ -345,6 +350,10 @@ class PanScrapeService {
           final staleIdentity =
               (identity.studio != null &&
                   cached.identityKey != identity.stableKey) ||
+              // 识别钥匙变了（旧记录按文件名判 film/兜底、这次
+              // 靠父夹番号认出 code）：旧兜底正记录不认，重刮
+              // 补真资料（未识别 511 定根）。
+              (isFallback && cached.identityKey != identity.stableKey) ||
               meta.actresses.any(panIsSystemFolderName);
           // TG 套字段补刮（12.92）：12.91 及以前刮的番号型
           // 正记录没有发行商/类别/磁力字段（metaVersion 0），
@@ -358,6 +367,20 @@ class PanScrapeService {
                   identity.kind == PanScrapeKind.fc2 ||
                   identity.kind == PanScrapeKind.cid);
           if (!staleFallback && !staleIdentity && !staleMetaFields) {
+            // 同番号另一条目刮成的记录命中时，给本条目也落一
+            // 条绑定记录：墙按条目键查、条目名又是乱码认不出
+            // 番号时，不落绑定卡面就一直挂未识别。
+            if (byItem == null || byItem.identityKey != identity.stableKey) {
+              await cache.put(
+                itemKey,
+                identity.stableKey,
+                meta,
+                fileName: identity.rawName,
+                sizeBytes: sizeBytes,
+                durationSeconds: durationSeconds,
+                isFolder: isFolder,
+              );
+            }
             return _outcome(
               identity,
               meta,
@@ -365,10 +388,12 @@ class PanScrapeService {
               visited: const [],
             );
           }
-        } else if (cached.identityKey != identity.stableKey &&
-            identity.studio != null) {
-          // 日期番号旧负记录是裸日期钥匙（同号串厂商），不认，
-          // 按新厂商钥匙重跑无码链。
+        } else if (cached.identityKey != identity.stableKey) {
+          // 识别钥匙变了的旧负记录不认：它回答的是旧识别
+          // （文件名乱码判 film 查不到），这次靠父夹番号/新
+          // 识别认出 code，须真跑链——否则负缓存 6 小时把
+          // 正片继续钉在未识别（未识别 511 定根）。日期番号
+          // 裸日期旧负同此口径。
         } else {
         // 负记录只是「上次没刮到」：仍按负缓存时长到期
         // 重试，新片入库/站点恢复后能补上。
@@ -662,9 +687,13 @@ class PanScrapeService {
     if (name.isEmpty || panIsSystemFolderName(name)) return null;
     final ext = fileExtension(name);
     if (panIsKnownNonVideoFile(name)) return null;
+    final hasCode =
+        (effective.code ?? '').isNotEmpty ||
+        (effective.cid ?? '').isNotEmpty;
     if (panNameHasAdKeyword(name) ||
-        panNameHasAdBrandDomain(name) ||
-        panNameIsAdDomainFile(name) ||
+        (!hasCode &&
+            (panNameHasAdBrandDomain(name) ||
+                panNameIsAdDomainFile(name))) ||
         panMp4IsSmallOrShortAd(
           name: name,
           sizeBytes: sizeBytes,

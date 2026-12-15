@@ -117,10 +117,9 @@ class _ScrapeProgressDialogState extends State<_ScrapeProgressDialog> {
       final text = await PanScrapeLog.instance.readText();
       if (mounted) {
         setState(() {
-          _unidentified = text
-              .split('\n')
-              .where((line) => line.contains('| result=unidentified |'))
-              .length;
+          // 按条目最新结果计数，不数历史行（旧口径 511 条
+          // 多是历次重刮与已刮成的旧账）。
+          _unidentified = panScrapeLogUnidentifiedCount(text);
         });
       }
     } catch (_) {}
@@ -137,10 +136,12 @@ class _ScrapeProgressDialogState extends State<_ScrapeProgressDialog> {
     final aggregate = snapshot.aggregate;
     final inFlight = queue?.inFlightNames ?? const <String>[];
     final pending = queue?.pendingCount ?? 0;
+    // 限流本身就算 active，旧条件 rateLimited && !active
+    // 永不成立，限流等待被误显「后台刮削中 已刮 0/0」。
     final status = _autoScrape == false
         ? '刮削开关已关闭（设置里打开后开始刮削）'
-        : aggregate.rateLimited && !snapshot.active
-        ? '请求太频繁已停下，请在刮削设置里继续'
+        : aggregate.rateLimited
+        ? '请求太频繁，稍后自动继续刮削'
         : snapshot.active
         ? (PanScrapeAutoBootstrap.foregroundRunning
               ? '后台刮削中（前台服务保活，退出应用继续刮）'
@@ -159,6 +160,8 @@ class _ScrapeProgressDialogState extends State<_ScrapeProgressDialog> {
           else
             Text('已刮 ${aggregate.scrapeDone} / ${aggregate.scrapeTotal}'),
           if (pending > 0) Text('排队待刮 $pending 条'),
+          if (aggregate.disposing > 0)
+            Text('正在整理未识别/广告条目 ${aggregate.disposing} 条'),
           if (inFlight.isNotEmpty) Text('当前在刮：${inFlight.take(3).join('、')}'),
           if (_unidentified >= 0) Text('未识别 $_unidentified 条（见刮削日志）'),
         ],
