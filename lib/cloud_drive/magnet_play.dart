@@ -95,21 +95,32 @@ OfflineLinkCandidate? pickBestMagnetPlayLink(
 List<OfflineLinkCandidate> rankedMagnetPlayLinks(
   List<OfflineLinkCandidate> links,
 ) {
-  final magnets = [
-    for (final link in links)
-      if (offlineLinkKindOf(link.url) == OfflineLinkKind.magnet) link,
-  ];
-  final pool = magnets.isNotEmpty ? magnets : links;
+  // 磁力优先、ED2K 次之、直链垫底：磁力下不成逐条换到
+  // ED2K，不再有磁力在场就把 ED2K 候选整批丢掉。
+  int kindRank(OfflineLinkCandidate link) =>
+      switch (offlineLinkKindOf(link.url)) {
+        OfflineLinkKind.magnet => 0,
+        OfflineLinkKind.ed2k => 1,
+        OfflineLinkKind.direct => 2,
+        _ => 9,
+      };
   final seen = <String>{};
   final indexed = <({int index, OfflineLinkCandidate link})>[];
-  for (var i = 0; i < pool.length; i++) {
-    final link = pool[i];
+  for (var i = 0; i < links.length; i++) {
+    final link = links[i];
     if (!offlineLinkSubmittable(offlineLinkKindOf(link.url))) continue;
+    // ED2K 残链（名/大小/哈希不全）不进候选，不假提交。
+    if (offlineLinkKindOf(link.url) == OfflineLinkKind.ed2k &&
+        ed2kHashOf(link.url).isEmpty) {
+      continue;
+    }
     if (seen.add(offlineLinkFingerprint(link.url))) {
       indexed.add((index: i, link: link));
     }
   }
   indexed.sort((a, b) {
+    final kr = kindRank(a.link) - kindRank(b.link);
+    if (kr != 0) return kr;
     final av = offlineNameLooksLikeVideo(a.link.name) ? 0 : 1;
     final bv = offlineNameLooksLikeVideo(b.link.name) ? 0 : 1;
     if (av != bv) return av - bv;

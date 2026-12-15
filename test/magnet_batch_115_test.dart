@@ -33,6 +33,63 @@ void main() {
     expect(extractMagnetLinks('magnet:?xt=urn:sha1:abc'), isEmpty);
   });
 
+  const ed2k =
+      'ed2k://|file|JUR-444.mp4|12120717966|'
+      '44dde8eb8a5a9e49137ec2cb1360149b|/';
+
+  test('提取：ED2K 单条/混合文本/同哈希去重/残链跳过', () {
+    expect(extractOfflineLinks(ed2k), [ed2k]);
+    expect(ed2kHashOf(ed2k), '44dde8eb8a5a9e49137ec2cb1360149b');
+    expect(ed2kFileNameOf(ed2k), 'JUR-444.mp4');
+    final mixed = extractOfflineLinks(
+      '先看 $ed2k，再来 magnet:?xt=urn:btih:$_h1。\n'
+      '重复 ed2k://|file|JUR-444.mp4|12120717966|'
+      '44DDE8EB8A5A9E49137EC2CB1360149B|/',
+    );
+    expect(mixed.length, 2);
+    expect(mixed[0], ed2k);
+    expect(mixed[1], contains(_h1));
+    expect(
+      extractOfflineLinks('ed2k://|file|x.mp4|123|ABC|/'),
+      isEmpty,
+      reason: '哈希不满 32 位的残链不提取、不假提交',
+    );
+    expect(
+      extractOfflineLinks(
+        'ed2k://|file|A%20B.mp4|99|'
+        '0123456789abcdef0123456789abcdef|h=XYZ|/',
+      ).single,
+      contains('h=XYZ'),
+    );
+  });
+
+  testWidgets('离线页：剪贴板 ED2K 自动填，一键离线提交', (tester) async {
+    final submitted = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CloudPan115OfflinePage(
+          loadTasks: () async => const [],
+          loadQuota: () async => null,
+          searchFiles: (_) async => const [],
+          readClipboard: () async => ed2k,
+          submitMagnet: (url) async {
+            submitted.add(url);
+            return const Pan115SubmitResult(ok: true);
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final field = tester.widget<TextField>(
+      find.byKey(const ValueKey('pan115-magnet-input')),
+    );
+    expect(field.controller!.text, ed2k);
+    await tester.tap(find.byKey(const ValueKey('pan115-magnet-submit')));
+    await tester.pumpAndSettle();
+    expect(submitted, [ed2k]);
+    expect(find.textContaining('成功 1 / 共 1'), findsOneWidget);
+  });
+
   test('批量提交：逐条报、失败不中断', () async {
     var calls = 0;
     final progress = <int>[];

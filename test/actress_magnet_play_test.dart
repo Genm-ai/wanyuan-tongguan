@@ -174,6 +174,27 @@ void main() {
       ]);
       expect(best?.url, 'https://dl.test/X-001.mp4');
     });
+    test('ED2K 进候选：磁力优先、ED2K 次之、直链垫底，残链剔除', () {
+      const ed2k =
+          'ed2k://|file|JUR-444.mp4|12120717966|'
+          '44dde8eb8a5a9e49137ec2cb1360149b|/';
+      final ranked = rankedMagnetPlayLinks([
+        (name: 'JUR-444.mp4', url: 'https://dl.test/JUR-444.mp4'),
+        (name: '', url: ed2k),
+        (name: 'JUR-444.mp4', url: _magnetA),
+        (name: '', url: 'ed2k://|file|x.mp4|123|ABC|/'),
+      ]);
+      expect(ranked.map((l) => l.url), [
+        _magnetA,
+        ed2k,
+        'https://dl.test/JUR-444.mp4',
+      ]);
+      expect(
+        offlineLinkFingerprint(ed2k),
+        'ed2k:44dde8eb8a5a9e49137ec2cb1360149b',
+      );
+      expect(pickBestMagnetPlayLink([(name: '', url: ed2k)])?.url, ed2k);
+    });
     test('只有 .torrent 文件地址回 null（不假提交）', () {
       expect(
         pickBestMagnetPlayLink([

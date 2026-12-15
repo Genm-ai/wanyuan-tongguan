@@ -406,9 +406,9 @@ class _CloudPan115OfflinePageState extends State<CloudPan115OfflinePage> {
 
   Future<void> _submitBatch() async {
     if (_submittingBatch || _importingTorrents) return;
-    final links = extractMagnetLinks(_magnetController.text);
+    final links = extractOfflineLinks(_magnetController.text);
     if (links.isEmpty) {
-      _snack('没识别到磁力链接，粘贴磁力后重试');
+      _snack('没识别到磁力 / ED2K 链接，粘贴后重试');
       return;
     }
     setState(() {
@@ -806,8 +806,8 @@ class _CloudPan115OfflinePageState extends State<CloudPan115OfflinePage> {
                     minLines: 2,
                     maxLines: 5,
                     decoration: const InputDecoration(
-                      labelText: '磁力链接（可批量粘贴多条）',
-                      hintText: 'magnet:?xt=urn:btih:...',
+                      labelText: '磁力 / ED2K 链接（可批量粘贴多条）',
+                      hintText: 'magnet:?xt=urn:btih:... 或 ed2k://|file|...',
                       border: OutlineInputBorder(),
                     ),
                   ),

@@ -98,9 +98,7 @@ bool offlineNameLooksLikeVideo(String name) {
 /// 直链、其次磁力、再次电驴；同形态里名字像正片视频文件
 /// 的优先；再同则先到先得（保持接口原序）。没有一条可
 /// 提交时回 null。
-OfflineLinkCandidate? pickBestOfflineLink(
-  List<OfflineLinkCandidate> links,
-) {
+OfflineLinkCandidate? pickBestOfflineLink(List<OfflineLinkCandidate> links) {
   OfflineLinkCandidate? best;
   var bestRank = 99;
   var bestVideo = false;
@@ -108,7 +106,9 @@ OfflineLinkCandidate? pickBestOfflineLink(
     final kind = offlineLinkKindOf(link.url);
     if (!offlineLinkSubmittable(kind)) continue;
     final rank = _offlineKindRank(kind);
-    final video = offlineNameLooksLikeVideo(link.name);
+    final video =
+        offlineNameLooksLikeVideo(link.name) ||
+        offlineNameLooksLikeVideo(ed2kFileNameOf(link.url));
     if (best == null ||
         rank < bestRank ||
         (rank == bestRank && video && !bestVideo)) {
@@ -125,6 +125,8 @@ OfflineLinkCandidate? pickBestOfflineLink(
 String offlineLinkFingerprint(String url) {
   final hash = pan115InfoHashOf(url);
   if (hash.isNotEmpty) return 'bt:$hash';
+  final ed2k = ed2kHashOf(url);
+  if (ed2k.isNotEmpty) return 'ed2k:$ed2k';
   return 'url:${url.trim().toLowerCase()}';
 }
 

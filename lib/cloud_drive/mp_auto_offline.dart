@@ -706,10 +706,7 @@ class MpAutoOfflineService {
           database: SqfliteActressDatabase.instance);
         final out = <String>{};
         for (final e in await service.entriesForCode(code)) {
-          for (final m in RegExp(r'magnet:\?[^\s$#]+')
-              .allMatches(e.vodPlayUrl)) {
-            out.add(m.group(0)!);
-          }
+          out.addAll(extractOfflineLinks(e.vodPlayUrl));
         }
         return out.toList();
       }(), 10),
@@ -844,10 +841,11 @@ class MpAutoOfflineService {
             FilmLibraryService(database: SqfliteActressDatabase.instance);
         final out = <MpMagnetEntry>[];
         for (final e in await service.entriesForCode(code)) {
-          for (final m in RegExp(r'magnet:\?[^\s$#]+')
-              .allMatches(e.vodPlayUrl)) {
-            out.add((source: '本地库', name: code, url: m.group(0)!,
-                sizeLabel: ''));
+          for (final u in extractOfflineLinks(e.vodPlayUrl)) {
+            out.add((source: '本地库',
+                name: ed2kFileNameOf(u).isNotEmpty
+                    ? ed2kFileNameOf(u) : code,
+                url: u, sizeLabel: ''));
           }
         }
         return out;
@@ -873,8 +871,9 @@ class MpAutoOfflineService {
     return [
       for (final list in perSource)
         for (final e in list)
-          if (pan115InfoHashOf(e.url).isNotEmpty &&
-              seen.add(pan115InfoHashOf(e.url)))
+          if ((pan115InfoHashOf(e.url).isNotEmpty ||
+                  ed2kHashOf(e.url).isNotEmpty) &&
+              seen.add(offlineLinkFingerprint(e.url)))
             e,
     ];
   }
@@ -1056,8 +1055,16 @@ class MpAutoOfflineService {
         for (final r in rows)
           MpAutoTask(
             id: 'cloud_${r['id']}',
-            code: '${r['code'] ?? ''}',
-            title: '${r['title'] ?? '未命名资源'}',
+            code: '${r['code'] ?? ''}'.isNotEmpty
+                ? '${r['code']}'
+                : (pan115ExtractCode(
+                        ed2kFileNameOf('${r['link'] ?? ''}')) ??
+                    ''),
+            title: '${r['title'] ?? ''}'.isNotEmpty
+                ? '${r['title']}'
+                : (ed2kFileNameOf('${r['link'] ?? ''}').isNotEmpty
+                    ? ed2kFileNameOf('${r['link'] ?? ''}')
+                    : '未命名资源'),
             link: '${r['link'] ?? ''}',
             source: '${r['from'] ?? 'bot'}',
             cloudId: '${r['id'] ?? ''}',

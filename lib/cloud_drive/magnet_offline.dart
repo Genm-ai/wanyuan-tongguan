@@ -97,19 +97,42 @@ class MagnetOfflineSubmitter {
   }
 }
 
-/// 从批量粘贴文本提取磁力链接：混合文本/换行/空格分隔都认，
-/// 尾随标点剥掉，按 btih 哈希去重（无哈希按整链小写去重），
-/// 纯 40 位十六进制 / 32 位 base32 哈希行转成磁力链。
-List<String> extractMagnetLinks(String text) {
-  final out = <String>[];
+/// ED2K 文件链接解析：`ed2k://|file|<名>|<大小>|<32位哈希>|`
+/// 后可带 `h=...|sources,...|` 等扩展段、末尾 `|/`。认不出
+/// （名/大小/哈希缺一）回 null，不许把残链假提交。
+({String name, int size, String hash})? parseEd2kLink(String url) {
+  final m = RegExp(
+    r'^ed2k://\|file\|([^|]+)\|(\d+)\|([0-9a-fA-F]{32})\|',
+    caseSensitive: false,
+  ).firstMatch(url.trim());
+  if (m == null) return null;
+  var name = m.group(1)!.trim();
+  try {
+    name = Uri.decodeComponent(name);
+  } catch (_) {}
+  if (name.isEmpty) return null;
+  return (
+    name: name,
+    size: int.tryParse(m.group(2)!) ?? 0,
+    hash: m.group(3)!.toLowerCase(),
+  );
+}
+
+/// ED2K 链接的哈希（小写）；不是完整 ED2K 文件链接回空。
+String ed2kHashOf(String url) => parseEd2kLink(url)?.hash ?? '';
+
+/// ED2K 链接里的文件名（百分号解码后）；认不出回空。
+String ed2kFileNameOf(String url) => parseEd2kLink(url)?.name ?? '';
+
+/// 从批量粘贴文本提取离线链接（磁力 + ED2K）：混合文本/
+/// 换行/空格分隔都认，尾随标点剥掉，磁力按 btih、ED2K 按
+/// 文件哈希去重；纯 40 位十六进制 / 32 位 base32 哈希行转
+/// 成磁力链。按文本出现顺序出（纯哈希行排最后）。
+List<String> extractOfflineLinks(String text) {
+  final found = <({int at, String link})>[];
   final seen = <String>{};
-  void add(String link) {
-    final hash = RegExp(
-      r'xt=urn:btih:([A-Za-z0-9]+)',
-      caseSensitive: false,
-    ).firstMatch(link)?.group(1)?.toLowerCase();
-    final key = hash ?? link.toLowerCase();
-    if (seen.add(key)) out.add(link);
+  void add(int at, String link, String key) {
+    if (seen.add(key)) found.add((at: at, link: link));
   }
 
   for (final m in RegExp(
@@ -118,17 +141,37 @@ List<String> extractMagnetLinks(String text) {
   ).allMatches(text)) {
     var link = m.group(0)!;
     link = link.replaceFirst(RegExp(r'[.,;:!?]+$'), '');
-    if (link.toLowerCase().contains('xt=urn:btih:')) add(link);
+    final hash = RegExp(
+      r'xt=urn:btih:([A-Za-z0-9]+)',
+      caseSensitive: false,
+    ).firstMatch(link)?.group(1)?.toLowerCase();
+    if (hash != null) add(m.start, link, 'bt:$hash');
   }
+  for (final m in RegExp(
+    r'''ed2k://\|file\|[^|\s<>"']+\|\d+\|[0-9a-fA-F]{32}\|(?:[^|\s<>"']*\|)*/?''',
+    caseSensitive: false,
+  ).allMatches(text)) {
+    var link = m.group(0)!;
+    link = link.replaceFirst(RegExp(r'[.,;:!?]+$'), '');
+    final hash = ed2kHashOf(link);
+    if (hash.isNotEmpty) add(m.start, link, 'ed2k:$hash');
+  }
+  found.sort((a, b) => a.at - b.at);
+  final out = [for (final f in found) f.link];
   for (final line in text.split(RegExp(r'[\s,;，；]+'))) {
     final token = line.trim();
     if (RegExp(r'^[0-9a-fA-F]{40}$').hasMatch(token) ||
         RegExp(r'^[A-Za-z2-7]{32}$').hasMatch(token)) {
-      add('magnet:?xt=urn:btih:${token.toUpperCase()}');
+      final link = 'magnet:?xt=urn:btih:${token.toUpperCase()}';
+      if (seen.add('bt:${token.toLowerCase()}')) out.add(link);
     }
   }
   return out;
 }
+
+/// 旧名保留（调用方逐步迁 [extractOfflineLinks]）：现同口径
+/// 含 ED2K，不再只认磁力。
+List<String> extractMagnetLinks(String text) => extractOfflineLinks(text);
 
 /// 批量提交一条的结果（逐条报成功/失败）。
 class MagnetBatchItemResult {

@@ -12,7 +12,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'magnet_offline.dart';
 
-/// 一批磁力链接的已处理签名：按 btih 哈希（无哈希按整链）
+/// 一批离线链接的已处理签名：磁力按 btih、ED2K 按文件哈希
+/// （无哈希按整链）
 /// 小写排序拼接——同一批磁力换顺序、换 dn 参数签名不变，
 /// 多一条少一条签名就变。
 String magnetLinksSignature(List<String> links) {
@@ -22,7 +23,9 @@ String magnetLinksSignature(List<String> links) {
             r'xt=urn:btih:([A-Za-z0-9]+)',
             caseSensitive: false,
           ).firstMatch(link)?.group(1)?.toLowerCase() ??
-          link.trim().toLowerCase(),
+          (ed2kHashOf(link).isNotEmpty
+              ? 'ed2k:${ed2kHashOf(link)}'
+              : link.trim().toLowerCase()),
   }.toList()..sort();
   return keys.join(',');
 }
@@ -39,7 +42,7 @@ String magnetLinksSignature(List<String> links) {
 }) {
   if (clipboardText == null || clipboardText.trim().isEmpty) return null;
   if (currentInput.trim().isNotEmpty) return null;
-  final links = extractMagnetLinks(clipboardText);
+  final links = extractOfflineLinks(clipboardText);
   if (links.isEmpty) return null;
   final signature = magnetLinksSignature(links);
   if (signature.isEmpty || signature == handledSignature) return null;
