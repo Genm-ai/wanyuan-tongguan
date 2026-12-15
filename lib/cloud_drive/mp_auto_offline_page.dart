@@ -126,8 +126,12 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
   }
 
   Future<void> _subscribeMovie(MpDiscoverItem m) async {
-    await _store.subscribeCode(m.code,
+    final ok = await _store.subscribeCode(m.code,
         title: m.title, movieId: m.movieId, cover: m.cover);
+    if (!ok) {
+      if (mounted) setState(() => _note = '${m.code} 已离线成功入库，不重复订阅');
+      return;
+    }
     unawaited(_run());
   }
 
@@ -166,7 +170,11 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
       ),
     );
     if (code == null || code.isEmpty) return;
-    await _store.subscribeCode(code);
+    final ok = await _store.subscribeCode(code);
+    if (!ok) {
+      if (mounted) setState(() => _note = '$code 已离线成功入库，不重复订阅');
+      return;
+    }
     unawaited(_run());
   }
 
@@ -281,6 +289,15 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                             final m = _discover[i];
                             final subscribed = _store.isSubscribed(
                                 'code:${canonicalAvCodeKey(m.code)}');
+                            // 已订阅离线成功标记（用户令）：任务
+                            // 状态优先于订阅账本，已入库/离线中
+                            // 打标记且不给重复订阅入口。
+                            final taskStatus =
+                                _store.taskStatusForCode(m.code);
+                            final ingested =
+                                taskStatus == MpTaskStatus.ingested;
+                            final offlining =
+                                taskStatus == MpTaskStatus.offlining;
                             return Card(
                               margin: EdgeInsets.zero,
                               clipBehavior: Clip.antiAlias,
@@ -292,13 +309,54 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                                       CrossAxisAlignment.stretch,
                                   children: [
                                     Expanded(
-                                      child: m.cover.isEmpty &&
-                                              m.fallbackCover.isEmpty
-                                          ? const Icon(Icons.movie, size: 40)
-                                          : ActressNetImage(
-                                              url: m.cover,
-                                              fallbackUrl: m.fallbackCover,
+                                      child: Stack(
+                                        fit: StackFit.expand,
+                                        children: [
+                                          m.cover.isEmpty &&
+                                                  m.fallbackCover.isEmpty
+                                              ? const Icon(Icons.movie,
+                                                  size: 40)
+                                              : ActressNetImage(
+                                                  url: m.cover,
+                                                  fallbackUrl:
+                                                      m.fallbackCover,
+                                                ),
+                                          if (ingested || offlining)
+                                            Positioned(
+                                              top: 6, left: 6,
+                                              child: Container(
+                                                key: ValueKey(
+                                                    'mp-badge-${m.code}'),
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 3),
+                                                decoration: BoxDecoration(
+                                                  color: ingested
+                                                      ? Colors.green
+                                                          .withValues(
+                                                              alpha: 0.9)
+                                                      : Colors.orange
+                                                          .withValues(
+                                                              alpha: 0.9),
+                                                  borderRadius:
+                                                      BorderRadius.circular(
+                                                          10),
+                                                ),
+                                                child: Text(
+                                                  ingested
+                                                      ? '✓ 已入库'
+                                                      : '离线中',
+                                                  style: const TextStyle(
+                                                      color: Colors.white,
+                                                      fontSize: 11,
+                                                      fontWeight:
+                                                          FontWeight.bold),
+                                                ),
+                                              ),
                                             ),
+                                        ],
+                                      ),
                                     ),
                                     Padding(
                                       padding: const EdgeInsets.all(8),
@@ -329,17 +387,36 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                                           const SizedBox(height: 6),
                                           SizedBox(
                                             width: double.infinity,
-                                            child: subscribed
-                                                ? const Text('已订阅',
-                                                    textAlign:
-                                                        TextAlign.center)
-                                                : FilledButton(
+                                            child: ingested
+                                                ? FilledButton(
                                                     key: ValueKey(
-                                                        'mp-subscribe-${m.code}'),
-                                                    onPressed: () =>
-                                                        _subscribeMovie(m),
-                                                    child: const Text('订阅'),
-                                                  ),
+                                                        'mp-ingested-${m.code}'),
+                                                    onPressed: null,
+                                                    child: const Text(
+                                                        '已入库'),
+                                                  )
+                                                : offlining
+                                                    ? FilledButton(
+                                                        key: ValueKey(
+                                                            'mp-offlining-${m.code}'),
+                                                        onPressed: null,
+                                                        child: const Text(
+                                                            '离线中'),
+                                                      )
+                                                    : subscribed
+                                                        ? const Text('已订阅',
+                                                            textAlign:
+                                                                TextAlign
+                                                                    .center)
+                                                        : FilledButton(
+                                                            key: ValueKey(
+                                                                'mp-subscribe-${m.code}'),
+                                                            onPressed: () =>
+                                                                _subscribeMovie(
+                                                                    m),
+                                                            child: const Text(
+                                                                '订阅'),
+                                                          ),
                                           ),
                                         ],
                                       ),
@@ -377,9 +454,14 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                           title: Text(sub.name),
                           subtitle: Text(sub.kind == MpSubKind.actress
                               ? '女优订阅 · 新作品自动离线'
-                              : '番号订阅 · ${sub.code}'),
-                          value: sub.enabled,
-                          onChanged: (_) async {
+                              : _store.isIngestedCode(sub.code)
+                                  ? '番号订阅 · ${sub.code} · ✓ 已入库'
+                                  : '番号订阅 · ${sub.code}'),
+                          value: sub.enabled &&
+                              !_store.isIngestedCode(sub.code),
+                          onChanged: _store.isIngestedCode(sub.code)
+                              ? null
+                              : (_) async {
                             if (sub.kind == MpSubKind.actress) {
                               await _store.toggleActress(
                                   personId: sub.personId, name: sub.name);
@@ -491,10 +573,18 @@ class _MpDiscoverDetailPageState extends State<MpDiscoverDetailPage> {
       for (final e in _magnets ?? const <MpMagnetEntry>[])
         (name: e.name, url: e.url),
     ]);
-    await _store.subscribeCodeWithMagnet(
+    final ok = await _store.subscribeCodeWithMagnet(
       item.code, title: item.title, movieId: item.movieId,
       cover: item.cover, link: best?.url ?? '',
     );
+    if (!ok) {
+      if (!mounted) return;
+      setState(() {
+        _subscribing = false;
+        _note = '已离线成功入库，不重复订阅';
+      });
+      return;
+    }
     final r = await (widget.runner ??
         MpAutoOfflineService.instance.runOnce)();
     if (!mounted) return;
@@ -516,6 +606,9 @@ class _MpDiscoverDetailPageState extends State<MpDiscoverDetailPage> {
         builder: (context, _) {
           final subscribed = _store.isSubscribed(
               'code:${canonicalAvCodeKey(item.code)}');
+          final taskStatus = _store.taskStatusForCode(item.code);
+          final ingested = taskStatus == MpTaskStatus.ingested;
+          final offlining = taskStatus == MpTaskStatus.offlining;
           final magnets = _magnets;
           return ListView(
             key: const ValueKey('mp-detail-list'),
@@ -565,17 +658,27 @@ class _MpDiscoverDetailPageState extends State<MpDiscoverDetailPage> {
               const SizedBox(height: 16),
               SizedBox(
                 width: double.infinity,
-                child: subscribed && !_subscribing
+                child: ingested && !_subscribing
                     ? const FilledButton(
-                        key: ValueKey('mp-detail-subscribed'),
-                        onPressed: null, child: Text('已订阅'))
-                    : FilledButton(
-                        key: const ValueKey('mp-detail-subscribe'),
-                        onPressed: _subscribing ? null : _subscribe,
-                        child: Text(_subscribing
-                            ? '订阅离线中…'
-                            : '订阅并自动离线'),
-                      ),
+                        key: ValueKey('mp-detail-ingested'),
+                        onPressed: null,
+                        child: Text('✓ 已入库（离线成功）'))
+                    : offlining && !_subscribing
+                        ? const FilledButton(
+                            key: ValueKey('mp-detail-offlining'),
+                            onPressed: null, child: Text('离线中'))
+                        : subscribed && !_subscribing
+                            ? const FilledButton(
+                                key: ValueKey('mp-detail-subscribed'),
+                                onPressed: null, child: Text('已订阅'))
+                            : FilledButton(
+                                key: const ValueKey('mp-detail-subscribe'),
+                                onPressed:
+                                    _subscribing ? null : _subscribe,
+                                child: Text(_subscribing
+                                    ? '订阅离线中…'
+                                    : '订阅并自动离线'),
+                              ),
               ),
               if (_note.isNotEmpty) ...[
                 const SizedBox(height: 8),

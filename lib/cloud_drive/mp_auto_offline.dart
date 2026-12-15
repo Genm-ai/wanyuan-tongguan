@@ -555,6 +555,30 @@ class MpAutoOfflineStore extends ChangeNotifier {
   bool isSubscribed(String key) =>
       subs.any((s) => s.key == key && s.enabled);
 
+  /// 该番号任务的代表状态（2026-12-15 用户令已订阅离线
+  /// 成功要标记避免重新订阅）：同番号多任务取最靠前一档
+  /// 已入库>离线中>等待>失败；无任务回 null。发现卡/详情
+  /// 据此打标记，订阅入口据此拦截重复订阅。
+  MpTaskStatus? taskStatusForCode(String code) {
+    final key = canonicalAvCodeKey(code);
+    if (key.isEmpty) return null;
+    const rank = {
+      MpTaskStatus.failed: 0, MpTaskStatus.waiting: 1,
+      MpTaskStatus.offlining: 2, MpTaskStatus.ingested: 3,
+    };
+    MpTaskStatus? best;
+    for (final t in tasks) {
+      if (t.codeKey != key) continue;
+      if (best == null || rank[t.status]! > rank[best]!) best = t.status;
+      if (best == MpTaskStatus.ingested) break;
+    }
+    return best;
+  }
+
+  /// 已离线成功入库：不再接受重复订阅。
+  bool isIngestedCode(String code) =>
+      taskStatusForCode(code) == MpTaskStatus.ingested;
+
   Future<void> toggleActress({
     required int personId, required String name,
   }) async {
@@ -577,7 +601,9 @@ class MpAutoOfflineStore extends ChangeNotifier {
     final key = 'code:${canonicalAvCodeKey(code)}';
     final i = subs.indexWhere((s) => s.key == key);
     if (i >= 0) {
-      subs[i] = subs[i].copyWith(enabled: !subs[i].enabled);
+      // 已入库不再开启订阅（避免重复订阅重复离线）。
+      subs[i] = subs[i].copyWith(
+          enabled: isIngestedCode(code) ? false : !subs[i].enabled);
     } else {
       subs.insert(0, MpSubscription(
         kind: MpSubKind.code, key: key,
@@ -589,12 +615,22 @@ class MpAutoOfflineStore extends ChangeNotifier {
   }
 
   /// 点卡片/手动订阅番号：确保订阅开启（不翻转误关），并把
-  /// 磁力站作品 id/封面/标题刷新进账本供直取磁力。
-  Future<void> subscribeCode(
+  /// 磁力站作品 id/封面/标题刷新进账本供直取磁力。已离线
+  /// 成功入库的番号拒绝重复订阅（回 false，顺手关掉残留
+  /// 订阅免查新空跑），页面据此明示已入库。
+  Future<bool> subscribeCode(
     String code, {String title = '', String movieId = '', String cover = ''}
   ) async {
     await ensureLoaded();
     final key = 'code:${canonicalAvCodeKey(code)}';
+    if (isIngestedCode(code)) {
+      final i = subs.indexWhere((s) => s.key == key);
+      if (i >= 0 && subs[i].enabled) {
+        subs[i] = subs[i].copyWith(enabled: false);
+        await save();
+      }
+      return false;
+    }
     final i = subs.indexWhere((s) => s.key == key);
     if (i >= 0) {
       subs[i] = subs[i].copyWith(
@@ -612,19 +648,23 @@ class MpAutoOfflineStore extends ChangeNotifier {
       ));
     }
     await save();
+    return true;
   }
 
   /// 详情页订阅（2026-12-15 用户令卡片进详情获取磁力
   /// 自动离线）：订阅开启的同时把详情已取到的优选磁力
   /// 直接落成等待任务，运行器先交已有磁力、不必再查一
   /// 遍；没取到磁力也订阅，后台查新等磁力出现自动补。
-  Future<void> subscribeCodeWithMagnet(
+  /// 已入库回 false 不重复落任务。
+  Future<bool> subscribeCodeWithMagnet(
     String code, {
     String title = '', String movieId = '', String cover = '',
     String link = '',
   }) async {
-    await subscribeCode(code, title: title, movieId: movieId, cover: cover);
-    if (link.isEmpty) return;
+    final ok = await subscribeCode(
+        code, title: title, movieId: movieId, cover: cover);
+    if (!ok) return false;
+    if (link.isEmpty) return true;
     final key = canonicalAvCodeKey(code);
     final ti = tasks.indexWhere(
         (t) => t.codeKey == key && t.status == MpTaskStatus.waiting);
@@ -636,9 +676,9 @@ class MpAutoOfflineStore extends ChangeNotifier {
         );
         await save();
       }
-      return;
+      return true;
     }
-    if (tasks.any((t) => t.codeKey == key)) return;
+    if (tasks.any((t) => t.codeKey == key)) return true;
     tasks.insert(0, MpAutoTask(
       id: 'mp_${key}_${DateTime.now().millisecondsSinceEpoch}',
       code: code, title: title.isEmpty ? code : title, cover: cover,
@@ -646,6 +686,7 @@ class MpAutoOfflineStore extends ChangeNotifier {
       updatedMs: DateTime.now().millisecondsSinceEpoch,
     ));
     await save();
+    return true;
   }
 
   Future<void> retryTask(String id) async {

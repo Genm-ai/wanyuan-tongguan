@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/actress/actress_javdb_image.dart';
@@ -102,5 +104,78 @@ void main() {
     await tester.pump(); await tester.pump(const Duration(milliseconds: 100));
     expect(find.byKey(const ValueKey('mp-discover-error')), findsOneWidget);
     expect(find.byKey(const ValueKey('mp-discover-retry')), findsOneWidget);
+  });
+
+  test('已入库番号拒绝重复订阅', () async {
+    SharedPreferences.setMockInitialValues({
+      'mp_auto_tasks_v1': jsonEncode([
+        const MpAutoTask(id: 't1', code: 'DONE-001', title: '已入库作',
+            status: MpTaskStatus.ingested).toJson(),
+        const MpAutoTask(id: 't2', code: 'DONE-001', title: '旧失败',
+            status: MpTaskStatus.failed).toJson(),
+      ]),
+      'mp_auto_subs_v1': jsonEncode([
+        const MpSubscription(kind: MpSubKind.code, key: 'code:DONE1',
+            name: '已入库作', code: 'DONE-001').toJson(),
+      ]),
+    });
+    final store = MpAutoOfflineStore();
+    expect(await store.subscribeCode('done-001'), isFalse);
+    expect(store.isIngestedCode('DONE-001'), isTrue);
+    expect(store.taskStatusForCode('DONE-001'), MpTaskStatus.ingested);
+    // 残留订阅被关掉，不再查新空跑，也不新建任务。
+    expect(store.subs.single.enabled, isFalse);
+    expect(await store.subscribeCodeWithMagnet('DONE-001',
+        link: 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567'),
+        isFalse);
+    expect(store.tasks.length, 2);
+  });
+
+  testWidgets('已入库离线中卡片打标记无重复订阅入口', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(400, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final store = MpAutoOfflineStore.instance;
+    await store.ensureLoaded();
+    store.tasks = [
+      const MpAutoTask(id: 'seed-done', code: 'DONE-777', title: '入库作',
+          status: MpTaskStatus.ingested),
+      const MpAutoTask(id: 'seed-run', code: 'RUN-888', title: '离线作',
+          status: MpTaskStatus.offlining),
+      ...store.tasks,
+    ];
+    addTearDown(() => store.tasks = [
+          for (final t in store.tasks)
+            if (!t.id.startsWith('seed-')) t,
+        ]);
+    await tester.pumpWidget(MaterialApp(
+      home: MpAutoOfflinePage(
+        runner: () async => const MpRunResult(message: '已查新'),
+        magnetLoader: (_) async => const [],
+        discoverLoader: (_) async => const [
+          MpDiscoverItem(code: 'DONE-777', title: '入库作',
+              sourceLabels: ['JavDB']),
+          MpDiscoverItem(code: 'RUN-888', title: '离线作',
+              sourceLabels: ['JavPK']),
+        ],
+      ),
+    ));
+    await tester.pump(); await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('mp-badge-DONE-777')), findsOneWidget);
+    expect(find.text('✓ 已入库'), findsOneWidget);
+    expect(find.byKey(const ValueKey('mp-ingested-DONE-777')),
+        findsOneWidget);
+    expect(find.byKey(const ValueKey('mp-subscribe-DONE-777')), findsNothing);
+    expect(find.byKey(const ValueKey('mp-offlining-RUN-888')),
+        findsOneWidget);
+    expect(find.byKey(const ValueKey('mp-subscribe-RUN-888')), findsNothing);
+    // 点已入库卡进详情，订阅钮禁用明示已入库。
+    await tester.tap(find.byKey(const ValueKey('mp-discover-DONE-777')));
+    await tester.pump(); await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byKey(const ValueKey('mp-detail-ingested')), findsOneWidget);
+    expect(find.text('✓ 已入库（离线成功）'), findsOneWidget);
+    expect(find.byKey(const ValueKey('mp-detail-subscribe')), findsNothing);
   });
 }
