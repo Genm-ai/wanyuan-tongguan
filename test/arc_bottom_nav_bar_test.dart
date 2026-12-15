@@ -62,6 +62,9 @@ void main() {
     await tester.pumpAndSettle();
     // 弧顶心大字 + 弧上页签都在。
     expect(find.byKey(const Key('arc_dial_apex_label')), findsOneWidget);
+    // 全部透明不模糊（用户令）：转盘背景无毛玻璃模糊层，
+    // 底下页面原样清晰透出。
+    expect(find.byType(BackdropFilter), findsNothing);
     for (final id in ['drama', 'film', 'actress', 'cloud']) {
       expect(find.byKey(Key('arc_dial_$id')), findsOneWidget, reason: id);
     }

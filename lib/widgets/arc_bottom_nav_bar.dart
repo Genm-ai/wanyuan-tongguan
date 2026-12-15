@@ -1,5 +1,4 @@
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
@@ -374,16 +373,9 @@ class _ArcDialState extends State<_ArcDial>
               onPanStart: (d) => _panStart(d, center),
               onPanUpdate: (d) => _panUpdate(d, center),
               onPanEnd: _panEnd,
-              // 弧形是玻璃透明（用户令）：毛玻璃模糊透出底下页面，
-              // 只压一层极淡的白，不用黑幕盖死。
-              child: ClipRect(
-                child: BackdropFilter(
-                  filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-                  child: Container(
-                    color: Colors.white.withValues(alpha: 0.08),
-                  ),
-                ),
-              ),
+              // 全部透明（用户令）：不要模糊、不要罩层，底下页面
+              // 原样清晰透出，只浮弧线/刻度/页签本身。
+              child: const SizedBox.expand(),
             ),
           ),
           // 弧线 + 刻度（照相机变焦弧）。
@@ -478,9 +470,11 @@ class _ArcDialState extends State<_ArcDial>
                   height: 40,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
+                    // 全部透明：圆底不填实色，顶心只留一层极淡
+                    // 主题色标位置，其余全透，靠描边+图标认页签。
                     color: apex
-                        ? widget.accent.withValues(alpha: 0.85)
-                        : Colors.white.withValues(alpha: 0.16),
+                        ? widget.accent.withValues(alpha: 0.25)
+                        : Colors.transparent,
                     border: Border.all(
                       color: Colors.white.withValues(alpha: apex ? 0.9 : 0.35),
                       width: apex ? 1.4 : 0.8,
