@@ -587,6 +587,12 @@ Future<HaikuoBatchImportReport> importHaikuoCandidates(
       items.add(
         HaikuoBatchItemOutcome(label: candidate.label, failure: error.message),
       );
+    } on StateError catch (error) {
+      // 站点分享导入的中文原因（校验/落盘）别吞成一句「导入失败」，
+      // 用户截图回来没法定位（2026-12-15 短码不能导入）。
+      items.add(
+        HaikuoBatchItemOutcome(label: candidate.label, failure: error.message),
+      );
     } catch (_) {
       items.add(
         HaikuoBatchItemOutcome(label: candidate.label, failure: '导入失败'),

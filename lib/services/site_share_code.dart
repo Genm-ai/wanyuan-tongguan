@@ -179,19 +179,47 @@ Future<String?> fetchCloudShareText(String text, {http.Client? client}) async {
   final owned = client == null;
   final httpClient = client ?? http.Client();
   try {
-    final response = await httpClient
-        .get(Uri.parse(cloudUrl))
-        .timeout(const Duration(seconds: 30));
-    if (response.statusCode != 200) {
-      throw HaikuoFormatException('云剪贴板 6 取回失败：HTTP ${response.statusCode}');
+    // 取回与海阔原链同口径带浏览器 UA；网络层失败/5xx 重试一次
+    // （2026-12-15 短码不能导入：pasteme 慢、单次超时就整条失败，
+    // 且剪贴板摘要已落、复制同一条再也不重试）。业务错误
+    // （密码不对/已过期）不重试。
+    HaikuoFormatException? lastError;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) {
+        await Future<void>.delayed(const Duration(milliseconds: 800));
+      }
+      try {
+        final response = await httpClient
+            .get(
+              Uri.parse(cloudUrl),
+              headers: const {
+                'User-Agent':
+                    'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
+                    '(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',
+                'Accept': 'application/json, text/plain, */*',
+              },
+            )
+            .timeout(const Duration(seconds: 30));
+        if (response.statusCode != 200) {
+          throw HaikuoFormatException(
+            '云剪贴板 6 取回失败：HTTP ${response.statusCode}',
+            retryable: response.statusCode >= 500,
+          );
+        }
+        return HaikuoCodec.parseCloudApiResponse(
+          utf8.decode(response.bodyBytes, allowMalformed: true),
+        );
+      } on HaikuoFormatException catch (error) {
+        if (!error.retryable) rethrow;
+        lastError = error;
+      } catch (error) {
+        lastError = HaikuoFormatException(
+          '云剪贴板 6 取回失败：$error',
+          retryable: true,
+        );
+      }
     }
-    return HaikuoCodec.parseCloudApiResponse(
-      utf8.decode(response.bodyBytes, allowMalformed: true),
-    );
-  } on HaikuoFormatException {
-    rethrow;
-  } catch (error) {
-    throw HaikuoFormatException('云剪贴板 6 取回失败：$error');
+    throw lastError ?? const HaikuoFormatException('云剪贴板 6 取回失败');
   } finally {
     if (owned) httpClient.close();
   }

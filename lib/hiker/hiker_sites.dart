@@ -401,9 +401,15 @@ Future<bool> _maybePromptHaikuoClipboardImportInner(
   final candidates = HaikuoClipboardScan.extract(text);
   final digest = HaikuoClipboardScan.digestOf(text);
   if (await seen.readDigest() == digest) return false;
-  // 先落摘要：无论导入与否、含取消，本内容都不再重复弹。
-  await seen.writeDigest(digest);
-  if (candidates.isEmpty) return false;
+  if (candidates.isEmpty) {
+    await seen.writeDigest(digest);
+    return false;
+  }
+  // 摘要不在这里先落（2026-12-15 短码不能导入定根之一）：旧口径
+  // 导入前先落摘要，取回超时/切后台失败后，同一条短码再复制
+  // 多少次都静默跳过、永不重试，用户只看到「不能导入」。
+  // 改为成功/取消/已导入才落摘要，失败不落，下次回前台或
+  // 重新复制同一条还能再导。
   // 护栏三：候选能离线解出的规则全部已在仓库里（同一批规则换
   // 了文本形态再来）→ 不弹。解不出（云口令/链接等要联网的）
   // 按未导入处理，照常弹。判断只用仓库的同步快照
@@ -424,7 +430,10 @@ Future<bool> _maybePromptHaikuoClipboardImportInner(
         break;
       }
     }
-    if (allImported) return false;
+    if (allImported) {
+      await seen.writeDigest(digest);
+      return false;
+    }
   }
   if (!context.mounted) return false;
 
@@ -463,7 +472,10 @@ Future<bool> _maybePromptHaikuoClipboardImportInner(
         ],
       ),
     );
-    if (confirmed != true) return false;
+    if (confirmed != true) {
+      await seen.writeDigest(digest);
+      return false;
+    }
     chosen = candidates;
   } else {
     final picked = await showDialog<List<HaikuoClipboardCandidate>>(
@@ -517,13 +529,19 @@ Future<bool> _maybePromptHaikuoClipboardImportInner(
         ],
       ),
     );
-    if (picked == null || picked.isEmpty) return false;
+    if (picked == null || picked.isEmpty) {
+      await seen.writeDigest(digest);
+      return false;
+    }
     chosen = picked;
   }
   if (!context.mounted) return false;
 
   final s = store ?? haikuoStore;
   final report = await importHaikuoCandidates(s, chosen, origin: '剪贴板');
+  // 全成才落摘要防重弹；有失败不落，同一条还能重试（成功条目
+  // 重导走同名替换，不堆重复）。
+  if (report.failures.isEmpty) await seen.writeDigest(digest);
   final imported = report.importedTotal;
   if (!context.mounted) return imported > 0;
   final messenger = ScaffoldMessenger.maybeOf(context);

@@ -6,6 +6,8 @@ import 'package:http/testing.dart';
 
 import 'package:fqapp/hiker/haikuo_clipboard.dart';
 import 'package:fqapp/hiker/haikuo_cloud6.dart';
+import 'package:fqapp/hiker/haikuo_codec.dart';
+import 'package:fqapp/hiker/haikuo_program.dart';
 import 'package:fqapp/services/site_share_code.dart';
 import 'package:fqapp/services/source_registry.dart';
 
@@ -99,6 +101,73 @@ class Spider:
       ),
       isNull,
     );
+  });
+
+  test('短码折行复制能导入：换行/空格/全角/o抄成0都认真短码', () {
+    // 2026-12-15 用户截图形态：电报气泡折行后复制进剪贴板。
+    const wrapped = '云6oooole/xxxxxx\n/abc123def456gh78@x9y8z7\n站点：测试站';
+    final candidates = HaikuoClipboardScan.extract(wrapped);
+    expect(candidates.length, 1);
+    expect(candidates.single.label, '测试站');
+    expect(
+      HaikuoCodec.cloudApiUrl(candidates.single.text),
+      'https://pasteme.tyrantg.com/api/getContent/abc123def456gh78@x9y8z7',
+    );
+    expect(
+      HaikuoCodec.cloudApiUrl('云6oooole／xxxxxx／abc123 @ pw1234'),
+      'https://pasteme.tyrantg.com/api/getContent/abc123@pw1234',
+    );
+    expect(
+      HaikuoCodec.cloudApiUrl('云60000le/xxxxxx/abc123@pw1234'),
+      'https://pasteme.tyrantg.com/api/getContent/abc123@pw1234',
+    );
+    // 只复制到固定前缀：明说不完整，不拿 xxxxxx 去取回。
+    expect(
+      () => HaikuoCodec.cloudApiUrl('云6oooole/xxxxxx\n站点：测试站'),
+      throwsA(
+        isA<HaikuoFormatException>().having(
+          (e) => e.message,
+          'message',
+          contains('不完整'),
+        ),
+      ),
+    );
+  });
+
+  test('云6取回网络层失败重试一次，业务错误不重试', () async {
+    final longCode = buildSiteShareLongCode(payload());
+    var calls = 0;
+    final flaky = MockClient((request) async {
+      calls++;
+      if (calls == 1) return http.Response('bad gateway', 502);
+      return http.Response.bytes(
+        utf8.encode(jsonEncode({'return_code': 0, 'data': longCode})),
+        200,
+      );
+    });
+    final resolved = await resolveSiteSharePayload(
+      '云6oooole/xxxxxx\n/abc123@pw1234',
+      client: flaky,
+    );
+    expect(resolved?.name, '🔞测试站');
+    expect(calls, 2);
+
+    var businessCalls = 0;
+    final wrongPassword = MockClient((request) async {
+      businessCalls++;
+      return http.Response.bytes(
+        utf8.encode(jsonEncode({'return_code': 4001, 'data': ''})),
+        200,
+      );
+    });
+    await expectLater(
+      fetchCloudShareText(
+        '云6oooole/xxxxxx/abc123@pw1234',
+        client: wrongPassword,
+      ),
+      throwsA(isA<HaikuoFormatException>()),
+    );
+    expect(businessCalls, 1);
   });
 
   test('可分享判定：导入/安装 py 可分享，jar/无本体不可', () {

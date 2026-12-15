@@ -716,8 +716,21 @@ abstract final class HaikuoCodec {
   /// 再按普通口令解析。上传见 haikuo_cloud6.dart 的 uploadCloud6ShareCode。
   /// 其他云编号的服务端地址未公开
   /// （官方导入器 RuleImporterManager 闭源），不硬猜，报明原因。
+  // 2026-12-15 用户截图「短码不能导入」定根：短码在电报气泡里
+  // 折行（`云6oooole/xxxxxx` 一行、`/真短码@密码` 下一行），
+  // 复制/转发后换行进剪贴板，旧正则尾段不认换行，只匹配到
+  // `xxxxxx` 就停，取回地址变成 getContent/xxxxxx 必失败。
+  // 尾段各节之间允许空白/换行/零宽字符，斜杠与 @ 认全角，
+  // oooole 里的 o 认手抄成 0 的写法（截图字体 o/0 分不清）。
+  // 组 1/2 二选一是云编号（字母 o 形态编号可多位；手抄成 0 的
+  // 形态编号只认一位，免得 60000le 把编号贪成 60），组 3 是尾段。
   static final _cloudCodePattern = RegExp(
-    r'云\s*(\d+)\s*oooole\s*/\s*([A-Za-z0-9_.\-/@]+)',
+    r'云[\s\u200B\uFEFF]*'
+    r'(?:(\d+)[\s\u200B\uFEFF]*[oO]{3,5}le|(\d)[\s\u200B\uFEFF]*0{3,5}le)'
+    r'[\s\u200B\uFEFF]*[/／][\s\u200B\uFEFF]*'
+    r'([A-Za-z0-9_.\-]+'
+    r'(?:[\s\u200B\uFEFF]*[/／][\s\u200B\uFEFF]*[A-Za-z0-9_.\-]+)*'
+    r'(?:[\s\u200B\uFEFF]*[@＠][\s\u200B\uFEFF]*[A-Za-z0-9_.\-]+)?)',
     caseSensitive: false,
   );
 
@@ -733,12 +746,23 @@ abstract final class HaikuoCodec {
   static String? cloudApiUrl(String text) {
     final match = _cloudCodePattern.firstMatch(text);
     if (match == null) return null;
-    final cloud = int.tryParse(match.group(1) ?? '') ?? 0;
-    final tail = match.group(2) ?? '';
+    final cloud = int.tryParse(match.group(1) ?? match.group(2) ?? '') ?? 0;
+    // 折行复制进来的空白/零宽字符与全角符号先归一，再拆节取真短码。
+    final tail = (match.group(3) ?? '')
+        .replaceAll(RegExp(r'[\s\u200B\uFEFF]+'), '')
+        .replaceAll('／', '/')
+        .replaceAll('＠', '@');
     final code = tail
         .split('/')
         .lastWhere((segment) => segment.isNotEmpty, orElse: () => '');
     if (code.isEmpty) return null;
+    if (code.toLowerCase() == 'xxxxxx') {
+      // 只复制到固定前缀、真短码那节丢了：明说不完整，不拿
+      // xxxxxx 去取回撞一句没头没尾的「没找到」。
+      throw const HaikuoFormatException(
+        '云6短码不完整：请把整条短码复制完整（含 xxxxxx 后面那段和 @密码）再导入',
+      );
+    }
     if (cloud == 6) {
       return 'https://pasteme.tyrantg.com/api/getContent/$code';
     }
