@@ -297,6 +297,17 @@ class BuiltinSiteModules {
       // 平行登记行与播种就把站带回来）。
       await _loadUninstalledTombstones();
       final knownIds = await _loadKnownBundledIds() ?? previousSnapshotIds;
+      // 升级摘除的随包模块：上版随包有、本版清单没有的站，
+      // 盘上模块文件必须清掉——旧逻辑只播种新增、不清摘除，
+      // 已摘站（2026-12-15 实报 ai2026/免费AI短剧）覆盖装后
+      // 照样列在短剧区，点开却无登记行不可用。known 集随后
+      // 刷新为本版清单，之后从市场装回同 id 不会被误清。
+      for (final removedId in knownIds.difference(_bundled.keys.toSet())) {
+        try {
+          final file = await _moduleFile(removedId);
+          if (await file.exists()) await file.delete();
+        } catch (_) {}
+      }
 
       // 首次（含从老版本升级过来）：把随包清单铺成一个个模块文件。
       //

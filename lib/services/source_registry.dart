@@ -928,9 +928,7 @@ class SourceRegistry {
   /// 行与裸行同站多形）。归一 id、seedId、sqlCanon 任一命中已卸载
   /// 模块即算。模块表未装载时 isUninstalled 恒假，行为与旧版一致。
   bool _isUninstalledBuiltinRow(SourceEntry entry) {
-    if (BuiltinSiteModules.isUninstalled(
-      adultSiteIdForUnifiedId(entry.id),
-    )) {
+    if (BuiltinSiteModules.isUninstalled(adultSiteIdForUnifiedId(entry.id))) {
       return true;
     }
     final seedId = entry.extra['seedId'];
@@ -1082,25 +1080,58 @@ class SourceRegistry {
   /// `ZakaHgdj`→`hgdj`、`ZakaHddj`→`hddj`）。用户自导的 jar 也算，
   /// 不只认 builtin。调用前须已 load（clientFor 内已 load；
   /// 同步调用方须保证登记表已加载，与 customById 同款约定）。
+  /// 登记行能不能真建出客户端：py/legado/js/xbpq 行靠落盘文件
+  /// 路径，路径为空（名单兜底行、代码落盘失败行）建不出客户端；
+  /// jar 行靠 className/jarUrl/configId 三件，缺一不可。平行行
+  /// 互备时先过这一关，不让一条残行挡住另一条好行（2026-12-15
+  /// 短剧区 95% 打不开定根：种子行残缺时旧逻辑直接回 null，
+  /// 同站 jar 行明明可用也轮不到）。
+  static bool entryCanBuildClient(SourceEntry entry) {
+    switch (entry.kind) {
+      case SourceKind.pyImport:
+      case SourceKind.jsImport:
+      case SourceKind.legadoImport:
+      case SourceKind.xbpqImport:
+        return (entry.extra['path'] as String? ?? '').isNotEmpty;
+      case SourceKind.jarImport:
+        return (entry.extra['className'] as String? ?? '').isNotEmpty &&
+            (entry.extra['jarUrl'] as String? ?? '').isNotEmpty &&
+            (entry.extra['configId'] as String? ?? '').isNotEmpty;
+      case SourceKind.idjPlugin:
+      case SourceKind.wasmPlugin:
+        return (entry.extra['pluginId'] as String? ?? '').isNotEmpty;
+      default:
+        return true;
+    }
+  }
+
   SourceEntry? backingEntryForDramaSite(String siteId) {
+    bool usable(SourceEntry? entry) =>
+        entry != null &&
+        entry.enabled &&
+        !_isShellStrippedRow(entry) &&
+        entryCanBuildClient(entry);
     final direct = customById(siteId);
-    if (direct != null && direct.enabled && !_isShellStrippedRow(direct)) {
-      return direct;
-    }
+    if (usable(direct)) return direct;
     final seed = customById('seed_$siteId');
-    if (seed != null && seed.enabled && !_isShellStrippedRow(seed)) {
-      return seed;
-    }
+    if (usable(seed)) return seed;
+    // 站点库行按 sqlCanon 归一认站（库里 canon_id 是权威映射，
+    // seed_/jar: 形态只是行 id）：py 行优先、jar 行兜底，
+    // 残行跳过不挡路。
+    SourceEntry? jarFallback;
     for (final entry in _custom) {
-      if (entry.kind != SourceKind.jarImport) continue;
-      if (!entry.enabled) continue;
-      if (_isShellStrippedRow(entry)) continue;
-      final id = entry.id;
-      if (!id.startsWith('jar:')) continue;
-      final key = id.split(':').last;
-      if (adultJarKeyToCoreId(key) == siteId) return entry;
+      if (!usable(entry)) continue;
+      final canon = entry.extra['sqlCanon'];
+      final isCanon = canon is String && canon == siteId;
+      final isJarKey =
+          entry.kind == SourceKind.jarImport &&
+          entry.id.startsWith('jar:') &&
+          adultJarKeyToCoreId(entry.id.split(':').last) == siteId;
+      if (!isCanon && !isJarKey) continue;
+      if (entry.kind == SourceKind.pyImport) return entry;
+      jarFallback ??= entry;
     }
-    return null;
+    return jarFallback;
   }
 
   /// 短剧区裸站 id 有没有取数客户端（同步判断，供首页短剧页
@@ -1155,6 +1186,15 @@ class SourceRegistry {
       if (seedId != null &&
           seedId.isNotEmpty &&
           listedBareIds.contains(seedId)) {
+        continue;
+      }
+      // 站点库行不带 seedId、带 sqlCanon：同站裸行已列出时
+      // seed_/jar: 平行行不重复露脸（2026-12-15 短剧站表
+      // 同名站出现两遍定根）。
+      final sqlCanon = entry.extra['sqlCanon'] as String?;
+      if (sqlCanon != null &&
+          sqlCanon.isNotEmpty &&
+          listedBareIds.contains(sqlCanon)) {
         continue;
       }
       if (entry.kind == SourceKind.jarImport &&
@@ -1817,8 +1857,7 @@ class SourceRegistry {
             ...?existing?.extra,
             'path': filePath,
             'ext': '',
-            'contentType': (detectPyContentType(text) ?? ContentType.mixed)
-                .key,
+            'contentType': (detectPyContentType(text) ?? ContentType.mixed).key,
             'typeDetected': true,
             'contentHash': hashes[i],
           },
@@ -1860,9 +1899,7 @@ class SourceRegistry {
               entry.extra['contentHash'] == null)
             () {
               backfilled = true;
-              final index = items.indexWhere(
-                (item) => item.name == entry.name,
-              );
+              final index = items.indexWhere((item) => item.name == entry.name);
               return SourceEntry(
                 id: entry.id,
                 name: entry.name,
@@ -2295,7 +2332,6 @@ class SourceRegistry {
     }
   }
 
-
   /// WASM 书源插件站对账（12.93 融合接入，仿 syncIdjPluginSites
   /// wanted-map 模式）：已安装启用的 ZIP+WASM 插件登记成小说区
   /// 站点（contentType=novel），与原有书源并存；原有书源引擎/
@@ -2338,8 +2374,7 @@ class SourceRegistry {
           final old = oldPlugins[item.key];
           if (old == null ||
               old.name != item.value.name ||
-              old.extra['pluginVersion'] !=
-                  item.value.extra['pluginVersion']) {
+              old.extra['pluginVersion'] != item.value.extra['pluginVersion']) {
             changed = true;
             break;
           }
@@ -2704,6 +2739,36 @@ class SourceRegistry {
     return SiteHealthTrackingClient(siteId: siteId, inner: client);
   }
 
+  /// 站点库自愈装载的共飞程与上次尝试时刻：点站查不到登记行
+  /// 时真跑一程 ensure+对账再查（2026-12-15 短剧区 95% 打
+  /// 不开定根：旧逻辑只等「已在飞」那一程，启动那程一旦失败
+  /// 或没跑，整场会话点任何种子/jar 站都是「该站源当前不可
+  /// 用」，重试按钮也只是重复查同一张空表）。单飞共用、失败
+  /// 后冷却 60 秒再试，搜索扇出几十路也只跑一程。
+  Future<void>? _libraryHealFlight;
+  DateTime? _libraryHealLastAttempt;
+
+  Future<void> _healSiteLibrary() {
+    final inFlight = _libraryHealFlight;
+    if (inFlight != null) return inFlight;
+    final last = _libraryHealLastAttempt;
+    if (last != null &&
+        DateTime.now().difference(last) < const Duration(seconds: 60)) {
+      return Future.value();
+    }
+    _libraryHealLastAttempt = DateTime.now();
+    final flight = () async {
+      try {
+        await SiteLibraryService.instance.ensureLoadedForRead().timeout(
+          const Duration(seconds: 120),
+        );
+        await syncSqlSites();
+      } catch (_) {}
+    }().whenComplete(() => _libraryHealFlight = null);
+    _libraryHealFlight = flight;
+    return flight;
+  }
+
   Future<DramaSiteContentClient?> _clientForRaw(String siteId) async {
     if (siteId.startsWith(hikerSiteIdPrefix)) {
       // 海阔规则站（三期零回落）：任何形态的规则都适配成壳站点
@@ -2753,22 +2818,18 @@ class SourceRegistry {
     }
     await load();
     var custom = customById(siteId);
-    if (custom == null && !SiteLibraryService.instance.imported) {
-      // 冷启竞态兜底（2026-11-30 站点打不开）：包内站点库要解析
-      // 45MB 转储再落 588 份代码，真机首启要几十秒。这期间登记
-      // 行还没建好，点站会直接得到「该站源当前不可用」——用户看
-      // 到的就是站打不开。这里先等装载那一程，装完再对一次账
-      // 并重查；超时按原样收尾，不无限挂。
-      //
-      // 只等「已经在飞」的那一程，不在这里另起 ensure：启动链
-      // （main）与首页 / 影视 / 直播 / 管理页入口都负责发起
-      // ensureLoadedForRead，点站时若没有装载在飞，那一程已经
-      // 跑完（成或败），重试归那些入口管。此前这里对每个查不
-      // 到的站都调 ensureLoadedForRead().timeout(120s)：搜索扇
-      // 出几十个站就是几十个 120 秒定时器一起挂着（装载在测
-      // 试 / 异常环境里完不成时全部泄漏，gate 的 Timer pending
-      // 28 条大半出自这里），真机上也等于每个未知站各等一程
-      // 完整装载。等待本身多路共用一程（见 _waitForLibraryLoad）。
+    if (custom == null &&
+        dramaSiteContentClient(siteId) == null &&
+        backingEntryForDramaSite(siteId) == null &&
+        (BuiltinSiteModules.isKnownModule(siteId) ||
+            dramaSiteNameOrNull(siteId) != null ||
+            siteId.startsWith('seed_') ||
+            siteId.startsWith('jar:'))) {
+      // 已知站查不到登记行：站点库没装上/没对账。先等已在飞
+      // 的装载程（冷启竞态，2026-11-30 口径），没有在飞或等
+      // 完仍无行就自愈真跑一程 ensure+对账再查——启动那程
+      // 失败不许整场会话永久不可用（2026-12-15 短剧区 95%
+      // 打不开定根）。未知站不触发，搜索扇出不被拖进装载。
       final inFlight = SiteLibraryService.instance.inFlightReadLoad;
       if (inFlight != null) {
         try {
@@ -2777,6 +2838,36 @@ class SourceRegistry {
         if (SiteLibraryService.instance.imported) {
           await syncSqlSites();
           custom = customById(siteId);
+        }
+      }
+      if (custom == null && backingEntryForDramaSite(siteId) == null) {
+        await _healSiteLibrary();
+        custom = customById(siteId);
+      }
+    }
+    if (custom != null &&
+        custom.enabled &&
+        !_isShellStrippedRow(custom) &&
+        !entryCanBuildClient(custom)) {
+      // 直达行残缺（路径空/类名缺）：换同站平行好行，不直接
+      // 回 null（种子行残缺时 jar 行兜底，反之亦然）。
+      final canon = custom.extra['sqlCanon'];
+      final bare = canon is String && canon.isNotEmpty
+          ? canon
+          : adultSiteIdForUnifiedId(siteId);
+      final backing = backingEntryForDramaSite(bare);
+      if (backing != null && backing.id != custom.id) {
+        return clientFor(backing.id);
+      }
+      // 平行行也没有：自愈装载一程再查一次。
+      await _healSiteLibrary();
+      final healed = customById(siteId);
+      if (healed != null && entryCanBuildClient(healed)) {
+        custom = healed;
+      } else {
+        final healedBacking = backingEntryForDramaSite(bare);
+        if (healedBacking != null && healedBacking.id != siteId) {
+          return clientFor(healedBacking.id);
         }
       }
     }

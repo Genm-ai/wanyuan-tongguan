@@ -2393,15 +2393,59 @@ class SiteLibraryService {
   }
 
   Future<void> _ensureBundledSiteLibraryLoadedInner() async {
-    try {
-      final asset = await _loadBundledAssetBytes();
-      if (asset == null) {
-        // 2026-12-08：影视区站点剥离后随包不再有站点库，插件的库也还没装。
-        // 这时把老机器上导入过的库文件清掉一次（只删库与索引，代码文件
-        // 不动，装了插件重装库时照样能用），影视区才不会继续冒出老站点。
-        await _purgeStaleLibraryOnce();
-        return;
+    final asset = await _loadBundledAssetBytes();
+    if (asset == null) {
+      // 2026-12-08：影视区站点剥离后随包不再有站点库，插件的库也还没装。
+      // 这时把老机器上导入过的库文件清掉一次（只删库与索引，代码文件
+      // 不动，装了插件重装库时照样能用），影视区才不会继续冒出老站点。
+      await _purgeStaleLibraryOnce();
+      return;
+    }
+    if (await _ensureWithAsset(asset)) return;
+    // 插件市场装来的旧站点库优先于随包库（_loadBundledAssetBytes
+    // 口径）：旧库一旦装载失败（损坏/旧 schema/校验不过），旧
+    // 逻辑每程都只重试同一份旧库，随包新库永远轮不到，种子/jar
+    // 站整批不可用且无自愈（2026-12-15 短剧区 95% 打不开定根
+    // 之一）。失败即换随包资产再装一程；随包也没有或与已试的
+    // 同一份就不重复。
+    final bundled = await _loadBundledAssetOnlyBytes();
+    if (bundled == null) return;
+    if (sha256.convert(bundled.bytes).toString() ==
+        sha256.convert(asset.bytes).toString()) {
+      return;
+    }
+    AppLog.w('site-library', '插件站点库装载失败，回落随包站点库重装');
+    await _ensureWithAsset(bundled);
+  }
+
+  /// 只读随包资产（不读插件库），给插件库失败回落用。
+  Future<({Uint8List bytes, bool gzipped})?>
+  _loadBundledAssetOnlyBytes() async {
+    for (final path in <String>[
+      bundledSiteLibraryAssetPath,
+      bundledSiteLibraryPlainAssetPath,
+    ]) {
+      try {
+        final data = await _assetBytesLoader(path);
+        final bytes = data.buffer.asUint8List(
+          data.offsetInBytes,
+          data.lengthInBytes,
+        );
+        if (bytes.isEmpty) continue;
+        final gzipped =
+            bytes.length > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
+        return (bytes: bytes, gzipped: gzipped);
+      } catch (_) {
+        continue;
       }
+    }
+    return null;
+  }
+
+  /// 用一份资产字节跑完整装载程（直读快路→戳快路→导入→直读
+  /// 兜底），装成（imported 且有站且直播组齐）回 true。
+  Future<bool> _ensureWithAsset(({Uint8List bytes, bool gzipped}) asset) async {
+    try {
       final bytes = asset.bytes;
       final assetSha = sha256.convert(bytes).toString();
       final prefs = await _prefsProvider();
@@ -2414,7 +2458,7 @@ class SiteLibraryService {
               preloadedAssetSha: assetSha,
             ) &&
             await _liveReadyAfterBuiltin()) {
-          return;
+          return true;
         }
         // 直读装出站但直播没组齐：清直读戳穿落全链重装，
         // 不许残缺态靠直读戳跨重启存活。
@@ -2429,7 +2473,7 @@ class SiteLibraryService {
             _stations.isNotEmpty &&
             await _liveReadyAfterBuiltin()) {
           _bundledLoad = true;
-          return;
+          return true;
         }
         // 站在、直播缺（残缺装载/合并文件旧站点段替换）：
         // 同样不信任戳，穿落下面重装资产库把直播找回来。
@@ -2504,8 +2548,9 @@ class SiteLibraryService {
         )) {
           if (await _liveReadyAfterBuiltin()) {
             await prefs.setString(_bundledDirectStampKey, assetSha);
+            return true;
           }
-          return;
+          return false;
         }
         // 直读兜底也失败：失败记录恢复成导入链那条更具体的
         // 原因，不被直读的泛化错误盖掉。
@@ -2540,6 +2585,7 @@ class SiteLibraryService {
         ),
       );
     }
+    return _imported && _stations.isNotEmpty && await _liveReadyAfterBuiltin();
   }
 
   /// 导入本地 .sql/.sql.gz：流式执行到临时库→全量校验（含验签）

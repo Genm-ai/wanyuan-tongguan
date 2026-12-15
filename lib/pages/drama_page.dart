@@ -21,6 +21,7 @@ import '../services/drama_channel_preferences.dart';
 import '../services/drama_feed_adult_mix.dart';
 import '../services/drama_mute_preferences.dart';
 import '../services/drama_sites.dart';
+import '../services/site_library.dart';
 import '../services/source_registry.dart';
 import '../services/drama_site_play.dart';
 import '../services/episode_source_cache.dart';
@@ -1340,8 +1341,9 @@ class _DramaPageState extends ConsumerState<DramaPage>
         _hmysEngineCategories != null) {
       return;
     }
-    final custom = SourceRegistry.instance.customById(siteId);
-    if (custom == null) return;
+    // 裸站 id 没有同名登记行（登记行是 seed_/jar: 平行行），
+    // 旧逻辑 custom==null 直接返回，分类条永远只剩登记的
+    // 「全部」。直接走 clientFor（内部按平行行取客户端）。
     try {
       final client = await SourceRegistry.instance.clientFor(siteId);
       if (!mounted || client == null || _hmysSiteId != siteId) return;
@@ -1363,6 +1365,12 @@ class _DramaPageState extends ConsumerState<DramaPage>
   /// 内容随新站变，只记短剧区自己的选择。
   Future<void> _openHmysSiteList() async {
     await SourceRegistry.instance.load();
+    // 切站前先把站点库装载+登记对账跑完（与启动链共飞）：
+    // 装载没成时站表只有模块裸站、点开全是不可用。
+    try {
+      await SiteLibraryService.instance.ensureLoadedForRead();
+      await SourceRegistry.instance.syncSqlSites();
+    } catch (_) {}
     if (!mounted) return;
     final sites = SourceRegistry.instance.visibleShortDramaSites(
       types: {ContentType.video, ContentType.mixed},

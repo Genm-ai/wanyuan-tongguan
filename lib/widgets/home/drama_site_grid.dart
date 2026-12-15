@@ -14,6 +14,7 @@ import '../../services/mixed_layout.dart';
 import '../../services/m3u_export_db.dart';
 import '../../services/midnight_gate.dart';
 import '../../services/section_refresh_gate.dart';
+import '../../services/site_library.dart';
 import '../../services/site_health_tracking_client.dart';
 import '../../services/xbpq_content.dart';
 import '../../services/source_registry.dart';
@@ -116,8 +117,7 @@ class _DramaSiteGridState extends State<DramaSiteGrid> {
   /// 短剧站表；两边都没有时按影视站算，不拿首站名字冒充。
   /// 当前分类名（混合站分流信号）：分类是漫画/小说/听书时条目
   /// 按阅读形态打开，同站视频分类照常。
-  String get _categoryName =>
-      widget.browseCategory?.name ?? widget.categoryId;
+  String get _categoryName => widget.browseCategory?.name ?? widget.categoryId;
 
   String get _cardKind {
     final id = widget.siteId;
@@ -336,9 +336,17 @@ class _DramaSiteGridState extends State<DramaSiteGrid> {
     if (!mounted || gen != _loadGen) return;
     _client = client;
     if (client == null) {
+      // 客户端为空多半是站点库没装上/登记行缺失（app 侧），
+      // 把装载失败原因带上屏，别只剩一句「不可用」分不清
+      // 是站的问题还是软件的问题。
+      String? hint;
+      try {
+        hint = await SiteLibraryService.instance.bundledLoadFailureHintZh();
+      } catch (_) {}
+      if (!mounted || gen != _loadGen) return;
       setState(() {
         _loading = false;
-        _error = '该站源当前不可用';
+        _error = hint ?? '该站源当前不可用';
         _errorIsTimeout = false;
       });
       return;
@@ -769,13 +777,12 @@ class _DramaSiteGridState extends State<DramaSiteGrid> {
                                     keyHex: source.keyHex,
                                   );
                           },
-                    onTap: () =>
-                        openDramaSiteItem(
-                          context,
-                          widget.siteId,
-                          item,
-                          categoryName: _categoryName,
-                        ),
+                    onTap: () => openDramaSiteItem(
+                      context,
+                      widget.siteId,
+                      item,
+                      categoryName: _categoryName,
+                    ),
                   );
                 }, childCount: block.items.length),
               ),
