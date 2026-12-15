@@ -11,6 +11,7 @@ import '../auth/tg_group_auth.dart';
 import '../services/fxp/plugin_market_store.dart';
 import '../services/site_library.dart';
 import 'actress_db_import.dart';
+import 'actress_db_remote.dart';
 import 'actress_db_package.dart';
 import 'actress_db_source.dart';
 import 'import_job_service.dart';
@@ -101,6 +102,9 @@ enum ActressDbOnlineAutoOutcome {
 
   /// 已有导入任务在跑，本轮不重复发起。
   busy,
+
+  /// 远程读取模式：不自动加载整包，查询走远程分片。
+  remoteOnly,
 }
 
 class ActressDbOnlineAutoResult {
@@ -166,6 +170,7 @@ class ActressDbOnlineAutoLoad {
     Future<ActressDbOnlineEntry?> Function()? entryLoader,
     ActressDbOnlineAutoStarter? starter,
     DateTime Function()? now,
+    Future<ActressDbAccessMode> Function()? modeLoader,
   }) {
     final running = _inFlight;
     if (running != null) return running;
@@ -175,6 +180,7 @@ class ActressDbOnlineAutoLoad {
       entryLoader: entryLoader ?? ActressDbMarketImport.loadOnlineEntry,
       starter: starter ?? _defaultStarter,
       now: now ?? DateTime.now,
+      modeLoader: modeLoader ?? ActressDbAccessModeStore.load,
     );
     _inFlight = future;
     return future.whenComplete(() {
@@ -204,7 +210,15 @@ class ActressDbOnlineAutoLoad {
     required Future<ActressDbOnlineEntry?> Function() entryLoader,
     required ActressDbOnlineAutoStarter starter,
     required DateTime Function() now,
+    required Future<ActressDbAccessMode> Function() modeLoader,
   }) async {
+    // 双路：远程读取模式不自动加载整包（手动在线导入仍可用）。
+    if (!(await modeLoader()).allowsAutoLoad) {
+      return const ActressDbOnlineAutoResult(
+        ActressDbOnlineAutoOutcome.remoteOnly,
+        message: '远程读取模式：不加载整包，查询只拉命中的分片',
+      );
+    }
     final status = await source.status();
     final currentVersion = status.activation?.libraryVersion ?? '';
     final hasLibrary = status.hasUsableLibrary;
@@ -401,8 +415,7 @@ class ActressDbMarketImport {
         client.close();
       }
     }
-    throw lastError ??
-        const FormatException('数据库包下载失败，现有数据库没变');
+    throw lastError ?? const FormatException('数据库包下载失败，现有数据库没变');
   }
 
   /// 在线条目装载（数据库管理页「在线数据库」行用）：拉仓
@@ -413,8 +426,9 @@ class ActressDbMarketImport {
   static Future<ActressDbOnlineEntry?> loadOnlineEntry({
     Future<List<MarketPluginEntry>> Function()? entriesLoader,
   }) async {
-    final entries = await (entriesLoader ??
-        () => PluginMarketStore.instance.load(refresh: true))();
+    final entries =
+        await (entriesLoader ??
+            () => PluginMarketStore.instance.load(refresh: true))();
     await _checkGates();
     for (final entry in entries) {
       if (entry.pluginId == ActressDbPackage.packageId) {
@@ -448,19 +462,18 @@ class ActressDbMarketImport {
         );
     return service.start(
       sourceName: entry.name,
-      runner:
-          (onProgress, isCancelled) => _run(
-            sourceName: entry.name,
-            sourceUri: entry.url,
-            expectedSha256: entry.sha256,
-            expectedSize: entry.size,
-            dispatch: effectiveDispatch,
-            chunkFetcher: chunkFetcher ?? _httpChunks,
-            workDirectoryProvider:
-                workDirectoryProvider ?? getApplicationSupportDirectory,
-            onProgress: onProgress,
-            isCancelled: isCancelled,
-          ),
+      runner: (onProgress, isCancelled) => _run(
+        sourceName: entry.name,
+        sourceUri: entry.url,
+        expectedSha256: entry.sha256,
+        expectedSize: entry.size,
+        dispatch: effectiveDispatch,
+        chunkFetcher: chunkFetcher ?? _httpChunks,
+        workDirectoryProvider:
+            workDirectoryProvider ?? getApplicationSupportDirectory,
+        onProgress: onProgress,
+        isCancelled: isCancelled,
+      ),
     );
   }
 
@@ -506,9 +519,9 @@ class ActressDbMarketImport {
       final hashInput = sha256.startChunkedConversion(hashSink);
       final out = await partFile.openWrite();
       try {
-        await for (final chunk in chunkFetcher(sourceUri).timeout(
-          const Duration(seconds: 120),
-        )) {
+        await for (final chunk in chunkFetcher(
+          sourceUri,
+        ).timeout(const Duration(seconds: 120))) {
           if (isCancelled()) throw const _DbJobCancelled();
           out.add(chunk);
           hashInput.add(chunk);
@@ -518,9 +531,7 @@ class ActressDbMarketImport {
               kind: 'download',
               phaseLabel: '正在下载数据库',
               statements: received,
-              fraction: total > 0
-                  ? (received / total * 0.8).clamp(0, 0.8)
-                  : 0,
+              fraction: total > 0 ? (received / total * 0.8).clamp(0, 0.8) : 0,
             ),
           );
         }
@@ -534,9 +545,7 @@ class ActressDbMarketImport {
         throw const FormatException('数据库包没下完整，现有数据库没变，可以稍后重试');
       }
       if (expectedSha256.isNotEmpty && digest != expectedSha256) {
-        throw const FormatException(
-          '下载内容校验没通过（和仓库登记对不上），现有数据库没变，可以稍后重试',
-        );
+        throw const FormatException('下载内容校验没通过（和仓库登记对不上），现有数据库没变，可以稍后重试');
       }
       await partFile.rename(packageFile.path);
 
@@ -576,17 +585,11 @@ class ActressDbMarketImport {
       );
       return outcome;
     } on _DbJobCancelled {
-      return const ImportJobOutcome(
-        ok: false,
-        error: '下载已取消，现有数据库没变',
-      );
+      return const ImportJobOutcome(ok: false, error: '下载已取消，现有数据库没变');
     } on FormatException catch (e) {
       return ImportJobOutcome(ok: false, error: e.message);
     } catch (_) {
-      return const ImportJobOutcome(
-        ok: false,
-        error: '下载或导入失败，现有数据库没变，可以稍后重试',
-      );
+      return const ImportJobOutcome(ok: false, error: '下载或导入失败，现有数据库没变，可以稍后重试');
     } finally {
       // 临时件一律清：半截下载、整包、（分发没删掉时的）载荷。
       for (final file in [partFile, packageFile, payloadFile]) {
@@ -613,7 +616,9 @@ class ActressDbMarketImport {
         throw const FormatException('数据库包文件不完整，现有数据库没变');
       }
       final head = await _readExact(raf, 10);
-      if (head[0] != 0x46 || head[1] != 0x58 || head[2] != 0x50 ||
+      if (head[0] != 0x46 ||
+          head[1] != 0x58 ||
+          head[2] != 0x50 ||
           head[3] != 0x4B) {
         throw const FormatException('下载到的不是数据库包文件，现有数据库没变');
       }
@@ -643,7 +648,9 @@ class ActressDbMarketImport {
           }
         }
       }
-      if (ref == null || ref.offset < 0 || ref.length <= 0 ||
+      if (ref == null ||
+          ref.offset < 0 ||
+          ref.length <= 0 ||
           ref.offset + ref.length > fileLength) {
         throw const FormatException('数据库包里没有数据库文件，现有数据库没变');
       }

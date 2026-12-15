@@ -6,6 +6,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../services/import_debug_log.dart';
 import 'actress_database.dart' show applyActressDbReadPragmas;
+import 'actress_db_remote.dart';
 import 'actress_db_source.dart';
 import 'actress_library_version.dart';
 import 'actress_search_match.dart';
@@ -17,6 +18,7 @@ import 'actress_models.dart'
         actressNameKey,
         avCodeBareForm,
         canonicalAvCodeKey;
+
 /// 合并演员库页的本地女优库兜底查询：参数化只读 SQL 的形态。
 /// 测试注入假实现，真机走 sqflite 独立只读连接。
 typedef ActressLibRawQuery =
@@ -53,8 +55,12 @@ class ActressLibraryDbFallback {
   ActressLibraryDbFallback({
     ActressLibPathResolver? pathResolver,
     Future<ActressLibRawQuery?> Function(String path)? opener,
+    ActressDbRemoteClient? remoteClient,
+    Future<ActressDbAccessMode> Function()? modeLoader,
   }) : _pathResolver = pathResolver ?? _resolveBoundDbPath,
        _opener = opener ?? _openReadOnlyAt,
+       _remoteClient = remoteClient,
+       _modeLoader = modeLoader,
        // 存量补登记只挂生产默认装配（页面无参构造 / shared）：
        // 注入假路径/假开库的调用方（测试与探库）不许被真实
        // 环境的文件戳检查与补登记拖住或改动。
@@ -65,6 +71,22 @@ class ActressLibraryDbFallback {
 
   final ActressLibPathResolver _pathResolver;
   final Future<ActressLibRawQuery?> Function(String path) _opener;
+
+  /// 远程读取路（双路批）：注入假件供测试；生产默认装配才
+  /// 启用（注入假路径/假开库的探库调用方不许被远程路改道）。
+  final ActressDbRemoteClient? _remoteClient;
+  final Future<ActressDbAccessMode> Function()? _modeLoader;
+
+  bool get _remoteEnabled =>
+      _remoteClient != null ||
+      (_backfillOnOpen && _modeLoader == null) ||
+      _modeLoader != null;
+
+  Future<ActressDbAccessMode> _mode() =>
+      (_modeLoader ?? ActressDbAccessModeStore.load)();
+
+  ActressDbRemoteClient get _remote =>
+      _remoteClient ?? ActressDbRemoteClient.instance;
 
   /// 打开前是否先跑一次导入槽磁力分类存量补登记（见
   /// _ensureQuery）。仅默认装配为 true。
@@ -217,10 +239,7 @@ class ActressLibraryDbFallback {
   /// 瘦身结构探针：schema_meta format 优先；读不到标记时按
   /// 结构特征兜底（videos 有 category+tags 列且无
   /// video_category 表）。探不动按非瘦身（完整库口径）。
-  Future<bool> _detectSlim(
-    ActressLibRawQuery query,
-    Set<String> tables,
-  ) async {
+  Future<bool> _detectSlim(ActressLibRawQuery query, Set<String> tables) async {
     try {
       if (tables.contains('schema_meta')) {
         final info = await readActressLibraryVersion(query);
@@ -246,13 +265,35 @@ class ActressLibraryDbFallback {
   /// 桥入口：按 op 分发。任何失败回 {ok:false, error}，不抛错。
   Future<Map<String, dynamic>> handle(Map<String, dynamic> params) async {
     try {
+      // 双路（2026-12-15 用户令）：远程模式直接远程读；自动
+      // 模式本地有库走本地、没库先远程读（整包后台加载完
+      // 自动切本地）；加载模式只走本地。
+      if (_remoteEnabled) {
+        final mode = await _mode();
+        if (mode == ActressDbAccessMode.remote) {
+          return await _remote.handleOp(params);
+        }
+        if (mode == ActressDbAccessMode.auto) {
+          final local = await _ensureQuery();
+          if (local == null) return await _remote.handleOp(params);
+          return await _handleLocal(local, params);
+        }
+      }
       final query = await _ensureQuery();
       if (query == null) {
-        return {
-          'ok': false,
-          'error': '演员库还没激活：请到数据库管理页导入女优库完成激活',
-        };
+        return {'ok': false, 'error': '演员库还没激活：请到数据库管理页导入女优库完成激活'};
       }
+      return await _handleLocal(query, params);
+    } catch (error, stack) {
+      return _handleError(error, stack);
+    }
+  }
+
+  Future<Map<String, dynamic>> _handleLocal(
+    ActressLibRawQuery query,
+    Map<String, dynamic> params,
+  ) async {
+    try {
       final tables = await _tableSet(query);
       if (!tables.contains('videos')) {
         return {'ok': false, 'error': '本地女优库结构不完整（缺 videos 表）'};
@@ -298,6 +339,12 @@ class ActressLibraryDbFallback {
           return {'ok': false, 'error': '未知 op：$op'};
       }
     } catch (error, stack) {
+      return _handleError(error, stack);
+    }
+  }
+
+  Map<String, dynamic> _handleError(Object error, StackTrace stack) {
+    {
       _reset();
       // 不可用留证（2026-11-28 取消激活批 C4）：异常原文不
       // 上屏（2026-11-27 错误文案中文化令，只回中文），但
@@ -524,7 +571,8 @@ class ActressLibraryDbFallback {
     final items = await _videoRows(
       query,
       tables,
-      where: "$_exclusionSql AND (v.vod_id LIKE ? ESCAPE '\\' "
+      where:
+          "$_exclusionSql AND (v.vod_id LIKE ? ESCAPE '\\' "
           "${hasCanon ? "OR v.vod_id LIKE ? ESCAPE '\\' " : ''}"
           "OR v.title LIKE ? ESCAPE '\\')",
       whereArgs: [
@@ -534,7 +582,8 @@ class ActressLibraryDbFallback {
         '%${_escapeLike(raw)}%',
       ],
       // 番号精确 > 番号前缀 > 其余包含（接口说明口径）。
-      orderBy: 'CASE WHEN v.vod_id = ? THEN 0 '
+      orderBy:
+          'CASE WHEN v.vod_id = ? THEN 0 '
           "${hasCanon ? 'WHEN v.vod_id = ? THEN 0 ' : ''}"
           "WHEN v.vod_id LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, "
           '${_isSlim ? 'v.vod_id DESC' : 'v.vod_pubdate DESC, v.vod_id DESC'}',
@@ -610,11 +659,7 @@ class ActressLibraryDbFallback {
         'worksHasMore': false,
       };
     }
-    final actressLimit = _cap(
-      params['actressLimit'],
-      fallback: 8,
-      max: 24,
-    );
+    final actressLimit = _cap(params['actressLimit'], fallback: 8, max: 24);
     final workLimit = _cap(params['workLimit'], fallback: 12, max: 50);
 
     // ---- 演员段 ----
@@ -632,10 +677,7 @@ class ActressLibraryDbFallback {
       final want = (actressLimit + 1) * 2;
       // 人名段也走多词 + 归一（2026-12-05 模糊搜索令：
       // `三上 悠亚` 要能搜到 `三上悠亚`，`三上-悠亚` 同理）。
-      final nameClause = buildSearchMatch(
-        columns: ['a.name'],
-        query: raw,
-      );
+      final nameClause = buildSearchMatch(columns: ['a.name'], query: raw);
       final rows = await query(
         'SELECT a.name AS name, a.avatar AS avatar'
         '${countExpr == null ? '' : ', $countExpr AS cnt'} '
@@ -645,12 +687,7 @@ class ActressLibraryDbFallback {
         "WHEN a.name LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END"
         '${countExpr == null ? ', a.name ASC' : ', cnt DESC, a.name ASC'} '
         'LIMIT ?',
-        [
-          ...nameClause.args,
-          raw,
-          '${_escapeLike(raw)}%',
-          want,
-        ],
+        [...nameClause.args, raw, '${_escapeLike(raw)}%', want],
       );
       final merged = <Map<String, dynamic>>[];
       final byKey = <String, Map<String, dynamic>>{};
@@ -690,14 +727,10 @@ class ActressLibraryDbFallback {
         }
         for (final entry in merged) {
           entry['count'] =
-              countsByKey[actressNameKey(
-                entry['name']?.toString() ?? '',
-              )] ??
-              0;
+              countsByKey[actressNameKey(entry['name']?.toString() ?? '')] ?? 0;
         }
       }
-      actressesHasMore =
-          merged.length > actressLimit || rows.length >= want;
+      actressesHasMore = merged.length > actressLimit || rows.length >= want;
       actresses = merged.take(actressLimit).toList();
     }
 
@@ -749,7 +782,8 @@ class ActressLibraryDbFallback {
         (want) => _videoRows(
           query,
           tables,
-          where: "$_exclusionSql AND (${ors.join(' OR ')})"
+          where:
+              "$_exclusionSql AND (${ors.join(' OR ')})"
               '${notInClause()}',
           whereArgs: [
             ..._exclusionArgs,
@@ -790,16 +824,14 @@ class ActressLibraryDbFallback {
     // EXISTS 关联包含查；idx_va_cate 索引在导入时已落，包含
     // LIKE 走不了索引但只扫关联表一列、命中即停（LIMIT）。
     if (raw.length >= 2 && tables.contains('video_actress')) {
-      final byActress = buildSearchMatch(
-        columns: ['va.cate_id'],
-        query: raw,
-      );
+      final byActress = buildSearchMatch(columns: ['va.cate_id'], query: raw);
       if (byActress.sql.isNotEmpty) {
         await stage(
           (want) => _videoRows(
             query,
             tables,
-            where: '$_exclusionSql AND EXISTS '
+            where:
+                '$_exclusionSql AND EXISTS '
                 '(SELECT 1 FROM video_actress va '
                 'WHERE va.vod_id = v.vod_id AND ${byActress.sql})'
                 '${notInClause()}',
@@ -838,7 +870,8 @@ class ActressLibraryDbFallback {
       final items = await _videoRows(
         query,
         tables,
-        where: '$_exclusionSql AND v.vod_id IN '
+        where:
+            '$_exclusionSql AND v.vod_id IN '
             '(SELECT va.vod_id FROM video_actress va '
             'JOIN actresses a ON a.cate_id = va.cate_id '
             'WHERE a.name = ? OR a.cate_id = ?)',
@@ -870,7 +903,8 @@ class ActressLibraryDbFallback {
       final items = await _videoRows(
         query,
         tables,
-        where: '$_exclusionSql AND v.vod_id IN '
+        where:
+            '$_exclusionSql AND v.vod_id IN '
             '(SELECT vod_id FROM video_tag WHERE tag_name = ?)',
         whereArgs: [..._exclusionArgs, tag],
         orderBy: _latestOrder,
@@ -941,8 +975,7 @@ class ActressLibraryDbFallback {
         // counts 已按精确名聚合过）。
         if (countedNames[key]!.add(name)) {
           existing['count'] =
-              ((existing['count'] as num?)?.toInt() ?? 0) +
-              (counts[name] ?? 0);
+              ((existing['count'] as num?)?.toInt() ?? 0) + (counts[name] ?? 0);
         }
         if ((existing['avatar'] ?? '').toString().isEmpty) {
           existing['avatar'] = row['avatar']?.toString() ?? '';
@@ -1092,8 +1125,9 @@ class ActressLibraryDbFallback {
         entry['sex'] = row['sex']?.toString() ?? '';
       }
       if (countedNames.putIfAbsent(key, () => <String>{}).add(name)) {
-        entry['count'] =
-            countsKnown ? (entry['count'] as int) + (counts[name] ?? 0) : -1;
+        entry['count'] = countsKnown
+            ? (entry['count'] as int) + (counts[name] ?? 0)
+            : -1;
         final imgs = imagesByName[name];
         if (imgs != null) {
           final mergedImgs = entry['images'] as List<String>;
@@ -1111,9 +1145,7 @@ class ActressLibraryDbFallback {
   /// 瘦身演员作品计数（2026-12-05 全局搜索提速）：按精确名
   /// 聚合 video_actress 的行数，算一次挂本次开库（见
   /// _slimActressCountsCache）。搜索、名单页共用这一份。
-  Future<Map<String, int>> _slimActressCounts(
-    ActressLibRawQuery query,
-  ) async {
+  Future<Map<String, int>> _slimActressCounts(ActressLibRawQuery query) async {
     final cached = _slimActressCountsCache;
     if (cached != null) return cached;
     final rows = await query(
@@ -1132,9 +1164,7 @@ class ActressLibraryDbFallback {
   /// 瘦身标签计数：一遍扫 videos.tags（'|' 分隔文本）在
   /// Dart 侧聚合（数据批实测单条 LIKE 计数 292ms，逐标签
   /// 扫不可行；一遍聚合后缓存到本次开库）。
-  Future<Map<String, int>> _slimTagCounts(
-    ActressLibRawQuery query,
-  ) async {
+  Future<Map<String, int>> _slimTagCounts(ActressLibRawQuery query) async {
     final cached = _slimTagCountsCache;
     if (cached != null) return cached;
     final rows = await query(
@@ -1157,13 +1187,14 @@ class ActressLibraryDbFallback {
     final placeholders = List.filled(excluded.length, '?').join(',');
     if (_isSlim) {
       final counts = await _slimTagCounts(query);
-      final entries = [
-        for (final entry in counts.entries)
-          if (!excluded.contains(entry.key)) entry,
-      ]..sort((a, b) {
-        final byCount = b.value.compareTo(a.value);
-        return byCount != 0 ? byCount : a.key.compareTo(b.key);
-      });
+      final entries =
+          [
+            for (final entry in counts.entries)
+              if (!excluded.contains(entry.key)) entry,
+          ]..sort((a, b) {
+            final byCount = b.value.compareTo(a.value);
+            return byCount != 0 ? byCount : a.key.compareTo(b.key);
+          });
       return {
         'ok': true,
         'tags': [
@@ -1283,10 +1314,7 @@ class ActressLibraryDbFallback {
       );
       args.add(category);
     }
-    return (
-      sql: terms.isEmpty ? '1=0' : '(${terms.join(' OR ')})',
-      args: args,
-    );
+    return (sql: terms.isEmpty ? '1=0' : '(${terms.join(' OR ')})', args: args);
   }
 
   /// 磁力分类组（演员库分类栏 + 磁力列表页筛选共用）：分类名
@@ -1637,9 +1665,7 @@ class ActressLibraryDbFallback {
       });
       final byWork = single['urls'];
       if (byWork is Map && byWork[vodId] is List) {
-        magnetUrls = [
-          for (final url in byWork[vodId] as List) url.toString(),
-        ];
+        magnetUrls = [for (final url in byWork[vodId] as List) url.toString()];
       }
     }
 
@@ -1720,7 +1746,8 @@ class ActressLibraryDbFallback {
       related = await _videoRows(
         query,
         tables,
-        where: '$_exclusionSql AND v.vod_id <> ? AND v.vod_id IN '
+        where:
+            '$_exclusionSql AND v.vod_id <> ? AND v.vod_id IN '
             '(SELECT va.vod_id FROM video_actress va '
             'JOIN actresses a ON a.cate_id = va.cate_id '
             'WHERE a.name = ?)',
@@ -1840,10 +1867,7 @@ class ActressLibraryDbFallback {
   /// _reset 时一并清。
   final _columnCache = <String, Set<String>>{};
 
-  Future<Set<String>> _columnSet(
-    ActressLibRawQuery query,
-    String table,
-  ) async {
+  Future<Set<String>> _columnSet(ActressLibRawQuery query, String table) async {
     final cached = _columnCache[table];
     if (cached != null) return cached;
     try {

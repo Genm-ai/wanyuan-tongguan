@@ -15,6 +15,7 @@ import 'actress_db_export.dart';
 import 'actress_db_import.dart';
 import 'actress_db_link_rewrite.dart';
 import 'actress_db_market.dart';
+import 'actress_db_remote.dart';
 import 'actress_deadlink_purge.dart';
 import 'link_swap_memory.dart';
 import 'actress_db_source.dart';
@@ -210,6 +211,11 @@ class _ActressDbManagePageState extends State<ActressDbManagePage> {
   String? _onlineEntryError;
   var _onlineEntryLoading = true;
 
+  // 双路模式（2026-12-15 用户令：加载和读取远程都加上）：
+  // 自动双路 / 加载到本地 / 远程读取，进页读存档、点选即存。
+  var _accessMode = ActressDbAccessMode.auto;
+  String? _remoteStatus;
+
   /// 外置导入按钮已经按 externalLibrary 场景弹过权限提醒时，
   /// 紧随其后的状态刷新不要再按 mytvBind 场景补弹第二张。
   var _suppressNextBindPermissionPrompt = false;
@@ -283,6 +289,7 @@ class _ActressDbManagePageState extends State<ActressDbManagePage> {
     _jobService.ensureStartupChecked();
     _refresh();
     unawaited(_loadOnlineEntry());
+    unawaited(_loadAccessMode());
     // 进页面时任务已在跑（比如上次被最小化着、或刚在别的入口起的）：
     // 没被最小化就把窗弹回来。放 post frame 里，等 Navigator 就绪。
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -877,6 +884,37 @@ class _ActressDbManagePageState extends State<ActressDbManagePage> {
     }
   }
 
+  Future<void> _loadAccessMode() async {
+    final mode = await ActressDbAccessModeStore.load();
+    if (!mounted) return;
+    setState(() => _accessMode = mode);
+    unawaited(_loadRemoteStatus());
+  }
+
+  /// 远程分片状态：只读清单报版号/计数，读不到明说（分片
+  /// 未发布或网络问题），不挡加载路。测试装配不打网络。
+  Future<void> _loadRemoteStatus() async {
+    if (widget.onlineEntryLoader != null) return;
+    try {
+      final manifest = await ActressDbRemoteClient.instance.manifest();
+      if (!mounted) return;
+      setState(
+        () => _remoteStatus =
+            '远程分片 ${manifest.version} · 作品 ${manifest.works} · '
+            '女优 ${manifest.actresses}，查询只拉命中的分片',
+      );
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _remoteStatus = '远程分片暂时读不到（未发布或网络问题），加载路不受影响');
+    }
+  }
+
+  Future<void> _setAccessMode(ActressDbAccessMode mode) async {
+    setState(() => _accessMode = mode);
+    await ActressDbAccessModeStore.save(mode);
+    if (mode.allowsRemote) unawaited(_loadRemoteStatus());
+  }
+
   /// 在线导入发起：与本地导入同一台任务机、同一装配的统一
   /// 分发器——进度窗、结果行、成功后刷新都走本页既有订阅，
   /// 这里只管发起与互斥提示。任务机已在跑时 start 回
@@ -947,14 +985,14 @@ class _ActressDbManagePageState extends State<ActressDbManagePage> {
       final outDir =
           await (widget.exportDirectoryProvider ??
               _importService.mytvDbDirectory)();
-      final result = await (widget.dbExporter ??
-              const ActressImportedDbExporter())
-          .exportCopy(
-            dbPath: info.dbPath,
-            outDir: outDir,
-            version: _status?.activation?.libraryVersion ?? '',
-            works: _works[ActressDbSlot.imported] ?? 0,
-          );
+      final result =
+          await (widget.dbExporter ?? const ActressImportedDbExporter())
+              .exportCopy(
+                dbPath: info.dbPath,
+                outDir: outDir,
+                version: _status?.activation?.libraryVersion ?? '',
+                works: _works[ActressDbSlot.imported] ?? 0,
+              );
       if (!mounted) return;
       setState(() {
         _exportingDb = false;
@@ -1004,10 +1042,9 @@ class _ActressDbManagePageState extends State<ActressDbManagePage> {
     );
     if (share != true || result.path == null) return;
     try {
-      await share_plus.Share.shareXFiles(
-        [share_plus.XFile(result.path!)],
-        subject: '女优库导出',
-      );
+      await share_plus.Share.shareXFiles([
+        share_plus.XFile(result.path!),
+      ], subject: '女优库导出');
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -1761,6 +1798,35 @@ class _ActressDbManagePageState extends State<ActressDbManagePage> {
               fontWeight: FontWeight.w700,
             ),
           ),
+          const SizedBox(height: 6),
+          // 双路选择：加载（整包下到本地）与远程读取（只拉
+          // 分片）意思不同、都保留，自动档两路都用。
+          Wrap(
+            key: const ValueKey('db-access-mode'),
+            spacing: 6,
+            children: [
+              for (final mode in ActressDbAccessMode.values)
+                ChoiceChip(
+                  key: ValueKey('db-access-mode-${mode.id}'),
+                  label: Text(mode.label),
+                  selected: _accessMode == mode,
+                  onSelected: (_) => unawaited(_setAccessMode(mode)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            _accessMode.description,
+            style: TextStyle(color: Neon.textDim, fontSize: 12),
+          ),
+          if (_accessMode.allowsRemote && _remoteStatus != null) ...[
+            const SizedBox(height: 2),
+            Text(
+              _remoteStatus!,
+              key: const ValueKey('db-remote-status'),
+              style: TextStyle(color: Neon.textDim, fontSize: 12),
+            ),
+          ],
           const SizedBox(height: 4),
           if (_onlineEntryLoading)
             Text(

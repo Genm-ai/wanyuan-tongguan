@@ -446,6 +446,7 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
     switch (result.outcome) {
       case ActressDbOnlineAutoOutcome.alreadyCurrent:
       case ActressDbOnlineAutoOutcome.customKept:
+      case ActressDbOnlineAutoOutcome.remoteOnly:
         setState(() {
           _onlineDbAutoRunning = false;
           _onlineDbAutoMessage = null;
