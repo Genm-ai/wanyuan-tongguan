@@ -65,6 +65,14 @@ void main() {
     // 全部透明不模糊（用户令）：转盘背景无毛玻璃模糊层，
     // 底下页面原样清晰透出。
     expect(find.byType(BackdropFilter), findsNothing);
+    // 弧度降低（用户令半圆弧度太高）：纵向压扁成浅弧，
+    // 顶心页签离屏底明显低于正半圆时的位置（600 高测试面
+    // 正半圆顶心约 y=346，压扁后应落在 y>400 的低处）。
+    expect(kArcNavVerticalScale, lessThan(0.7));
+    final apexCenter = tester.getCenter(
+      find.byKey(const Key('arc_dial_drama')),
+    );
+    expect(apexCenter.dy, greaterThan(400));
     for (final id in ['drama', 'film', 'actress', 'cloud']) {
       expect(find.byKey(Key('arc_dial_$id')), findsOneWidget, reason: id);
     }

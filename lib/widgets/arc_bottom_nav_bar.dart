@@ -35,6 +35,11 @@ const Map<String, String> kArcNavLabelOverrides = <String, String>{
 String arcNavLabel(String id) =>
     kArcNavLabelOverrides[id] ?? bottomNavTabDef(id).label;
 
+/// 弧的纵向压扁比（2026-12-15 用户令：半圆弧度太高降低）。
+/// 横向展开不变，纵向半径只取横向的这个比例，弧变浅变低，
+/// 顶心不再顶到屏幕中部。
+const double kArcNavVerticalScale = 0.62;
+
 class ArcBottomNavBar extends StatefulWidget {
   const ArcBottomNavBar({
     super.key,
@@ -233,8 +238,9 @@ class _ArcBottomNavBarState extends State<ArcBottomNavBar> {
   }
 }
 
-/// 半圆弧形转盘：圆心在底栏中间圆钮处，弧半径约屏宽 42%，
-/// 页签沿上半圆排布，弧顶心（正上方）为当前页签，头顶大字
+/// 半圆弧形转盘：圆心在底栏中间圆钮处，弧横向半径约屏宽 42%，
+/// 纵向按 kArcNavVerticalScale 压扁成浅弧（弧度太高用户令降低），
+/// 页签沿上半弧排布，弧顶心（正上方）为当前页签，头顶大字
 /// 显当前页签名（照相机「广角 13mm」式）。沿弧拖动或横拖
 /// 转动，刻度线随转，松手吸附到最近页签。
 class _ArcDial extends StatefulWidget {
@@ -324,8 +330,12 @@ class _ArcDialState extends State<_ArcDial>
     _snap.forward(from: 0);
   }
 
-  double _angleOf(Offset local, Offset center) =>
-      math.atan2(local.dy - center.dy, local.dx - center.dx);
+  // 椭圆弧的参数角：纵向先除压扁比再算角，手指沿浅弧拖的
+  // 转动量与页签在弧上的位置对得上。
+  double _angleOf(Offset local, Offset center) => math.atan2(
+    (local.dy - center.dy) / kArcNavVerticalScale,
+    local.dx - center.dx,
+  );
 
   // 沿弧拖动转动：背景与弧上页签同口径（手指压在页签上拖也转）。
   void _panStart(DragStartDetails d, Offset center) {
@@ -357,7 +367,8 @@ class _ArcDialState extends State<_ArcDial>
     // 圆心对准底栏中间圆钮：底栏高 64 + 浮动边距 8，圆钮心
     // 在栏内偏上（44 圆 + 11 字），约距屏底 64。
     final center = Offset(size.width / 2, size.height - bottomInset - 64);
-    final radius = math.min(size.width * 0.42, 190.0);
+    final radius = math.min(size.width * 0.42, 185.0);
+    final vRadius = radius * kArcNavVerticalScale;
     final apexId = kArcNavTabIds[_apexIndex];
 
     return Material(
@@ -385,6 +396,7 @@ class _ArcDialState extends State<_ArcDial>
                 painter: _ArcTicksPainter(
                   center: center,
                   radius: radius,
+                  vRadius: vRadius,
                   rotation: _rotation,
                   step: _step,
                   accent: widget.accent,
@@ -396,7 +408,7 @@ class _ArcDialState extends State<_ArcDial>
           Positioned(
             left: 0,
             right: 0,
-            top: center.dy - radius - 92,
+            top: center.dy - vRadius - 78,
             child: IgnorePointer(
               child: Column(
                 children: [
@@ -424,13 +436,13 @@ class _ArcDialState extends State<_ArcDial>
           ),
           // 沿弧排布的页签。
           for (var i = 0; i < kArcNavTabIds.length; i++)
-            _arcItem(i, center, radius),
+            _arcItem(i, center, radius, vRadius),
         ],
       ),
     );
   }
 
-  Widget _arcItem(int i, Offset center, double radius) {
+  Widget _arcItem(int i, Offset center, double radius, double vRadius) {
     final id = kArcNavTabIds[i];
     final def = bottomNavTabDef(id);
     // 顶心为 -90°，下标差乘间隔沿弧展开。
@@ -440,7 +452,7 @@ class _ArcDialState extends State<_ArcDial>
     if (dist * _step > 1.42) return const SizedBox.shrink();
     final pos = Offset(
       center.dx + radius * math.cos(angle),
-      center.dy + radius * math.sin(angle),
+      center.dy + vRadius * math.sin(angle),
     );
     final apex = i == _apexIndex;
     final scale = (1.25 - dist * 0.16).clamp(0.72, 1.25);
@@ -509,6 +521,7 @@ class _ArcTicksPainter extends CustomPainter {
   const _ArcTicksPainter({
     required this.center,
     required this.radius,
+    required this.vRadius,
     required this.rotation,
     required this.step,
     required this.accent,
@@ -516,14 +529,19 @@ class _ArcTicksPainter extends CustomPainter {
 
   final Offset center;
   final double radius;
+  final double vRadius;
   final double rotation;
   final double step;
   final Color accent;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final rect = Rect.fromCircle(center: center, radius: radius);
-    // 主弧线（上半圆）。
+    final rect = Rect.fromCenter(
+      center: center,
+      width: radius * 2,
+      height: vRadius * 2,
+    );
+    // 主弧线（上半弧，纵向压扁的浅弧）。
     final arcPaint = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.6
@@ -540,15 +558,16 @@ class _ArcTicksPainter extends CustomPainter {
       final angle = -math.pi / 2 + (t / 4 - rotation) * step;
       if ((angle + math.pi / 2).abs() > 1.5) continue;
       final major = t % 4 == 0;
-      final inner = radius - (major ? 12 : 7);
+      final tickLen = major ? 12.0 : 7.0;
       canvas.drawLine(
         Offset(
-          center.dx + inner * math.cos(angle),
-          center.dy + inner * math.sin(angle),
+          center.dx + (radius - tickLen) * math.cos(angle),
+          center.dy +
+              (vRadius - tickLen * kArcNavVerticalScale) * math.sin(angle),
         ),
         Offset(
           center.dx + radius * math.cos(angle),
-          center.dy + radius * math.sin(angle),
+          center.dy + vRadius * math.sin(angle),
         ),
         tickPaint,
       );
@@ -556,12 +575,12 @@ class _ArcTicksPainter extends CustomPainter {
 
     // 顶心标记点。
     canvas.drawCircle(
-      Offset(center.dx, center.dy - radius),
+      Offset(center.dx, center.dy - vRadius),
       4.5,
       Paint()..color = Colors.white,
     );
     canvas.drawCircle(
-      Offset(center.dx, center.dy - radius),
+      Offset(center.dx, center.dy - vRadius),
       2.2,
       Paint()..color = accent,
     );
@@ -571,6 +590,7 @@ class _ArcTicksPainter extends CustomPainter {
   bool shouldRepaint(_ArcTicksPainter old) =>
       old.center != center ||
       old.radius != radius ||
+      old.vRadius != vRadius ||
       old.rotation != rotation ||
       old.accent != accent;
 }
