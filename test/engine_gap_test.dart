@@ -27,12 +27,12 @@ void main() {
       expect(source.headers, isEmpty);
     });
 
-    test('header 非 Map 时忽略不抛错', () {
+    test('header 是 "Key: Value" 字符串时解析进 headers（导入 py 形态）', () {
       final source = parseTvboxPlay({
         'url': 'http://example.com/a.m3u8',
         'header': 'Referer: http://example.com/',
       });
-      expect(source.headers, isEmpty);
+      expect(source.headers['Referer'], 'http://example.com/');
     });
 
     test('parse=1 仍抛错', () {

@@ -49,6 +49,7 @@ import 'local_media_proxy.dart';
 import 'media_history_store.dart';
 import 'nonvideo_play.dart';
 import 'shelf_store.dart';
+import 'shell_proxy_url.dart';
 import 'source_registry.dart';
 
 import 'package:fqapp/widgets/xp/xp_dialog.dart';
@@ -251,7 +252,39 @@ Future<DramaPlaySource> _proxyIfNeeded(
     return sessionUrl!;
   }
 
-  Future<String> mapOne(String url) async {
+  Future<String> mapOne(String rawUrl) async {
+    var url = rawUrl.trim();
+    var headers = source.headers;
+    // 导入 py/jar 蜘蛛 playerContent 回的非直链形态（2026-12-15
+    // 用户刚导入的 py 详情有集、播放报「获取播放地址失败」）：
+    // - `proxy://do=py&siteKey=…&u=…`：蜘蛛 proxyUrl() 生成的本地
+    //   代理地址，封面路早已转接、播放路漏了——原样进内联播放器
+    //   形态检查（只认 http/https）直接判死。走本站 localProxy
+    //   /h/ 会话转接（不靠 siteKey 回查，本站上下文就在手边，
+    //   没带 siteKey 的 proxy:// 也能接），查询串原样透传。
+    final proxyQuery = proxySchemeQuery(url);
+    if (proxyQuery != null) {
+      final session = await handlerSessionUrl();
+      return proxyQuery.isEmpty ? session : '$session?$proxyQuery';
+    }
+    // - 地址尾巴拼请求头（`;{Referer@…}` / `@Referer=` / `@headers=`）
+    //   与协议相对地址 `//cdn/…`、裸域名：剥头进头表（经本地代理
+    //   带上，playerContent 的 dict 头优先）、补 scheme。只认这几
+    //   种形态才动，novel://、pics:// 单图以外的异形态原样放行。
+    final lower = url.toLowerCase();
+    final bareDomain = RegExp(
+      r'^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}(:\d+)?/',
+    ).hasMatch(url);
+    if (url.startsWith('//') ||
+        lower.startsWith('http://') ||
+        lower.startsWith('https://') ||
+        bareDomain) {
+      final split = splitPlayUrlHeaders(bareDomain ? 'https://$url' : url);
+      url = split.url;
+      if (split.headers.isNotEmpty) {
+        headers = {...split.headers, ...source.headers};
+      }
+    }
     // 磁力/种子/ED2K/FTP/thunder/蓝光 ISO：点播进咱们播放器，
     // 转本地 Range 代理（不进直播区、不跳外部）。
     if (isThunderPlayableUrl(url)) {
@@ -266,16 +299,16 @@ Future<DramaPlaySource> _proxyIfNeeded(
     if (isForeignProxyUrl(url)) {
       final unwrapped = unwrapForeignProxyUrl(url);
       if (unwrapped != null) {
-        final headers = {...unwrapped.headers, ...source.headers};
-        return proxy.register(targetUrl: unwrapped.target, headers: headers);
+        final merged = {...unwrapped.headers, ...headers};
+        return proxy.register(targetUrl: unwrapped.target, headers: merged);
       }
       final session = await handlerSessionUrl();
       final query = Uri.parse(url).query;
       return query.isEmpty ? session : '$session?$query';
     }
     if (url.startsWith('http') &&
-        (source.headers.isNotEmpty || TokenSigner.hasDescriptor(url))) {
-      return proxy.register(targetUrl: url, headers: source.headers);
+        (headers.isNotEmpty || TokenSigner.hasDescriptor(url))) {
+      return proxy.register(targetUrl: url, headers: headers);
     }
     return url;
   }

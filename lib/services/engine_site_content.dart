@@ -289,13 +289,15 @@ List<({String name, String url})> playUrlCandidates(Object? raw) {
     ];
   }
   if (strings.isEmpty) return const [];
-  bool looksLikeUrl(String text) => text.contains('://');
+  bool looksLikeUrl(String text) =>
+      text.contains('://') || text.startsWith('//');
   final urlsOnly = strings.every(looksLikeUrl);
-  final paired = strings.length >= 2 &&
+  final paired =
+      strings.length >= 2 &&
       strings.length.isEven &&
-      <int>[for (var i = 1; i < strings.length; i += 2) i].every(
-        (i) => looksLikeUrl(strings[i]),
-      );
+      <int>[
+        for (var i = 1; i < strings.length; i += 2) i,
+      ].every((i) => looksLikeUrl(strings[i]));
   if (urlsOnly) {
     return <({String name, String url})>[
       for (var i = 0; i < strings.length; i++)
@@ -316,16 +318,15 @@ List<({String name, String url})> playUrlCandidates(Object? raw) {
 }
 
 DramaPlaySource parseTvboxPlay(Map<String, dynamic> json) {
-  final parse = _text(json['parse']);
-  if (parse == '1') {
-    throw StateError('该集需要壳解析，当前播放合同只支持直链');
-  }
   final headers = <String, String>{};
-  // header 三形态都认：dict（协议标准）、JSON 字符串（香蕉 H5 等
+  // header 形态都认：dict（协议标准）、JSON 字符串（香蕉 H5 等
   // jar 蜘蛛把头拼成 "{\"User-Agent\":…}" 串回，旧解析整批丢掉，
-  // 播放不带 Referer/UA 被 CDN 拒、MPV 播放失败）、单元素列表包 dict。
+  // 播放不带 Referer/UA 被 CDN 拒、MPV 播放失败）、单元素列表包
+  // dict、"Key: Value" 字符串列表/单串（导入 py 常见写法）。
   var headerRaw = json['header'] ?? json['headers'];
-  if (headerRaw is List && headerRaw.isNotEmpty) headerRaw = headerRaw.first;
+  if (headerRaw is List && headerRaw.isNotEmpty && headerRaw.first is Map) {
+    headerRaw = headerRaw.first;
+  }
   if (headerRaw is String && headerRaw.trim().startsWith('{')) {
     try {
       headerRaw = jsonDecode(headerRaw);
@@ -338,24 +339,97 @@ DramaPlaySource parseTvboxPlay(Map<String, dynamic> json) {
       final value = _text(entry.value);
       if (value.isNotEmpty) headers[entry.key.toString()] = value;
     }
+  } else {
+    final lines = headerRaw is List
+        ? [for (final row in headerRaw) _text(row)]
+        : _text(headerRaw).split(RegExp(r'[\r\n]+'));
+    for (final line in lines) {
+      final colon = line.indexOf(':');
+      if (colon <= 0) continue;
+      final key = line.substring(0, colon).trim();
+      final value = line.substring(colon + 1).trim();
+      if (key.isNotEmpty && value.isNotEmpty) headers[key] = value;
+    }
   }
-  final rawUrl = json['url'];
+  // url 键名兜底：协议是 url，导入蜘蛛也有写 playUrl/video_url/src
+  // 的，旧解析只认 url 直接判「没有可播地址」。
+  Object? rawUrl;
+  for (final key in const [
+    'url',
+    'playUrl',
+    'play_url',
+    'video_url',
+    'src',
+    'address',
+    'link',
+  ]) {
+    final value = json[key];
+    if (value is List && value.isNotEmpty) {
+      rawUrl = value;
+      break;
+    }
+    if (value is Map && value.isNotEmpty) {
+      rawUrl = value;
+      break;
+    }
+    if (value is! List &&
+        value is! Map &&
+        value != null &&
+        _text(value).isNotEmpty) {
+      rawUrl = value;
+      break;
+    }
+  }
   var url = '';
   var variants = const <DramaPlayVariant>[];
+  void takeCandidates(List<({String name, String url})> candidates) {
+    if (candidates.isEmpty) return;
+    url = candidates.first.url;
+    variants = <DramaPlayVariant>[
+      for (var i = 1; i < candidates.length; i++)
+        DramaPlayVariant(name: candidates[i].name, url: candidates[i].url),
+    ];
+  }
+
   if (rawUrl is List) {
-    final candidates = playUrlCandidates(rawUrl);
-    if (candidates.isNotEmpty) {
-      url = candidates.first.url;
-      variants = <DramaPlayVariant>[
-        for (var i = 1; i < candidates.length; i++)
-          DramaPlayVariant(name: candidates[i].name, url: candidates[i].url),
-      ];
-    }
+    takeCandidates(playUrlCandidates(rawUrl));
+  } else if (rawUrl is Map) {
+    takeCandidates(playUrlCandidates([rawUrl]));
   } else {
     url = _text(rawUrl);
+    // url 是 JSON 数组串（"[\"720P\",\"https://…\"]"）：解开按
+    // 数组形态归一，别把整串当地址。
+    if (url.startsWith('[')) {
+      try {
+        final decoded = jsonDecode(url);
+        if (decoded is List) {
+          url = '';
+          takeCandidates(playUrlCandidates(decoded));
+        }
+      } catch (_) {
+        // 解不开就保留原串，下游形态检查如实报失败。
+      }
+    }
+    // url 是详情集表形态 "720P$https://…#1080P$https://…"：取第一
+    // 条的地址段。只在整串不是地址本身时才拆，签名直链里的 $ 不动。
+    if (url.isNotEmpty &&
+        !RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(url) &&
+        !url.startsWith('//')) {
+      final dollar = url.indexOf(r'$');
+      if (dollar > 0) {
+        final rest = url.substring(dollar + 1).split('#').first.trim();
+        if (rest.contains('://') || rest.startsWith('//')) url = rest;
+      }
+    }
   }
   if (url.isEmpty) {
     throw StateError('该集没有可播地址');
+  }
+  // parse=1 是「回的是播放页、要壳嗅探」；但不少导入蜘蛛 parse 恒
+  // 写 1、url 却已是直链/本地代理地址（proxy://、.m3u8/.mp4 等），
+  // 旧口径一律判死。地址本身可直播就放行，真播放页仍抛给解析兜底。
+  if (_text(json['parse']) == '1' && !_looksDirectPlayUrl(url)) {
+    throw StateError('该集需要壳解析，当前播放合同只支持直链');
   }
   return DramaPlaySource(
     url: url,
@@ -364,6 +438,31 @@ DramaPlaySource parseTvboxPlay(Map<String, dynamic> json) {
     // 外挂字幕（A8）：playerContent 的 subs 在此归一，全引擎站共用。
     subs: parseExternalSubtitles(json['subs']),
   );
+}
+
+/// 地址本身是不是可直播形态（本地代理/磁力等异 scheme、或路径带
+/// 媒体后缀）：parse=1 时据此决定放行还是走解析兜底。
+bool _looksDirectPlayUrl(String url) {
+  final lower = url.trim().toLowerCase();
+  if (lower.startsWith('proxy://') ||
+      lower.startsWith('magnet:') ||
+      lower.startsWith('ed2k://') ||
+      lower.startsWith('thunder://') ||
+      lower.startsWith('ftp://')) {
+    return true;
+  }
+  final path = lower.split(RegExp(r'[?#;]')).first;
+  return const [
+    '.m3u8',
+    '.mp4',
+    '.mkv',
+    '.flv',
+    '.mov',
+    '.ts',
+    '.mpd',
+    '.mp3',
+    '.aac',
+  ].any(path.endsWith);
 }
 
 /// parseTvboxPlay + 解析兜底：parse=1/空址且有原播放页地址时，

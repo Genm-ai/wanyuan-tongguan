@@ -176,6 +176,72 @@ const _hikerPicSuffixMarkers = <String>[
   return (url: base, headers: headers);
 }
 
+/// 播放地址尾部请求头剥离：导入 py/jar 蜘蛛的 playerContent 常把头
+/// 拼在地址尾巴上回——`m3u8;{Referer@详情页&&User-Agent@x}`（海阔
+/// 官方语法）、`m3u8;{"Referer":"…"}`（JSON 形）、
+/// `m3u8@Referer=…@headers={…}`（老式后缀）。整串原样进播放器必
+/// 取不到流；这里把本体与头表拆开，头由调用方经本地代理带上。
+/// 协议相对地址 `//cdn/…` 一并补 https（无 scheme 的地址在内联
+/// 播放器形态检查处直接报「获取播放地址失败」）。
+/// 解析不出键值时原样返回，不猜。
+({String url, Map<String, String> headers}) splitPlayUrlHeaders(String raw) {
+  var text = raw.trim();
+  final headers = <String, String>{};
+  final brace = RegExp(r';\{([^{}]*)\}\s*$').firstMatch(text);
+  if (brace != null) {
+    final inner = brace.group(1)!.trim();
+    if (inner.startsWith('"')) {
+      try {
+        final decoded = jsonDecode('{$inner}');
+        if (decoded is Map) {
+          for (final entry in decoded.entries) {
+            final key = '${entry.key}'.trim();
+            final value = '${entry.value}'.trim();
+            if (key.isNotEmpty && value.isNotEmpty) headers[key] = value;
+          }
+        }
+      } catch (_) {
+        // JSON 形头坏了就当没有，不剥地址。
+      }
+    } else {
+      for (final pair in inner.split('&&')) {
+        final at = pair.indexOf('@');
+        if (at <= 0) continue;
+        final key = pair.substring(0, at).trim();
+        final value = pair.substring(at + 1).replaceAll('；；', ';').trim();
+        if (key.isNotEmpty && value.isNotEmpty) headers[key] = value;
+      }
+    }
+    if (headers.isNotEmpty) text = text.substring(0, brace.start).trim();
+  }
+  final split = splitHikerPicSuffix(text);
+  text = split.url;
+  headers.addAll(split.headers);
+  if (text.startsWith('//')) text = 'https:$text';
+  return (url: text, headers: headers);
+}
+
+/// `proxy://` 形态播放/封面地址的查询串提取。蜘蛛 proxyUrl() 回的
+/// 形态五花八门：`proxy://do=py&siteKey=x&u=…`（整串即查询）、
+/// `proxy://do=py&siteKey=x?u=…`、`proxy://127.0.0.1:9978/proxy?do=…`。
+/// 统一抽出要交给蜘蛛 localProxy 的查询串；不是 proxy:// 回 null。
+String? proxySchemeQuery(String raw) {
+  final text = raw.trim();
+  if (!text.toLowerCase().startsWith('proxy://')) return null;
+  final rest = text.substring('proxy://'.length);
+  final question = rest.indexOf('?');
+  if (question >= 0) {
+    final head = rest.substring(0, question);
+    final tail = rest.substring(question + 1);
+    // 头段本身就是 k=v 查询（do=py&siteKey=x?u=…）：拼回一条查询。
+    if (head.contains('=') && !head.contains('/')) {
+      return tail.isEmpty ? head : '$head&$tail';
+    }
+    return tail;
+  }
+  return rest.replaceFirst(RegExp(r'^/+'), '');
+}
+
 /// 封面地址统一解析：把蜘蛛给的各种形态都换成图片组件能直接取的地址。
 ///
 /// 之前只有 `127.0.0.1:9978/proxy?p=` 这一种形态会被解包，其余形态
