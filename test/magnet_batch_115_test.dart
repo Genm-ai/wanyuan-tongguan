@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/cloud_drive/cloud_115_offline.dart';
 import 'package:fqapp/cloud_drive/cloud_pan115_offline_page.dart';
 import 'package:fqapp/cloud_drive/magnet_offline.dart';
+import 'package:http/http.dart' as http;
 
 const _h1 = '0123456789ABCDEF0123456789ABCDEF01234567';
 const _h2 = 'FEDCBA9876543210FEDCBA9876543210FEDCBA98';
@@ -170,5 +171,57 @@ void main() {
     }));
     expect(tasks.single.failed, isTrue);
     expect(tasks.single.message, '磁力无资源');
+  });
+
+  test('115任务列表翻页拉满超过120条', () async {
+    // 2026-12-15 晚截图离线中218条：旧上限4页=120条，
+    // 超出的永远轮询不到。现翻到短页为止并报完整。
+    var pages = 0;
+    final client = Pan115OfflineClient(
+      client: http.Client(),
+      cookie: 'x',
+      send: (method, url, {form, userAgent}) async {
+        pages++;
+        final page = int.parse(url.queryParameters['page'] ?? '1');
+        final start = (page - 1) * 30;
+        final count = start >= 218 ? 0 : (218 - start > 30 ? 30 : 218 - start);
+        return utf8.encode(jsonEncode({
+          'tasks': [
+            for (var i = 0; i < count; i++)
+              {
+                'info_hash': 'hash${start + i}',
+                'name': 'task${start + i}',
+                'status': 1,
+                'percentDone': 10,
+              },
+          ],
+        }));
+      },
+    );
+    final listing = await client.listAllTasksComplete();
+    expect(listing.tasks.length, 218);
+    expect(listing.complete, isTrue);
+    expect(pages, 8);
+  });
+
+  test('115任务列表站方忽略翻页整页无新行即停', () async {
+    var pages = 0;
+    final client = Pan115OfflineClient(
+      client: http.Client(),
+      cookie: 'x',
+      send: (method, url, {form, userAgent}) async {
+        pages++;
+        return utf8.encode(jsonEncode({
+          'tasks': [
+            for (var i = 0; i < 30; i++)
+              {'info_hash': 'h$i', 'name': 't$i', 'status': 1},
+          ],
+        }));
+      },
+    );
+    final listing = await client.listAllTasksComplete();
+    expect(listing.tasks.length, 30);
+    expect(listing.complete, isTrue);
+    expect(pages, 2);
   });
 }

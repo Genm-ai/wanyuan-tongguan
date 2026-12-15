@@ -371,18 +371,70 @@ void main() {
     expect(saved.single.triedLinks.length, 1);
   });
 
-  test('提交失败一轮只交一次重试不烧两格', () async {
+  test('提交原因不明不烧磁力不烧重试且本轮停撞墙', () async {
+    // 2026-12-15 晚截图离线中218/等待60/失败10：接口未
+    // 给原因的通用拒绝旧口径一律记已试，一轮烧光候选池。
+    var calls = 0;
     List<MpAutoTask> saved = [];
     await engine(
-      subs: [codeSub], cands: [cand], submitOk: false,
+      subs: [codeSub], cands: [cand],
+      submitFn: (_, _, _) async {
+        calls++;
+        return false;
+      },
       tasks: const [
         MpAutoTask(id: 'w', code: 'HEZ-945', title: '等待作',
-            link: 'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'),
+            link: 'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+            candidateLinks: [
+              'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+              'magnet:?xt=urn:btih:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC',
+            ]),
       ],
       onSave: (t) => saved = t,
     ).runOnce();
+    expect(calls, 1);
     expect(saved.length, 2);
-    expect(saved.every((t) => t.retries == 1), isTrue);
+    final w = saved.firstWhere((t) => t.id == 'w');
+    expect(w.status, MpTaskStatus.waiting);
+    expect(w.link, contains('BBBB'));
+    expect(w.triedLinks, isEmpty);
+    expect(w.retries, 0);
+    expect(w.unknownRejects, 1);
+    expect(w.message, contains('保留磁力'));
+  });
+
+  test('提交原因不明累计满3次才换磁力', () async {
+    const a = 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    const b = 'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+    final submittedLinks = <String>[];
+    List<MpAutoTask> saved = [];
+    await engine(
+      tasks: [
+        MpAutoTask(id: 'x', code: 'SONE-351', title: 't', link: a,
+            candidateLinks: const [a, b], unknownRejects: 2,
+            updatedMs: DateTime.now().millisecondsSinceEpoch -
+                const Duration(hours: 2).inMilliseconds),
+      ],
+      submitFn: (_, link, _) async {
+        submittedLinks.add(link);
+        return link == b;
+      },
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(submittedLinks, [a, b]);
+    expect(saved.single.status, MpTaskStatus.ingested);
+    expect(saved.single.triedLinks.length, 1);
+    expect(saved.single.unknownRejects, 0);
+  });
+
+  test('提交失败分类瞬时与链接无效', () {
+    expect(mpSubmitFailureIsTransient('115：请稍后重试'), isTrue);
+    expect(mpSubmitFailureIsTransient('115：网络超时'), isTrue);
+    expect(mpSubmitFailureIsTransient('115接口报错（错误码 1001）'), isFalse);
+    expect(mpSubmitFailureIsLinkInvalid('115：磁力无效'), isTrue);
+    expect(mpSubmitFailureIsLinkInvalid('115：资源不存在'), isTrue);
+    expect(mpSubmitFailureIsLinkInvalid('115：保存目录不存在'), isFalse);
+    expect(mpSubmitFailureIsLinkInvalid('115接口报错（错误码 1001）'), isFalse);
   });
 
   test('查新分批合并先交不等全部订阅查完', () async {
@@ -458,6 +510,14 @@ void main() {
       mpWaitingRetryDelay(const [
         MpAutoTask(id: 'a', code: 'A-1', title: 't',
             link: 'magnet:?xt=urn:btih:AAAA',
+            message: '等待再交：离线任务数已达上限，自动再交'),
+      ]),
+      const Duration(minutes: 15),
+    );
+    expect(
+      mpWaitingRetryDelay(const [
+        MpAutoTask(id: 'a', code: 'A-1', title: 't',
+            link: 'magnet:?xt=urn:btih:AAAA',
             message: '离线额度已达上限 1500，暂停提交'),
         MpAutoTask(id: 'b', code: 'B-1', title: 't',
             status: MpTaskStatus.ingested),
@@ -511,7 +571,7 @@ void main() {
     expect(saved.single.message, contains('已在115离线任务中'));
   });
 
-  test('提交失败真因上屏试完等新磁力不落失败', () async {
+  test('提交失败真因上屏原因不明保留磁力不落失败', () async {
     List<MpAutoTask> saved = [];
     await engine(
       submitOk: false,
@@ -523,11 +583,11 @@ void main() {
       onSave: (t) => saved = t,
     ).runOnce();
     expect(saved.single.status, MpTaskStatus.waiting);
-    expect(saved.single.link, isEmpty);
+    expect(saved.single.link, contains('AAAA'));
     expect(saved.single.message, contains('接口未给原因'));
-    expect(saved.single.message, contains('等新磁力'));
-    expect(saved.single.message, isNot(contains('等待提交')));
-    expect(saved.single.triedLinks.length, 1);
+    expect(saved.single.message, contains('保留磁力'));
+    expect(saved.single.message, isNot(contains('等待提交离线')));
+    expect(saved.single.triedLinks, isEmpty);
   });
 
   test('轮询失败带服务端原因上屏', () async {

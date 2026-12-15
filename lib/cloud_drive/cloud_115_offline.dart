@@ -689,9 +689,16 @@ class Pan115OfflineClient {
                    'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
                        '(KHTML, like Gecko) Chrome/122.0 Mobile Safari/537.36',
              };
+             // 每请求封顶 30 秒：旧口径无超时，一个挂死的
+             // 提交/列表请求能把整轮自动化离线永久堵死
+             // （等待队列再也不动、失败数也不再变）。
              final response = method == 'GET'
-                 ? await client.get(url, headers: headers)
-                 : await client.post(url, headers: headers, body: form);
+                 ? await client
+                     .get(url, headers: headers)
+                     .timeout(const Duration(seconds: 30))
+                 : await client
+                     .post(url, headers: headers, body: form)
+                     .timeout(const Duration(seconds: 30));
              return response.bodyBytes;
            });
 
@@ -764,18 +771,35 @@ class Pan115OfflineClient {
   /// 时只拉第一页 30 条，排后面的任务永远轮询不到、只能
   /// 靠搜盘兜底误判（2026-12-15 截图离线中 68 条）。满页
   /// 才翻下一页，上限 [maxPages] 页防无限拉。
-  Future<List<Pan115OfflineTask>> listAllTasks({int maxPages = 4}) async {
+  ///
+  /// 2026-12-15 晚截图离线中 218 条：旧上限 4 页=120 条，
+  /// 超出的近百条永远轮询不到（完成不入库、失败不换磁
+  /// 力），还逐个走搜盘兜底把整轮拖死。现上限 40 页=
+  /// 1200 条，短页或整页无新行（站方忽略翻页参数）即停。
+  /// complete=false 表示撞页数上限没拉完，列表里没有某
+  /// 任务不能当「任务已消失」判。
+  Future<({List<Pan115OfflineTask> tasks, bool complete})>
+  listAllTasksComplete({int maxPages = 40}) async {
     final out = <Pan115OfflineTask>[];
     final seen = <String>{};
     for (var page = 1; page <= maxPages; page++) {
       final rows = await listTasks(page: page);
+      var added = 0;
       for (final t in rows) {
-        if (seen.add('${t.infoHash}|${t.name}')) out.add(t);
+        if (seen.add('${t.infoHash}|${t.name}')) {
+          out.add(t);
+          added++;
+        }
       }
-      if (rows.length < 30) break;
+      if (rows.length < 30 || added == 0) {
+        return (tasks: out, complete: true);
+      }
     }
-    return out;
+    return (tasks: out, complete: false);
   }
+
+  Future<List<Pan115OfflineTask>> listAllTasks({int maxPages = 40}) async =>
+      (await listAllTasksComplete(maxPages: maxPages)).tasks;
 
   /// 云下载配额（总/已用）；读不齐回 null。
   Future<({int total, int used})?> quota() async {

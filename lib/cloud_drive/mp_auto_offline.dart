@@ -121,6 +121,7 @@ class MpAutoTask {
     this.failedLink = '',
     this.candidateLinks = const [],
     this.triedLinks = const [],
+    this.unknownRejects = 0,
   });
   final String id;
   final String code;
@@ -153,6 +154,15 @@ class MpAutoTask {
   /// 换磁力时全部避开，试过的永不重交；池里全试完就等
   /// 新磁力出现再试，不落失败终局（订阅任务）。
   final List<String> triedLinks;
+
+  /// 提交被拒但原因不明（115 只回通用失败/错误码、网络
+  /// 超时等）的累计次数：这类拒绝分不清是名额墙还是死
+  /// 磁力，不许当死磁力把候选池整池烧掉（2026-12-15 晚
+  /// 截图离线中 218、等待 60、失败 10：218 条在飞时继
+  /// 续提交被拒，旧口径凡不认识的原因一律记已试换下一
+  /// 条，一轮烧光整池）。间隔够久累计满 3 次才判这条磁
+  /// 力有问题换下一条。
+  final int unknownRejects;
   String get codeKey => canonicalAvCodeKey(code);
 
   /// 已试失败指纹全集（旧账本只有 failedLink 的一并认）。
@@ -176,6 +186,7 @@ class MpAutoTask {
     String? link, String? provider, MpTaskStatus? status, String? message,
     int? retries, int? updatedMs, int? adCleaned, String? failedLink,
     List<String>? candidateLinks, List<String>? triedLinks,
+    int? unknownRejects,
   }) => MpAutoTask(
     id: id, code: code, title: title, actress: actress, cover: cover,
     link: link ?? this.link, provider: provider ?? this.provider,
@@ -186,6 +197,7 @@ class MpAutoTask {
     failedLink: failedLink ?? this.failedLink,
     candidateLinks: candidateLinks ?? this.candidateLinks,
     triedLinks: triedLinks ?? this.triedLinks,
+    unknownRejects: unknownRejects ?? this.unknownRejects,
   );
   Map<String, dynamic> toJson() => {
     'id': id, 'code': code, 'title': title, 'actress': actress,
@@ -194,6 +206,7 @@ class MpAutoTask {
     'source': source, 'cloudId': cloudId, 'updatedMs': updatedMs,
     'adCleaned': adCleaned, 'failedLink': failedLink,
     'candidateLinks': candidateLinks, 'triedLinks': triedLinks,
+    'unknownRejects': unknownRejects,
   };
   factory MpAutoTask.fromJson(Map<String, dynamic> j) => MpAutoTask(
     id: '${j['id'] ?? ''}', code: '${j['code'] ?? ''}',
@@ -215,6 +228,7 @@ class MpAutoTask {
     triedLinks: [
       for (final e in (j['triedLinks'] as List? ?? const [])) '$e',
     ],
+    unknownRejects: (j['unknownRejects'] as num?)?.toInt() ?? 0,
   );
 }
 
@@ -269,7 +283,28 @@ bool mpSubmitFailureIsTransient(String message) {
   return [
     '额度', '配额', '上限', '任务数', '任务过多', '过多', '频繁',
     '限流', '繁忙', '登录', '登陆', '空间不足', '容量不足',
+    '稍后', '请重试', '网络', '超时', '连接', '服务器', '维护',
     'quota', 'limit', 'too many', 'rate', 'concurrent',
+    'timeout', 'socket', 'connection', 'unavailable', '429',
+    '502', '503',
+  ].any(m.contains);
+}
+
+/// 提交被拒是不是「这条链接本身不行」（磁力无效/不支持/
+/// 资源不存在/违规屏蔽）：只有这类才记已试换下一条磁
+/// 力。分不清的原因（通用「添加任务失败」、只有错误码、
+/// 接口未给原因）不进这里，走原因不明累计，防名额墙/
+/// 网络抖动把好磁力整池烧掉。目录/路径不存在是保存位
+/// 置问题不是链接问题，不判链接死。
+bool mpSubmitFailureIsLinkInvalid(String message) {
+  final m = message.toLowerCase();
+  if (m.contains('目录') || m.contains('路径') || m.contains('文件夹')) {
+    return false;
+  }
+  return [
+    '无效', '不支持', '格式', '链接错误', '地址错误', '资源不存在',
+    '不存在', '违规', '版权', '敏感', '屏蔽', '无法识别',
+    '解析失败', 'invalid', 'unsupported', 'not support',
   ].any(m.contains);
 }
 
@@ -318,17 +353,26 @@ class MpRunResult {
 /// 一次；额度已满的等也没用，不排。无等待回 null。
 Duration? mpWaitingRetryDelay(List<MpAutoTask> tasks) {
   var waitingLink = false;
+  var wallBlocked = false;
   var waitingMagnet = false;
   for (final t in tasks) {
     if (t.status != MpTaskStatus.waiting) continue;
     if (t.link.isEmpty) {
       waitingMagnet = true;
-    } else if (!t.message.contains('额度已达上限')) {
+    } else if (t.message.contains('额度已达上限')) {
+      continue;
+    } else if (t.message.contains('等待再交')) {
+      // 刚撞名额/限流/原因不明墙：5 分钟一轮反复撞墙只
+      // 会加重限流，放宽到 15 分钟等在飞任务腾名额。
+      wallBlocked = true;
+    } else {
       waitingLink = true;
     }
   }
   if (waitingLink) return const Duration(minutes: 5);
-  if (waitingMagnet) return const Duration(minutes: 15);
+  if (wallBlocked || waitingMagnet) {
+    return const Duration(minutes: 15);
+  }
   return null;
 }
 
@@ -528,6 +572,7 @@ class MpAutoOfflineEngine {
             }
             t = t.copyWith(
               provider: provider, status: MpTaskStatus.offlining,
+              unknownRejects: 0,
               message: '已提交${provider == 'pan115' ? '115' : 'PikPak'}离线'
                   '${t.triedFingerprints.isEmpty ? '' : '（已换 ${t.triedFingerprints.length} 条磁力）'}',
               updatedMs: _now().millisecondsSinceEpoch,
@@ -551,17 +596,43 @@ class MpAutoOfflineEngine {
             break;
           }
           if (mpSubmitFailureIsTransient(lastFailure)) {
-            // 名额/额度/限流/登录类瞬时拒绝：这条磁力没问题，
-            // 不记已试、不换磁力，留等待本轮也不再拿后面的
-            // 任务继续撞同一堵墙。
+            // 名额/额度/限流/登录/网络类瞬时拒绝：这条磁力
+            // 没问题，不记已试、不换磁力，留等待本轮也不再
+            // 拿后面的任务继续撞同一堵墙。
             t = t.copyWith(
-              message: '等待离线名额：$lastFailure，自动再交',
+              message: '等待再交：$lastFailure，自动再交',
               updatedMs: _now().millisecondsSinceEpoch,
             );
             tasks[i] = t;
             submitWallHit = true;
             await persist();
             return;
+          }
+          if (!mpSubmitFailureIsLinkInvalid(lastFailure)) {
+            // 原因不明（通用失败/只有错误码/未给原因）：分
+            // 不清是 218 条在飞撞名额墙还是死磁力。旧口径
+            // 一律记已试换下一条，一轮把候选池整池烧光、
+            // 任务变等新磁力（云端单链直接落失败）。现保
+            // 留磁力停本轮提交，间隔 30 分钟以上累计满 3
+            // 次才判这条磁力有问题换下一条。
+            final nowMs = _now().millisecondsSinceEpoch;
+            final spaced = t.unknownRejects == 0 ||
+                nowMs - t.updatedMs >=
+                    const Duration(minutes: 30).inMilliseconds;
+            final count = t.unknownRejects + (spaced ? 1 : 0);
+            if (count < 3) {
+              t = t.copyWith(
+                unknownRejects: count,
+                message: '等待再交：提交被拒原因不明（$lastFailure），'
+                    '保留磁力稍后自动再交（第 $count 次）',
+                updatedMs: nowMs,
+              );
+              tasks[i] = t;
+              submitWallHit = true;
+              await persist();
+              return;
+            }
+            t = t.copyWith(unknownRejects: 0);
           }
           // 这条磁力被拒：记已试永不重交，换池里下一条同轮
           // 再交；池里没未试过的，有磁力来源的留等待等查新
@@ -771,6 +842,7 @@ class MpAutoOfflineEngine {
                 if (next != null) {
                   t = t.copyWith(
                     link: next, status: MpTaskStatus.waiting,
+                    unknownRejects: 0,
                     retries: t.status == MpTaskStatus.failed
                         ? 0
                         : t.retries,
@@ -925,7 +997,9 @@ class MpAutoOfflineStore extends ChangeNotifier {
       await prefs.setString(
         _kSubs, jsonEncode([for (final s in subs) s.toJson()]));
       await prefs.setString(_kTasks,
-          jsonEncode([for (final t in tasks.take(500)) t.toJson()]));
+          // 上限 3000：旧 500 在订阅 340、任务逼近 500 时会
+          // 静默丢尾部任务（已入库标记/等待任务重启消失）。
+          jsonEncode([for (final t in tasks.take(3000)) t.toJson()]));
       await prefs.setInt(_kSubmitted, submittedTotal);
       await prefs.setString(
           _kDeleted, jsonEncode(deletedKeys.toList()));
@@ -1128,6 +1202,7 @@ class MpAutoOfflineStore extends ChangeNotifier {
           () {
             final reset = t.copyWith(
               status: MpTaskStatus.waiting, retries: 0,
+              unknownRejects: 0,
               failedLink: t.link,
               triedLinks: [offlineLinkFingerprint(t.link)],
               candidateLinks: mpMergeCandidateLinks(
@@ -1144,6 +1219,7 @@ class MpAutoOfflineStore extends ChangeNotifier {
         else
           t.copyWith(
             status: MpTaskStatus.waiting, retries: 0,
+            unknownRejects: 0,
             triedLinks: const [], failedLink: '',
             message: '等待重试',
           ),
@@ -1472,8 +1548,13 @@ class MpAutoOfflineService {
       // 轮询列表本轮只拉一次：旧口径每个离线中任务都重拉
       // 一遍 115/PikPak 任务列表，任务一多轮询本身就拖长
       // 整轮、等待队列跟着堵。
-      Future<List<Pan115OfflineTask>>? pan115TasksFuture;
+      Future<({List<Pan115OfflineTask> tasks, bool complete})>?
+          pan115TasksFuture;
       Future<List<PikPakOfflineTask>>? pikPakTasksFuture;
+      // 搜盘兜底每轮封顶：列表里找不到的任务逐个搜盘，
+      // 离线中两百多条时一轮能搜上百次把整轮拖死、等待
+      // 队列跟着堵。超额的留下一轮（轮询本身不收费）。
+      var pan115SearchesLeft = 10;
       final engine = MpAutoOfflineEngine(
         loadState: () async => (
           subs: store.subs, tasks: store.tasks,
@@ -1538,8 +1619,11 @@ class MpAutoOfflineService {
               if (code.isEmpty) continue;
               // 已有任务的只跳过不用补链的：等待没链（池里全
               // 试完/还没磁力）的要查新磁力换上再试。
+              // 失败任务也要查：旧口径只放行等待没链的，女
+              // 优订阅来源的失败任务永远查不到新磁力复活。
               if (store.tasks.any((t) =>
                   t.codeKey == canonicalAvCodeKey(code) &&
+                  t.status != MpTaskStatus.failed &&
                   !(t.status == MpTaskStatus.waiting &&
                       t.link.isEmpty))) {
                 continue;
@@ -1563,7 +1647,9 @@ class MpAutoOfflineService {
             if (client == null) {
               throw CloudDriveException('115未登录或登录已失效，请重新登录115');
             }
-            final r = await client.submitOffline(link);
+            final r = await client
+                .submitOffline(link)
+                .timeout(const Duration(seconds: 30));
             // 失败原因抛给引擎上屏/分类（额度并发类不烧重
             // 试），不再只回一个 false 把真因吞掉。
             if (!r.ok) {
@@ -1572,7 +1658,9 @@ class MpAutoOfflineService {
             }
             return true;
           }
-          await e.submitPikPakOffline(link, name: title);
+          await e
+              .submitPikPakOffline(link, name: title)
+              .timeout(const Duration(seconds: 30));
           return true;
         },
         pollDone: (task) async {
@@ -1603,8 +1691,9 @@ class MpAutoOfflineService {
           final hash = pan115InfoHashOf(task.link).isNotEmpty
               ? pan115InfoHashOf(task.link)
               : ed2kHashOf(task.link);
-          pan115TasksFuture ??= client.listAllTasks();
-          final all = await pan115TasksFuture!;
+          pan115TasksFuture ??= client.listAllTasksComplete();
+          final listing = await pan115TasksFuture!;
+          final all = listing.tasks;
           // 有哈希只认哈希精确命中：旧口径哈希或番号任一命
           // 中就认，同番号旧失败任务排前面时新任务一轮询就
           // 被判失败、换链重交再被旧行判死，循环烧光重试。
@@ -1627,12 +1716,32 @@ class MpAutoOfflineService {
           }
           // 任务列表没有但盘里已有成品：算完成。刚提交的任
           // 务列表还没刷出来属正常，不逐个搜盘（搜盘贵）；
-          // 提交已久还不在列表（被顶出第一页）才搜盘兜底。
+          // 提交已久还不在列表才搜盘兜底（每轮封顶次数）。
+          final ageMs =
+              DateTime.now().millisecondsSinceEpoch - task.updatedMs;
+          if (listing.complete &&
+              task.code.isEmpty &&
+              ageMs > const Duration(days: 1).inMilliseconds) {
+            return 'failed:115任务列表已无此任务';
+          }
           if (task.code.isNotEmpty &&
-              DateTime.now().millisecondsSinceEpoch - task.updatedMs >
-                  const Duration(minutes: 5).inMilliseconds) {
-            final files = await e.searchPan115Files(task.code);
-            if (pan115FileForCode(files, task.code) != null) return 'done';
+              ageMs > const Duration(minutes: 5).inMilliseconds &&
+              pan115SearchesLeft > 0) {
+            pan115SearchesLeft--;
+            final files = await e
+                .searchPan115Files(task.code)
+                .timeout(const Duration(seconds: 20));
+            if (pan115FileForCode(files, task.code) != null) {
+              return 'done';
+            }
+            // 列表完整拉完仍无此任务、盘里也没成品、且提交
+            // 已超一天：115 远端任务已消失（过期/被删/失败
+            // 被清），旧口径永远 unknown 卡离线中（218 条
+            // 里混着这类）。判失败换池里下一条磁力重交。
+            if (listing.complete &&
+                ageMs > const Duration(days: 1).inMilliseconds) {
+              return 'failed:115任务列表已无此任务且盘里没找到文件';
+            }
           }
           return 'unknown';
         },
