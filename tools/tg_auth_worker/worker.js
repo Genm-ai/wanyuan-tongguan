@@ -1289,8 +1289,16 @@ export async function verifyInitData(initData, botToken, nowSeconds) {
 // 以后每版发布面板自动最新，用户在面板软件下载页签找下载。
 // ---------------------------------------------------------------------------
 
-export function releaseNotesExcerpt(body) {
+export function releaseNotesExcerpt(body, tag) {
   if (typeof body !== 'string') return '';
+  // Stale-notes guard (2026-12-15): releases up to .135 carried the
+  // frozen 2026.12.117 notes, and the group notice repeated them as
+  // this version's 更新要点. If the notes name a version that is not
+  // this release's, drop them instead of announcing another
+  // version's changes.
+  const tagVer = String(tag ?? '').replace(/^v/, '');
+  const named = body.match(/20\d\d\.\d\d\.\d+/);
+  if (tagVer && named && named[0] !== tagVer) return '';
   const lines = body.split(/\r?\n/)
     .map((l) => l.replace(/^#+\s*/, '').replace(/^[-*]\s*/, '')
       .replace(/\*\*/g, '').trim())
@@ -1459,7 +1467,7 @@ export async function latestRelease(env, fetchImpl, now) {
       sha256_url: shaAsset?.browser_download_url ?? null,
       // 更新要点摘录（发版群通知+面板下载页用）：发布说明前几行，
       // 去 markdown 标记截断，不编造。
-      notes: releaseNotesExcerpt(rel.body),
+      notes: releaseNotesExcerpt(rel.body, rel.tag_name),
       dynamic: true,
     };
     releaseMemCache.set(env.TG_AUTH, { at: now(), data });

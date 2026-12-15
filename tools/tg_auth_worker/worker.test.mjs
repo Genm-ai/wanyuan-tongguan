@@ -1,7 +1,7 @@
 // Worker 逻辑单测：node --test worker.test.mjs（KV/TG/GitHub 全 mock）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { handleRequest, isInChat, mpCron, PANEL_HTML, verifyInitData, verifyInitDataDetailed } from './worker.js';
+import { handleRequest, isInChat, mpCron, PANEL_HTML, releaseNotesExcerpt, verifyInitData, verifyInitDataDetailed } from './worker.js';
 
 function makeKv() {
   const map = new Map();
@@ -1975,4 +1975,12 @@ test('段德收磁力全集：私聊磁力/ed2k/迅雷/FTP/HTTPS、/av、/rss、
   assert.match(PANEL_HTML, /RSS 订阅/);
   assert.match(PANEL_HTML, /目录同步/);
   assert.match(PANEL_HTML, /失败全重试/);
+});
+
+test('release notes excerpt drops stale-version notes', () => {
+  const stale = '## 鸿蒙视界 2026.12.117 更新\n\n- 网盘刮削不再自动停止';
+  assert.equal(releaseNotesExcerpt(stale, 'v2026.12.135'), '');
+  const fresh = '## 鸿蒙视界 v2026.12.135 更新\n\n- 刮削设置选网盘\n- 数据库加载慢修复';
+  assert.match(releaseNotesExcerpt(fresh, 'v2026.12.135'), /刮削设置选网盘/);
+  assert.match(releaseNotesExcerpt('- 无版本号说明', 'v2026.12.135'), /无版本号/);
 });

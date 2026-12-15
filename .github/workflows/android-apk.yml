@@ -744,15 +744,27 @@ jobs:
           cp "build/ci-artifacts/app-arm64-v8a-release.apk" "$release_dir/$apk_name"
           cp build/ci-artifacts/build-info.txt "$release_dir/"
           (cd "$release_dir" && sha256sum "$apk_name" > "$apk_name.sha256")
+          # Release notes are generated from THIS release's commits
+          # (previous tag..this tag). Never copy the static
+          # RELEASE_NOTES.md: it froze at 2026.12.117 and every later
+          # release (up to .135) shipped with 117/103 notes, which the
+          # bot then repeated in the group notice (2026-12-15 report).
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          python3 scripts/make_release_notes.py \
+            --tag "$GITHUB_REF_NAME" --title "$release_title" \
+            --repo "$GITHUB_REPOSITORY" > "$notes_file" \
+            || printf '## %s 更新\n\n- 本版修复与改进（提交 %s）\n\n**可覆盖安装**：签名 lineage 双签，数据保留。\n' \
+                 "$release_title" "$GITHUB_SHA" > "$notes_file"
+          cat "$notes_file"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            # Re-run of a tag build: the Release already exists, refresh
-            # its assets instead of failing on a duplicate create.
+            # Re-run of a tag build: refresh assets AND notes (notes
+            # used to stay stale forever on re-runs).
             gh release upload "$GITHUB_REF_NAME" --clobber \
               "$release_dir/$apk_name" "$release_dir/$apk_name.sha256" \
               "$release_dir/build-info.txt"
+            gh release edit "$GITHUB_REF_NAME" \
+              --title "$release_title" --notes-file "$notes_file"
           else
-            notes_file="$RUNNER_TEMP/release-notes.md"
-            if [ -f ./RELEASE_NOTES.md ]; then cp ./RELEASE_NOTES.md "$notes_file"; else printf 'App commit: %s. 签名证书已轮换（lineage 双签），可覆盖安装旧版，数据不丢。\n' "$GITHUB_SHA" > "$notes_file"; fi
             gh release create "$GITHUB_REF_NAME" \
               --title "$release_title" \
               --notes-file "$notes_file" \
