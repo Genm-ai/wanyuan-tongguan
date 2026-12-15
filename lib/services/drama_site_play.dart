@@ -188,7 +188,9 @@ String? engineReadingKindOf(String siteId) {
     return switch (entry.contentType) {
       ContentType.novel => 'novel',
       ContentType.comic => 'comic',
-      ContentType.audio => 'audio',
+      // music 与 audio 同形态（听书区判据同口径），不补则 music
+      // 源进名单却落视频详情/播放器（2026-12-15 全区检查）。
+      ContentType.audio || ContentType.music => 'audio',
       _ => null,
     };
   }
@@ -337,6 +339,8 @@ List<SourceEntry> engineSwitchCandidates(
               entry.kind == SourceKind.jsImport ||
               entry.kind == SourceKind.xbpqImport ||
               entry.kind == SourceKind.legadoImport ||
+              entry.kind == SourceKind.wasmPlugin ||
+              entry.kind == SourceKind.idjPlugin ||
               entry.extra['remoteConfigId'] != null))
         entry,
   ];
@@ -495,21 +499,45 @@ EngineItemRef? engineItemRef(MediaItem item) {
   }
   final rest = source.substring('engine:'.length);
   if (rest.isEmpty) return null;
+  // source 是纯站形（engine:<站>）且 id 以它为前缀时，站 id 整段
+  // 就是 rest——jar:<资产>:<类名>、plugin:jar:… 这类多段站 id
+  // 不许按冒号截断（2026-12-15 全区检查：飞卢听书收藏/续听
+  // 解析成 siteId='jar' 重开必坏，插件区行同坏）。
+  if (id.startsWith('$source:')) {
+    final seriesId = (item.seriesId ?? '').trim().isNotEmpty
+        ? item.seriesId!.trim()
+        : id.substring(source.length + 1).trim();
+    if (seriesId.isEmpty || seriesId.startsWith('engine:')) return null;
+    return EngineItemRef(siteId: rest.trim(), seriesId: seriesId);
+  }
   final parts = rest.split(':');
-  // 站 id 本身带冒号的两段形：网盘 `cloud:<网盘>`、本地库
-  // `localdb:<归一键>`。此前只取第一段，网盘收藏/历史解析成
-  // siteId='cloud'，书架点开取不到客户端打不开（12.92 记忆
-  // 核查定根）。
-  final twoSegmentSite =
-      (parts.first == 'cloud' || parts.first == 'localdb') &&
-      parts.length > 1 &&
-      parts[1].trim().isNotEmpty;
-  final siteId = twoSegmentSite
-      ? '${parts.first}:${parts[1].trim()}'
-      : parts.first.trim();
+  // 只剩整串时按已知站 id 形态数段：cloud/localdb 两段、
+  // jar 三段、plugin: 后接 seed_ 两段 / jar 四段，其余一段。
+  // 此前只认 cloud/localdb 两段，网盘收藏解析成 siteId='cloud'
+  // （12.92 定根），jar/plugin 形同理截断（本批补齐）。
+  int siteSegments() {
+    if (parts.length < 2 || parts[1].trim().isEmpty) return 1;
+    switch (parts.first) {
+      case 'cloud':
+      case 'localdb':
+        return 2;
+      case 'jar':
+        return parts.length > 2 && parts[2].trim().isNotEmpty ? 3 : 1;
+      case 'plugin':
+        if (parts[1] == 'jar') {
+          return parts.length > 3 && parts[3].trim().isNotEmpty ? 4 : 1;
+        }
+        return 2;
+      default:
+        return 1;
+    }
+  }
+
+  final segments = siteSegments();
+  final siteId = parts.take(segments).map((part) => part.trim()).join(':');
   if (siteId.isEmpty) return null;
   var seriesId = (item.seriesId ?? '').trim();
-  final restParts = twoSegmentSite ? parts.sublist(2) : parts.sublist(1);
+  final restParts = parts.sublist(segments);
   if (seriesId.isEmpty && restParts.isNotEmpty) {
     seriesId = restParts.join(':').trim();
   }
@@ -1327,7 +1355,13 @@ Future<void> _openDramaSiteItem(
             await SourceRegistry.instance.clientFor(siteId))
       : await SourceRegistry.instance.clientFor(siteId);
   if (!context.mounted) return;
-  if (client == null) return;
+  if (client == null) {
+    // 不许点了没反应：明示站源不可用（同短剧网格报错口径）。
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('该站源当前不可用，稍后再试')));
+    return;
+  }
   // 网盘文件夹下钻：文件夹条目不走详情/扣费，进钉死在该文件夹
   // 上的浏览页（rooted 客户端），标题用文件夹名，分类直接选中
   // 该文件夹；文件夹里的文件条目再点按走回本函数正常详情链。
@@ -1437,7 +1471,7 @@ Future<void> _openDramaSiteItem(
               title: item.title,
               currentIndex: 0,
               currentSiteId: siteId,
-              types: const {ContentType.audio, ContentType.mixed},
+              types: const {ContentType.audio, ContentType.music, ContentType.mixed},
             ),
           ),
         ),

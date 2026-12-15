@@ -44,7 +44,7 @@ void main() {
   ];
 
   group('readingZoneSiteEntries 小说区', () {
-    test('默认项打头 + 核心小说站全集（含 12 个成人站）', () {
+    test('默认项打头 + 核心小说站全集（含 13 个成人站）', () {
       final entries = readingZoneSiteEntries(ReadingZone.novel, const []);
       final ids = idsOf(entries);
       expect(ids.first, readingZoneMergedSiteId);
@@ -70,11 +70,29 @@ void main() {
       expect(ids.length, 1 + 14);
     });
 
+    test('登记行按 siteZone 分区 + WASM 书源进小说表（全区检查）', () {
+      final entries = readingZoneSiteEntries(ReadingZone.novel, [
+        entry(
+          id: 'seed_legado_a',
+          extra: {'sqlManaged': true, 'bundled': true},
+        ),
+        entry(id: 'plugin:seed_legado_a'),
+        entry(id: 'my_novel'),
+        entry(id: 'wasm_book', kind: SourceKind.wasmPlugin),
+      ]);
+      SiteGridZone zoneOf(String id) =>
+          entries.firstWhere((entry) => entry.id == id).zone;
+      expect(zoneOf('seed_legado_a'), SiteGridZone.builtin);
+      expect(zoneOf('plugin:seed_legado_a'), SiteGridZone.plugin);
+      expect(zoneOf('my_novel'), SiteGridZone.import);
+      expect(zoneOf('wasm_book'), SiteGridZone.plugin);
+    });
+
     test('成人核心站进成人小说组、普通站进小说组', () {
       final entries = readingZoneSiteEntries(ReadingZone.novel, const []);
       SiteGridGroup groupOf(String id) =>
           entries.firstWhere((entry) => entry.id == id).group;
-      expect(groupOf('aabook'), SiteGridGroup.novel);
+      expect(groupOf('aabook'), SiteGridGroup.adultNovel);
       expect(groupOf('ylxs'), SiteGridGroup.novel);
       expect(groupOf('yinse'), SiteGridGroup.adultNovel);
       expect(groupOf('1000novel'), SiteGridGroup.adultNovel);

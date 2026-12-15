@@ -102,10 +102,19 @@ List<SiteGridEntry> readingZoneSiteEntries(
   for (final entry in customEntries) {
     if (!readingZoneAcceptsEntry(zone, entry)) continue;
     if (!seen.add(entry.id)) continue;
+    // 内置区与站点安装区隔开（2026-12-15 用户令，影视/短剧已接、
+    // 阅读三区补齐）：登记行按 siteZone 分区——随包站点库行进
+    // 内置区、插件库/市场装的行进扩展区、自导行进导入区，
+    // 同站双行各在各区不挤一堆。
+    final entryZone = switch (siteZoneOfEntry(entry)) {
+      'plugin' => SiteGridZone.plugin,
+      'builtin' => SiteGridZone.builtin,
+      _ => SiteGridZone.import,
+    };
     entries.add((
       id: entry.id,
       name: entry.name,
-      zone: SiteGridZone.import,
+      zone: entryZone,
       group: readingZoneIsAdultEntry(entry) ? adultGroup : plainGroup,
     ));
   }

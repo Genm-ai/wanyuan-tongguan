@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/live_platform.dart';
 import 'package:fqapp/services/live_sources.dart';
@@ -19,47 +21,34 @@ notaurl
     expect(channels.last.title, '地方台');
   });
 
-  test('内置源：秀果、欲火聚合与百年直播为成人直播，用户 m3u 为内置频道表', () {
-    expect(
-      LiveSources.builtin.map((source) => source.id),
-      [
-        'whos_lib',
-        'xiuguo',
-        'maiyoux',
-        'bnzb',
-        'user_m3u',
-        'm3u_zhubo',
-        'm3u_luanlun',
-        'm3u_huayu',
-        'm3u_guochan',
-        'm3u_xuesheng',
-        'm3u_tanhua',
-        'm3u_riben',
-        'm3u_oumei',
-        'm3u_heilian',
-        'm3u_community10',
-        'm3u_community11',
-        'm3u_wuma',
-        'm3u_wanghong',
-        'm3u_xingba',
-        'm3u_chengtou',
-        'm3u_zhifu',
-        'm3u_qunjiao',
-        'm3u_mingxing',
-        'm3u_zipai',
-        'm3u_avxiongdi',
-        'm3u_guochanse',
-        'm3u_riben2',
-        'bilibili',
-      ],
+  test('内置源：随包资产抽 26 源+原生 2 源共 28，秀果默认', () async {
+    // 旧断言认硬编码 28 源表+asset:// 端点，源已改随包站点库
+    // 直抽落盘（12.111），测试跟上现行口径（2026-12-15 全区
+    // 检查修过期测试，免得红着掩盖真回归）。
+    final dir = await Directory.systemTemp.createTemp('live_sources_test');
+    addTearDown(() {
+      LiveSources.resetBuiltinForTest();
+      LiveSources.sqlSources = [];
+      dir.delete(recursive: true);
+    });
+    await LiveSources.ensureBuiltinLoaded(
+      assetTextLoader: (asset) => File(asset).readAsString(),
+      assetBytesLoader: (asset) => File(asset).readAsBytes(),
+      supportDirProvider: () async => dir,
     );
-    final userM3u = LiveSources.byId('user_m3u')!;
-    expect(userM3u.endpoint, 'asset://assets/live/user_m3u.m3u');
-    expect(userM3u.adult, true);
+    expect(LiveSources.assetBuiltin, hasLength(26));
+    expect(LiveSources.builtin, hasLength(28));
+    final ids = LiveSources.builtin.map((source) => source.id).toList();
+    expect(ids, containsAll(['whos_lib', 'xiuguo', 'maiyoux', 'bnzb', 'bilibili']));
+    expect(LiveSources.defaultSource.id, 'xiuguo');
     expect(LiveSources.byId('xiuguo')!.paginated, false);
     expect(LiveSources.byId('bnzb')!.adult, true);
     expect(LiveSources.byId('bnzb')!.paginated, false);
-    expect(userM3u.paginated, true);
+    final listSource = LiveSources.assetBuiltin.firstWhere(
+      (s) => s.protocol == LiveProtocol.list,
+    );
+    expect(listSource.endpoint, endsWith('.m3u'));
+    expect(await File(listSource.endpoint).exists(), isTrue);
   });
 
   test('聚合分类解析：失效分类剔除、计数取大', () {
@@ -79,7 +68,14 @@ notaurl
         '{"title":"主播A","address":"rtmp://x/a"},'
         '{"title":"主播B","address":"https://x/b.m3u8"},'
         '{"title":"主播B","address":"https://x/b2.m3u8"}]}';
-    final source = LiveSources.byId('xiuguo')!;
+    const source = LiveSource(
+      id: 'xiuguo',
+      name: '秀果',
+      description: '',
+      protocol: LiveProtocol.pingtai,
+      endpoints: ['http://e1'],
+      adult: true,
+    );
     final channels = parsePingtaiChannels(
       source,
       const LivePlatform(id: 'cat1', name: '花名1'),
@@ -89,6 +85,26 @@ notaurl
   });
 
   test('午夜源只含成人源', () {
+    // 注入夹具，不依赖内置装载先后（本文件前一测会 reset）。
+    LiveSources.sqlSources = const [
+      LiveSource(
+        id: 'xiuguo',
+        name: '秀果',
+        description: '',
+        protocol: LiveProtocol.pingtai,
+        endpoints: ['http://e1'],
+        adult: true,
+      ),
+      LiveSource(
+        id: 'maiyoux',
+        name: '欲火聚合',
+        description: '',
+        protocol: LiveProtocol.pingtai,
+        endpoints: ['http://e2'],
+        adult: true,
+      ),
+    ];
+    addTearDown(() => LiveSources.sqlSources = []);
     expect(
       LiveSources.midnightSources.map((source) => source.id),
       containsAll(['xiuguo', 'maiyoux']),

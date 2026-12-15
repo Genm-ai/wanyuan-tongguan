@@ -4702,7 +4702,7 @@ String normalizeReadingSiteId(String siteId) {
 /// 为准，没进这张表的站用 id 当名显示，不会因此漏站。
 const Map<String, String> coreReadingSiteNames = {
   // 小说
-  '1000novel': '🔞1000novel', '69story': '🔞69story', 'aabook': 'aabook',
+  '1000novel': '🔞1000novel', '69story': '🔞69story', 'aabook': '🔞aabook',
   'buliang': '🔞不良小说', 'canovel': '🔞canovel', 'cheniyo': '🔞cheniyo',
   'cjg': '🔞cjg', 'h528': '🔞h528', 'hwg4': '🔞hwg4', 'jywx2': '🔞jywx2',
   'lbwen': '🔞lbwen', 'ssxxs': '🔞ssxxs', 'ylxs': 'ylxs',
@@ -4721,10 +4721,12 @@ const Map<String, String> coreReadingSiteNames = {
 };
 
 /// 核心阅读站里的成人站（按 py 源内自带成人标识判定，与站名猜测无关）。
-/// 小说 12、漫画 4、听书 4，共 20 个；其余 18 个为非成人。
+/// 小说 13、漫画 4、听书 4，共 21 个；其余 17 个为非成人。
+/// aabook 实为成人站（疯情书库辣文），2026-12-15 全区检查
+/// 纠正误判——此前混进小说区默认合并分类。
 const Set<String> coreAdultReadingSiteIds = {
-  // 小说 12
-  '1000novel', '69story', 'buliang', 'canovel', 'cheniyo', 'cjg',
+  // 小说 13
+  '1000novel', '69story', 'aabook', 'buliang', 'canovel', 'cheniyo', 'cjg',
   'h528', 'hwg4', 'jywx2', 'lbwen', 'ssxxs', 'yinse',
   // 漫画 4
   '55comics', 'csmanhua', 'ho5ho', 'modu18',

@@ -233,7 +233,9 @@ List<GlobalSearchTarget> globalSearchTargets({
         entry.kind != SourceKind.jarImport &&
         entry.kind != SourceKind.jsImport &&
         entry.kind != SourceKind.xbpqImport &&
-        entry.kind != SourceKind.legadoImport) {
+        entry.kind != SourceKind.legadoImport &&
+        entry.kind != SourceKind.wasmPlugin &&
+        entry.kind != SourceKind.idjPlugin) {
       continue;
     }
     if (bareKeys.contains(adultSiteIdForUnifiedId(entry.id))) continue;

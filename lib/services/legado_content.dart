@@ -876,18 +876,25 @@ class LegadoContentClient implements DramaSiteContentClient {
         .map((line) => line.trim())
         .where((line) => line.startsWith('http'))
         .toList();
+    // 取图/取流带上书源头+Referer：抓页用了 _defaultHeaders、
+    // 取图时丢了，防盗链 CDN 直接 403 图全挂（2026-12-15
+    // 全区检查，核心站/py 站都有头唯独 legado 没有）。
+    final playHeaders = {..._defaultHeaders, 'Referer': source.url};
     switch (source.sourceType) {
       case 3:
         throw StateError('该源只提供下载，不支持在线阅读');
       case 1:
         if (httpLines.isEmpty) throw StateError('该章节音频地址为空');
-        return DramaPlaySource(url: httpLines.first);
+        return DramaPlaySource(url: httpLines.first, headers: playHeaders);
       case 2:
         if (httpLines.isEmpty) throw StateError('该章节图片地址为空');
-        return DramaPlaySource(url: 'pics://${httpLines.join('&&')}');
+        return DramaPlaySource(
+          url: 'pics://${httpLines.join('&&')}',
+          headers: playHeaders,
+        );
       case 4:
         if (httpLines.isEmpty) throw StateError('该章节视频地址为空');
-        return DramaPlaySource(url: httpLines.first);
+        return DramaPlaySource(url: httpLines.first, headers: playHeaders);
       default:
         return DramaPlaySource(
           url:

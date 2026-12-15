@@ -282,6 +282,9 @@ class _LivePageState extends State<LivePage> {
   }
 
   Future<void> _recoverBuiltinOnVisible() async {
+    // 切回直播页重置默认源回落额度：此前整场只试一次，
+    // 首次回落用掉后默认源再不通就整页空（全区检查）。
+    _fallbackTried = false;
     await LiveSources.ensureBuiltinLoaded(force: true);
     if (!mounted || _loading) return;
     if (_channels.isNotEmpty && _error == null) return;

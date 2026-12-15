@@ -268,8 +268,15 @@ class _ReadingSiteGridState extends State<ReadingSiteGrid> {
                       widget.zone.contentType,
                     ),
                     coverWidth: cardWidth,
-                    onTap: () =>
-                        openDramaSiteItem(context, widget.siteId, item),
+                    // 核心阅读站传 readingCore：hongguo 听书与视频
+                    // 站撞 id，不传会拿视频客户端打听书详情必失败
+                    // （2026-12-15 全区检查，搜索路早已传、网格漏）。
+                    onTap: () => openDramaSiteItem(
+                      context,
+                      widget.siteId,
+                      item,
+                      readingCore: coreReadingSiteIds.contains(widget.siteId),
+                    ),
                   );
                 }, childCount: _items.length),
               ),

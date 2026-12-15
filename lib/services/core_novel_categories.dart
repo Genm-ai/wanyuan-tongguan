@@ -20,12 +20,16 @@ class MergedNovelCategory {
 }
 
 /// 小说区一般分类用的核心站：核心小说站里去掉成人站（成人站只进
-/// 成人小说页，不混进一般小说页）。目前剩 aabook 与 ylxs 两站，
-/// 顺序跟核心站表一致。
-List<String> coreGeneralNovelSiteIds() => [
+/// 成人小说页，不混进一般小说页）。aabook 纠正为成人站后只剩
+/// ylxs 一站，顺序跟核心站表一致。[isEnabled] 传站源管理开关，
+/// 关掉的站不拉分类（切站表已隐藏、合并分类此前没跟）。
+List<String> coreGeneralNovelSiteIds({
+  bool Function(String siteId)? isEnabled,
+}) => [
   for (final id in coreReadingSiteIds)
     if (coreReadingKinds[id] == 'novel' &&
-        !coreAdultReadingSiteIds.contains(id))
+        !coreAdultReadingSiteIds.contains(id) &&
+        (isEnabled?.call(id) ?? true))
       id,
 ];
 
@@ -98,8 +102,10 @@ List<MediaItem> interleaveCatalogItems(
 
 /// 拉一般小说核心站的分类并合并：每站 15 秒超时，取不到的站静默跳过
 /// （不因一站失败拖垮整条分类条）。
-Future<List<MergedNovelCategory>> loadCoreNovelCategories() async {
-  final siteIds = coreGeneralNovelSiteIds();
+Future<List<MergedNovelCategory>> loadCoreNovelCategories({
+  bool Function(String siteId)? isEnabled,
+}) async {
+  final siteIds = coreGeneralNovelSiteIds(isEnabled: isEnabled);
   final bySite = <String, List<DramaSiteCategory>>{};
   await Future.wait(
     siteIds.map((siteId) async {

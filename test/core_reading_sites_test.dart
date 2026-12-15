@@ -8,9 +8,9 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
-  testWidgets('核心阅读站：38 个，成人 20 个，类型全覆盖', (tester) async {
+  testWidgets('核心阅读站：38 个，成人 21 个（aabook 纠正为成人），类型全覆盖', (tester) async {
     expect(coreReadingSiteIds.length, 38);
-    expect(coreAdultReadingSiteIds.length, 20);
+    expect(coreAdultReadingSiteIds.length, 21);
     expect(coreAdultReadingSiteIds.difference(coreReadingSiteIds), isEmpty);
     for (final id in coreReadingSiteIds) {
       expect(coreReadingKinds[id], isNotNull, reason: id);
@@ -36,7 +36,7 @@ void main() {
       coreAdultReadingSiteIds
           .where((id) => coreReadingKinds[id] == 'novel')
           .length,
-      12,
+      13,
     );
     expect(
       coreAdultReadingSiteIds

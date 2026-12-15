@@ -2911,13 +2911,33 @@ class SourceRegistry {
     }
     await load();
     var custom = customById(siteId);
+    // 已知站判定：模块站/短剧名表/seed_/jar: 之外，插件区行
+    // （plugin: 前缀剥掉同判）与裸 canon id（分类页/旧收藏直达，
+    // 在随包 roster 名单里）也算已知——此前这两类查不到行直接
+    // 回 null 不自愈（2026-12-15 全区检查）。
+    final bareSiteId = siteId.startsWith('plugin:')
+        ? siteId.substring('plugin:'.length)
+        : siteId;
+    var knownLibrarySite =
+        BuiltinSiteModules.isKnownModule(siteId) ||
+        dramaSiteNameOrNull(siteId) != null ||
+        bareSiteId.startsWith('seed_') ||
+        bareSiteId.startsWith('jar:');
+    if (!knownLibrarySite &&
+        custom == null &&
+        !siteId.contains(':') &&
+        dramaSiteContentClient(siteId) == null &&
+        backingEntryForDramaSite(siteId) == null) {
+      final roster = await SiteLibraryService.instance
+          .bundledRosterStations();
+      knownLibrarySite = roster.any(
+        (station) => station.canonId == siteId || station.siteId == siteId,
+      );
+    }
     if (custom == null &&
         dramaSiteContentClient(siteId) == null &&
         backingEntryForDramaSite(siteId) == null &&
-        (BuiltinSiteModules.isKnownModule(siteId) ||
-            dramaSiteNameOrNull(siteId) != null ||
-            siteId.startsWith('seed_') ||
-            siteId.startsWith('jar:'))) {
+        knownLibrarySite) {
       // 已知站查不到登记行：站点库没装上/没对账。先等已在飞
       // 的装载程（冷启竞态，2026-11-30 口径），没有在飞或等
       // 完仍无行就自愈真跑一程 ensure+对账再查——启动那程

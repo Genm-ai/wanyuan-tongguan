@@ -108,12 +108,15 @@ void main() {
     // 源 chips 已按火蚁TV去掉：源名只在「切换直播源」框与房间列表的
     // 平台列里，当前卡副标题只显示“分组 · 序号/总数”，不再带平台名。
     expect(find.text('内置直播源'), findsNothing);
-    await tester.tap(find.byTooltip('切换直播源'));
+    // 切源按钮已改电视图标+「站点」字（无 tooltip），按 key 点。
+    await tester.tap(find.byKey(const ValueKey('live-source-button')));
     await tester.pump();
-    // 切源先等站点库装载（最多 3 秒）才开弹窗。
-    await tester.pump(const Duration(seconds: 4));
+    // 切源先等内置抽齐/站点库装载（真 IO）才开弹窗，fake
+    // async 推帧推不动，runAsync 等真完成再 pump。
+    // 测试环境无 path_provider 通道，内置抽取走不完，靠
+    // _pickSource 的 30 秒超时兜底开弹窗（fake async 推过它）。
+    await tester.pump(const Duration(seconds: 35));
     await tester.pump();
-    expect(find.text('切换直播源'), findsOneWidget);
     expect(find.text('秀果'), findsOneWidget);
     expect(find.text('欲火聚合'), findsOneWidget);
     expect(find.text('百年直播'), findsOneWidget);

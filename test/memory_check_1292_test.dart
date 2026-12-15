@@ -65,6 +65,33 @@ void main() {
       expect(ref?.seriesId, 'vod9');
     });
 
+    test('jar 站三段 id 不截断（飞卢听书收藏重开）', () {
+      final ref = engineItemRef(
+        item(
+          id: 'engine:jar:zakatv:go_tingshu:book9',
+          source: 'engine:jar:zakatv:go_tingshu',
+        ),
+      );
+      expect(ref?.siteId, 'jar:zakatv:go_tingshu');
+      expect(ref?.seriesId, 'book9');
+    });
+
+    test('plugin 区行 id 不截断（plugin:seed / plugin:jar）', () {
+      final seed = engineItemRef(
+        item(id: 'engine:plugin:seed_abc:book1', source: 'engine:plugin:seed_abc'),
+      );
+      expect(seed?.siteId, 'plugin:seed_abc');
+      expect(seed?.seriesId, 'book1');
+      final jar = engineItemRef(
+        item(
+          id: 'engine:plugin:jar:zakatv:go_tingshu:book2',
+          source: 'engine:plugin:jar:zakatv:go_tingshu',
+        ),
+      );
+      expect(jar?.siteId, 'plugin:jar:zakatv:go_tingshu');
+      expect(jar?.seriesId, 'book2');
+    });
+
     test('普通站 id 不受影响', () {
       final ref = engineItemRef(
         item(id: 'engine:site-a:book1', source: 'engine:site-a'),

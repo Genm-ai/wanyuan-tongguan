@@ -25,6 +25,7 @@ import '../services/drama_site_content.dart';
 import '../services/drama_site_play.dart';
 import '../services/drama_sites.dart';
 import '../services/site_thumb_cache.dart';
+import '../services/midnight_gate.dart';
 import '../services/site_library.dart';
 import '../services/source_registry.dart';
 import '../services/home_continue_preferences.dart';
@@ -181,6 +182,7 @@ class _HomePageState extends ConsumerState<HomePage> {
   /// 用它，不再只显示全部。
   List<DramaSiteCategory>? _filmCategories;
   String _filmCategoriesSiteId = '';
+  DateTime? _filmCategoriesRetryAt;
 
   /// 引擎导入站的真实分类：从蜘蛛 homeContent 的 class 列表取，
   /// 取到后分类条用它，不再只显示全部；取不到时退回站点登记的分类。
@@ -343,7 +345,9 @@ class _HomePageState extends ConsumerState<HomePage> {
       var categories = await SectionRefreshGate.instance
           .freshMergedNovelCategories(mergedKey);
       if (categories == null) {
-        categories = await loadCoreNovelCategories();
+        categories = await loadCoreNovelCategories(
+          isEnabled: SourceRegistry.instance.isBuiltinEnabled,
+        );
         if (categories.isNotEmpty) {
           unawaited(
             SectionRefreshGate.instance.saveMergedNovelCategories(
@@ -374,6 +378,18 @@ class _HomePageState extends ConsumerState<HomePage> {
   Future<void> _loadFilmSite() async {
     String? picked;
     try {
+      // 冷启竞态（2026-12-15 全区检查）：选站前先等 18 开关
+      // 读盘（未加载时 activated=false，站表整表空）与站点库
+      // 装载对账（插件库副槽解析慢时登记表还没行），否则首屏
+      // 「暂无影视站源」或落首站、停在点播页不自愈。装载带
+      // 超时不无限等，超时按现状选、切站弹窗再对账。
+      await MidnightGate.ensureLoaded();
+      try {
+        await SiteLibraryService.instance.ensureLoadedForRead().timeout(
+          const Duration(seconds: 20),
+        );
+        await SourceRegistry.instance.syncSqlSites();
+      } catch (_) {}
       await SourceRegistry.instance.load();
       final saved = await currentVideoZoneSiteId();
       final sites = visibleVideoZoneSites(SourceRegistry.instance.custom);
@@ -598,6 +614,8 @@ class _HomePageState extends ConsumerState<HomePage> {
               ?.zone ??
           SiteGridZone.builtin,
       focusSiteId: landing?.id,
+      // 内置/扩展/导入三区分开（同影视/短剧弹窗口径）。
+      enablePluginZone: true,
       // 「多源合并」是默认态伪项、不是真站，不挂长按删/藏。
       onDeleteSite: (entry) => entry.id == readingZoneMergedSiteId
           ? Future<bool>.value(false)
@@ -978,7 +996,12 @@ class _HomePageState extends ConsumerState<HomePage> {
             await SourceRegistry.instance.clientFor(siteId);
         if (client != null) {
           final fetched = await client.categories();
-          if (fetched.isNotEmpty) {
+          // 同阅读区守卫：只回「全部」占位不覆盖、不落缓存，
+          // 一次瞬时空回包不许把分类条冻成只剩「全部」。
+          final real = fetched.where(
+            (c) => c.id != 'all' || c.displayName.trim() != '全部',
+          );
+          if (real.isNotEmpty) {
             categories = fetched;
             unawaited(
               SectionRefreshGate.instance.saveCategories(cateKey, fetched),
@@ -1848,6 +1871,16 @@ class _HomePageState extends ConsumerState<HomePage> {
     if (siteId == null) return const SizedBox.shrink();
     if (_filmCategoriesSiteId != siteId) {
       _refreshFilmCategories(siteId);
+    } else if (_filmCategories == null) {
+      // 同站分类取失败后也要能重试（旧逻辑只在换站时重试，
+      // 分类条空白到底）；30 秒冷却防 build 风暴。
+      final now = DateTime.now();
+      if (_filmCategoriesRetryAt == null ||
+          now.difference(_filmCategoriesRetryAt!) >
+              const Duration(seconds: 30)) {
+        _filmCategoriesRetryAt = now;
+        _refreshFilmCategories(siteId);
+      }
     }
     final categories = _filmCategories;
     if (categories == null) {

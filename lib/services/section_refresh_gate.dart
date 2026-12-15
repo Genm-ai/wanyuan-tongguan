@@ -243,7 +243,12 @@ class SectionRefreshGate {
         );
       }
     }
-    return categories.isEmpty ? null : categories;
+    // 只剩「全部」占位的缓存是瞬时空回包毒化的，不算命中——
+    // 否则分类条冻 24 小时只剩「全部」（2026-12-15 全区检查）。
+    final hasReal = categories.any(
+      (c) => c.id != 'all' || c.name.trim() != '全部',
+    );
+    return hasReal ? categories : null;
   }
 
   /// 存站点分类条并重新计时；空列表不存。
@@ -252,6 +257,11 @@ class SectionRefreshGate {
     List<DramaSiteCategory> categories,
   ) async {
     if (categories.isEmpty) return;
+    // 只回一颗「全部」占位不落缓存（同 freshCategories 口径）。
+    final hasReal = categories.any(
+      (c) => c.id != 'all' || c.displayName.trim() != '全部',
+    );
+    if (!hasReal) return;
     final box = await _ensureBox();
     if (box == null) return;
     try {
