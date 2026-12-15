@@ -207,7 +207,7 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
       if (entry.zone.isEmpty) continue;
       names.add(entry.zone);
     }
-    const order = ['全部插件', '内核', '影视', '短剧', '听书', '小说', '漫画', 'idj', 'enc'];
+    const order = ['全部插件', '内核', '影视', '短剧', '直播', '听书', '小说', '漫画', 'idj', 'enc'];
     final list = <String>[];
     for (final name in order) {
       if (names.contains(name)) list.add(name);

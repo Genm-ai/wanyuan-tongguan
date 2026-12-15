@@ -59,6 +59,31 @@ void main() {
     );
   });
 
+  test('Hope 插件条目可装、不误判 idj、按内容分类归区', () {
+    MarketPluginEntry entry(String category) =>
+        MarketPluginEntry.fromJson({
+          'pluginId': 'com.fanren.plugin.hope.jable',
+          'name': '🔞Jable（Hope）',
+          'version': '1.2.12',
+          'url': 'packages/hope/jable.zip',
+          'format': 'hope',
+          'sha256': '',
+          'size': 13023,
+          'stations': 1,
+          'category': category,
+          'updatedAt': '2026-12-15',
+        })!;
+    final film = entry('影视');
+    expect(film.isHope, isTrue);
+    expect(film.isIdj, isFalse);
+    expect(film.isFxp, isFalse);
+    expect(film.installable, isTrue);
+    expect(film.hopeId, 'jable');
+    expect(film.zone, '影视');
+    expect(entry('小说').zone, '小说');
+    expect(entry('直播').zone, '直播');
+  });
+
   test('镜像回旧索引判旧不倒退，空日期不误判', () {
     expect(marketIndexIsStale('2026-12-14', '2026-12-15'), isTrue);
     expect(marketIndexIsStale('2026-12-15', '2026-12-15'), isFalse);

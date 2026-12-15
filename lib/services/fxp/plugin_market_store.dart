@@ -17,6 +17,7 @@ import '../app_update.dart';
 import '../builtin_core_mode.dart';
 import '../builtin_site_modules.dart';
 import '../enc_plugin_store.dart';
+import '../hope_plugin.dart';
 import '../idj_plugin_store.dart';
 import '../jar_bridge.dart';
 import '../live_sources.dart';
@@ -145,8 +146,18 @@ class MarketPluginEntry {
           url.endsWith('.sitemod.zip') ||
           fxpKindOfPluginId(pluginId) == 'sitemod');
 
+  /// Hope 插件包（2026-12-15 用户令 133 个 Hope 插件通过
+  /// 插件市场安装）：原样 zip（manifest.json + main.js），
+  /// format='hope'、pluginId 形态段 hope，装进 Hope 仓库
+  /// 由 QuickJS 桥原样运行，登记成站口径与本地导入一致。
+  bool get isHope =>
+      format == 'hope' || fxpKindOfPluginId(pluginId) == 'hope';
+
+  /// Hope 包的站 id（pluginId 尾段 = manifest id）。
+  String get hopeId => pluginId.split('.').last;
+
   /// 文本插件包（`.idjplugin`）。
-  bool get isIdj => !isFxp && !isSiteModule && !isEnc;
+  bool get isIdj => !isFxp && !isSiteModule && !isEnc && !isHope;
 
   /// enc 插件包（`.webox.enc`，2026-12-09 用户令新增 enc 区）。
   bool get isEnc =>
@@ -181,6 +192,7 @@ class MarketPluginEntry {
     if (isRemovedCategory) return false;
     if (isSiteModule) return true;
     if (isEnc) return true;
+    if (isHope) return true;
     if (isIdj) return true;
     return switch (fxpKind) {
       'py' => const {'影视', '听书', '短剧', '小说', '漫画'}.contains(category),
@@ -639,6 +651,11 @@ class PluginMarketStore {
       }
     }
 
+    if (entry.isHope) {
+      onProgress?.call(0.65, '正在安装 Hope 插件…');
+      return _installHopeBytes(bytes, entry);
+    }
+
     if (entry.isIdj) {
       onProgress?.call(0.65, '正在安装插件…');
       return _installIdjBytes(bytes, entry);
@@ -835,6 +852,37 @@ class PluginMarketStore {
           : '已装好影视站点合集（站点库）',
       addedSites: added,
     );
+  }
+
+  /// Hope 插件包（zip）：交 Hope 仓库装（试加载后落盘），
+  /// 对账登记成站，装完在对应区切站里能选、能播。
+  Future<MarketInstallOutcome> _installHopeBytes(
+    List<int> bytes,
+    MarketPluginEntry entry,
+  ) async {
+    try {
+      final registry = SourceRegistry.instance;
+      await registry.load();
+      final result = await registry.hopeStore.installBytes(bytes);
+      await registry.syncHopePluginSites();
+      final installed = await installedVersions();
+      installed[entry.pluginId] = entry.version;
+      await _writeInstalled(installed);
+      final names = result.installed.map((m) => m.name).join('、');
+      return MarketInstallOutcome(
+        ok: true,
+        message: '已安装 Hope 插件「$names」'
+            '${result.skipped > 0 ? '（${result.skipped} 个试加载失败已跳过）' : ''}',
+        addedSites: result.installed.length,
+      );
+    } catch (error) {
+      return MarketInstallOutcome(
+        ok: false,
+        message: error is HopePluginFailure
+            ? error.message
+            : 'Hope 插件安装失败',
+      );
+    }
   }
 
   /// 文本插件包（.idjplugin）：交 idj 仓库装，装完进插件区。
@@ -1159,6 +1207,15 @@ class PluginMarketStore {
     }
     final registry = SourceRegistry.instance;
     await registry.load();
+    // Hope 包卸载：摘 Hope 仓库落盘 + 对账摘站行。
+    if (entry.isHope) {
+      await registry.hopeStore.uninstall(entry.hopeId);
+      await registry.syncHopePluginSites();
+      final installed = await installedVersions();
+      installed.remove(entry.pluginId);
+      await _writeInstalled(installed);
+      return MarketInstallOutcome(ok: true, message: '已卸载「${entry.name}」');
+    }
     // 合集/核心包卸载真消失：按账删市场装的模块（随包内置
     // 模块不删文件，只关核心模式回空壳）、摘站点库文件、
     // 关影视解锁，站表当场对账。已装其它市场包不动。
