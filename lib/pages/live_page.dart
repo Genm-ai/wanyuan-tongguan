@@ -15,8 +15,10 @@ import '../services/site_library.dart';
 import '../services/live_subscriptions.dart';
 import '../services/live_store.dart';
 import '../services/native_player.dart';
+import '../services/player_preferences.dart';
 import '../services/whos_live_bridge.dart';
 import '../source_picker_sheet.dart';
+import '../widgets/live_video_surface.dart';
 import '../widgets/series_detail/moyi_detail_theme.dart';
 import 'live_player_page.dart';
 import 'live_status_panel.dart';
@@ -27,11 +29,15 @@ import '../widgets/xp/xp_window_kit.dart';
 
 /// 直播页：对齐魔蚁定版 live_screen.dart 的结构与做法。
 ///
-/// 布局：上半内嵌播放器（16:9 定比，叠顶栏频道名/分辨率/ⓘ）/
+/// 布局：上半内嵌播放器（横屏流 16:9、竖屏流舞台加高放大画面，
+/// 叠点播同款触控层：顶栏频道名/收藏/睡眠/旋转/全屏，中部
+/// 上一频道/播放暂停/下一频道，底栏倍速/线路/静音/铺满/刷新/
+/// 全屏；点画面显隐触控层、双击播放暂停、上下滑切频道，
+/// 3 秒无操作自动隐藏，暂停时常显）/
 /// 下半面板：80 高瘦信息行（左预览槽 + 正在/即将两行 + 56 宽
 /// 切源钮）+ 分组/频道/线路三列同滚胶囊网格；导入「+」悬浮在
-/// 线路列最后一条线路下方右侧（独立层，列表滚动不动它）；点视频
-/// 画面进全屏、双击重试。换源不走横向 chips，走信息行切源钮
+/// 线路列最后一条线路下方右侧（独立层，列表滚动不动它）。
+/// 换源不走横向 chips，走信息行切源钮
 /// 弹出的分组选择框（平台源 / 导入源）。
 /// 内嵌播放与全屏播放各用一个 NativePlayer：进全屏前先暂停内嵌，
 /// 回来再续播，避免两个播放器同时出声。
@@ -159,6 +165,18 @@ class _LivePageState extends State<LivePage> {
   /// 内嵌播放当前线路（频道 urls 的下标）：三列网格的线路列
   /// 点按切换；切频道时回 0。进全屏时经 startRoute 传给全屏页。
   int _route = 0;
+
+  /// 触控层（点播同款）：点画面显隐、3 秒无操作自动隐藏；
+  /// 暂停时常显（中央播放钮不能藏，用户 2026-12-15 令直播
+  /// 加上点播那套触控按钮）。
+  bool _controlsVisible = true;
+  Timer? _controlsHideTimer;
+  bool _playing = false;
+
+  /// 倍速/静音/铺满：切频道新建播放器时带过去，不重置。
+  double _rate = 1;
+  bool _muted = false;
+  bool _fillScreen = false;
 
   /// 当前源的节目单（源带 epg 地址时才拉）：拉到后信息行改用
   /// 真节目名（now/next），拉不到/对不上台回落频道标题口径。
@@ -288,8 +306,8 @@ class _LivePageState extends State<LivePage> {
     await LiveSources.ensureBuiltinLoaded(force: true);
     if (!mounted || _loading) return;
     if (_channels.isNotEmpty && _error == null) return;
-    final fallback = _source.id == LiveSources.defaultSource.id ||
-        _source.id == 'bilibili';
+    final fallback =
+        _source.id == LiveSources.defaultSource.id || _source.id == 'bilibili';
     final sameId = LiveSources.byId(_source.id);
     if (sameId != null && !identical(sameId, _source)) {
       unawaited(_loadSource(sameId, autoFallback: fallback));
@@ -320,6 +338,7 @@ class _LivePageState extends State<LivePage> {
       _sleepTimer.pausePlayback = null;
     }
     _epgTick?.cancel();
+    _controlsHideTimer?.cancel();
     _teardownPlayer();
     super.dispose();
   }
@@ -869,10 +888,9 @@ class _LivePageState extends State<LivePage> {
     // 有人快有人慢（2026-12-13 定根）。已齐时 3 秒足够。
     // 内置 26 源直读随包资产，不再等站点库装载；站点库只补
     // 额外行，最多等 3 秒。
-    await LiveSources.ensureBuiltinLoaded(force: true).timeout(
-      const Duration(seconds: 30),
-      onTimeout: () {},
-    );
+    await LiveSources.ensureBuiltinLoaded(
+      force: true,
+    ).timeout(const Duration(seconds: 30), onTimeout: () {});
     await SiteLibraryService.instance.ensureLoadedForRead().timeout(
       const Duration(seconds: 3),
       onTimeout: () {},
@@ -1157,6 +1175,7 @@ class _LivePageState extends State<LivePage> {
       _index = target;
       _route = effectiveRoute.clamp(0, channel.urls.length - 1);
       _initVideo = true;
+      _playing = false;
       _playerError = null;
       _playerErrorDrm = false;
     });
@@ -1209,8 +1228,14 @@ class _LivePageState extends State<LivePage> {
       }
       if (player.lastError case final Object error) throw error;
       await player.play();
+      // 切频道/切线路新建的播放器带上当前倍速与静音。
+      if (_rate != 1) await player.setRate(_rate);
+      if (_muted) await player.setVolume(0);
       if (!_isCurrentPlayer(generation, player)) return;
-      if (mounted) setState(() {});
+      if (mounted) {
+        setState(() => _playing = true);
+        _scheduleControlsHide();
+      }
     } catch (error) {
       if (!_isCurrentPlayer(generation, player)) return;
       _disarmBufferWatchdog();
@@ -1235,6 +1260,22 @@ class _LivePageState extends State<LivePage> {
         if (_isCurrentPlayer(generation, player) && mounted) {
           _disarmBufferWatchdog();
           setState(() => _initVideo = false);
+        }
+      }),
+      // 用播放意图（playWhenReady）不用实际出画状态：缓冲中
+      // 意图仍是播放，暂停钮/触控层常显口径都按意图走。
+      player.playWhenReadyStream.listen((playing) {
+        if (_isCurrentPlayer(generation, player) && mounted) {
+          setState(() => _playing = playing);
+          // 暂停时触控层常显，恢复播放后重新计隐藏时。
+          if (playing) {
+            _scheduleControlsHide();
+          } else {
+            _controlsHideTimer?.cancel();
+            if (!_controlsVisible) {
+              setState(() => _controlsVisible = true);
+            }
+          }
         }
       }),
       player.bufferingStream.listen((_) {
@@ -1275,8 +1316,161 @@ class _LivePageState extends State<LivePage> {
   }
 
   Future<void> _showSleepTimer() async {
+    _controlsHideTimer?.cancel();
     await showLiveSleepTimerDialog(context);
-    if (mounted) setState(() {});
+    if (mounted) {
+      setState(() {});
+      _scheduleControlsHide();
+    }
+  }
+
+  /// 触控层显隐与自动隐藏（与点播铬层同口径 3 秒）：
+  /// 暂停/报错时不隐藏，中央播放钮与重试入口常显。
+  void _scheduleControlsHide() {
+    _controlsHideTimer?.cancel();
+    if (!_playing || _playerError != null) return;
+    _controlsHideTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted && _playing) {
+        setState(() => _controlsVisible = false);
+      }
+    });
+  }
+
+  void _toggleControls() {
+    setState(() => _controlsVisible = !_controlsVisible);
+    if (_controlsVisible) _scheduleControlsHide();
+  }
+
+  void _showControls() {
+    if (!_controlsVisible) setState(() => _controlsVisible = true);
+    _scheduleControlsHide();
+  }
+
+  Future<void> _togglePlay() async {
+    final player = _player;
+    if (player == null || _channels.isEmpty) return;
+    _sleepTimer.clearSleepPaused();
+    // 先翻意图态再下发：原生状态事件回来前按钮图标与
+    // 触控层常显口径就已对齐，不等事件。
+    setState(() => _playing = !_playing);
+    if (!_playing) {
+      await player.pause();
+    } else {
+      await player.play();
+    }
+    _showControls();
+  }
+
+  void _stepChannel(int delta) {
+    if (_channels.length < 2) return;
+    final next = (_index + delta) % _channels.length;
+    _selectChannel(next < 0 ? next + _channels.length : next);
+    _showControls();
+  }
+
+  void _toggleMuted() {
+    setState(() => _muted = !_muted);
+    unawaited(_player?.setVolume(_muted ? 0 : 1));
+    _showControls();
+  }
+
+  void _toggleFill() {
+    setState(() => _fillScreen = !_fillScreen);
+    _showControls();
+  }
+
+  /// 倍速选择：档位与点播/全屏页同一份倍率表，选中即调宿主
+  /// setRate（直播变速会漂移回直播点，是直播固有边界）。
+  Future<void> _showSpeedPicker() async {
+    _controlsHideTimer?.cancel();
+    final picked = await showModalBottomSheet<double>(
+      context: context,
+      backgroundColor: const Color(0xFF1B1B1F),
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 16, 16, 8),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  '倍速',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+            for (final rate in PlayerPreferences.playbackRates)
+              ListTile(
+                key: ValueKey('live-inline-rate-$rate'),
+                title: Text(
+                  '${rate == rate.roundToDouble() ? rate.toInt() : rate}x',
+                  style: const TextStyle(color: Colors.white),
+                ),
+                trailing: rate == _rate
+                    ? const Icon(Icons.check, color: Colors.white)
+                    : null,
+                onTap: () => Navigator.of(sheetContext).pop(rate),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (picked != null) {
+      setState(() => _rate = picked);
+      await _player?.setRate(picked);
+    }
+    _showControls();
+  }
+
+  /// 线路选择：多线路弹线路表，单线路如实提示（与全屏页同口径）。
+  Future<void> _selectRouteFromControls() async {
+    final channel = _channel;
+    if (channel == null) return;
+    if (channel.urls.length < 2) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('当前频道只有一条线路'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      _showControls();
+      return;
+    }
+    _controlsHideTimer?.cancel();
+    final picked = await showModalBottomSheet<int>(
+      context: context,
+      showDragHandle: true,
+      backgroundColor: moyiSheetFillNow,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var index = 0; index < channel.urls.length; index++)
+              ListTile(
+                dense: true,
+                leading: Icon(Icons.route_rounded, color: moyiMutedOnDark),
+                title: Text(
+                  '线路 ${index + 1}',
+                  style: const TextStyle(color: Colors.white),
+                ),
+                trailing: index == _route
+                    ? const Icon(Icons.check, color: Colors.white)
+                    : null,
+                onTap: () => Navigator.pop(sheetContext, index),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (picked != null) _selectRoute(picked);
+    _showControls();
   }
 
   @override
@@ -1294,7 +1488,17 @@ class _LivePageState extends State<LivePage> {
           bottom: false,
           child: Column(
             children: [
-              AspectRatio(aspectRatio: 16 / 9, child: _videoArea()),
+              // 舞台比例跟画面走：竖屏流加高舞台放大画面
+              //（旧口径恒 16:9，竖屏流只占中间一小条，
+              // 用户 2026-12-15 截图「直播是这么点大」）。
+              AspectRatio(
+                aspectRatio: liveStageAspectRatio(
+                  (_player != null && _player!.videoWidth > 0)
+                      ? _player!.displayAspectRatio
+                      : 0,
+                ),
+                child: _videoArea(),
+              ),
               Expanded(child: _panel()),
             ],
           ),
@@ -1320,49 +1524,42 @@ class _LivePageState extends State<LivePage> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          Stack(
-            fit: StackFit.expand,
-            children: [
-              // 画面按原始比例显示：StackFit.expand 会把 Texture 强行拉满
-              // 整个区域（竖版流塞进横向盒子就被压扁，issue #11 同款）。
-              // 用 Center + AspectRatio（已计入旋转修正的显示宽高比）
-              // 包住，画面保持比例、多余处留黑边，不拉伸、不压扁。
-              if (texture != null)
-                Center(
-                  child: AspectRatio(
-                    aspectRatio: player!.displayAspectRatio,
-                    child: RotatedBox(
-                      quarterTurns: player.videoRotationCorrection ~/ 90,
-                      child: Texture(
-                        key: const ValueKey('live-inline-texture'),
-                        textureId: texture,
-                      ),
-                    ),
-                  ),
-                ),
-              if (_playerError == null &&
-                  !_loading &&
-                  channel == null &&
-                  _channels.isEmpty)
-                const Center(
-                  child: Text(
-                    '选择频道开始播放',
-                    style: TextStyle(color: Color(0xFF8B8F99), fontSize: 12),
-                  ),
-                ),
-            ],
-          ),
-          // 点画面进全屏、双击重试：这层手势盖在视频上、控制条之下，
-          // 所以暂停/全屏/收藏按钮先响应，不会被抢点击；报错时不盖，
-          // 报错卡片自己的重试按钮先响应。
+          // 画面层：完整显示保比例留黑边，铺满档等比放大裁剪
+          //（LiveVideoSurface 与全屏页共用，永不拉伸压扁）。
+          if (texture != null)
+            LiveVideoSurface(
+              player: player!,
+              textureKey: const ValueKey('live-inline-texture'),
+              fill: _fillScreen,
+            ),
+          if (_playerError == null &&
+              !_loading &&
+              channel == null &&
+              _channels.isEmpty)
+            const Center(
+              child: Text(
+                '选择频道开始播放',
+                style: TextStyle(color: Color(0xFF8B8F99), fontSize: 12),
+              ),
+            ),
+          // 触控手势层盖在视频上、按钮之下：点画面显隐触控层
+          //（点播同款，旧口径点画面直接进全屏、画面上一个按钮
+          // 都没有，用户 2026-12-15 令加上触控按钮）、双击
+          // 播放/暂停、上下滑切频道；报错时不盖，报错卡自己的
+          // 重试按钮先响应。
           if (_playerError == null)
             Positioned.fill(
               child: GestureDetector(
+                key: const ValueKey('live-stage-gesture'),
                 behavior: HitTestBehavior.opaque,
-                onTap: _openFullscreen,
-                onDoubleTap: () {
-                  if (_channels.isNotEmpty) {
-                    unawaited(_loadInline(_index));
+                onTap: _toggleControls,
+                onDoubleTap: () => unawaited(_togglePlay()),
+                onVerticalDragEnd: (details) {
+                  final velocity = details.primaryVelocity ?? 0;
+                  if (velocity < -200) {
+                    _stepChannel(1);
+                  } else if (velocity > 200) {
+                    _stepChannel(-1);
                   }
                 },
                 child: const SizedBox.expand(),
@@ -1404,7 +1601,12 @@ class _LivePageState extends State<LivePage> {
                 child: CircularProgressIndicator(strokeWidth: 3),
               ),
             ),
-          if (channel != null && _playerError == null)
+          // 触控层：顶栏 + 中央三钮 + 底栏（照点播详情页截图
+          // 那套排：顶右旋转/全屏，底左倍速、线路，底右全屏）。
+          // 隐藏时只留底部频道名小字（_nowPlaying）。
+          if (channel != null && _playerError == null && _controlsVisible)
+            _touchControls(channel)
+          else if (channel != null && _playerError == null)
             Align(
               alignment: Alignment.bottomCenter,
               child: _nowPlaying(channel),
@@ -1414,8 +1616,230 @@ class _LivePageState extends State<LivePage> {
     );
   }
 
-  Widget _nowPlaying(LiveChannel channel) {
+  /// 直播触控层：每个钮都接真功能（倍速真变速、静音真调
+  /// 音量、铺满真裁剪、线路真切线），不摆假钮；点播的字幕/
+  /// 选集在直播没有对应物，不硬凑。
+  Widget _touchControls(LiveChannel channel) {
     final favourite = _store.isFavourite(channel.key);
+    return Stack(
+      key: const ValueKey('live-touch-controls'),
+      fit: StackFit.expand,
+      children: [
+        // 顶栏：频道号+名，右收藏/睡眠/旋转/全屏。
+        Align(
+          alignment: Alignment.topCenter,
+          child: DecoratedBox(
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Color(0xB3000000), Color(0x00000000)],
+              ),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 4, 18),
+              child: Row(
+                children: [
+                  Text(
+                    _numberFor(_index, channel),
+                    style: const TextStyle(
+                      color: Color(0xB3FFFFFF),
+                      fontSize: 12,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      channel.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  _controlIcon(
+                    key: const ValueKey('live-control-favourite'),
+                    icon: favourite
+                        ? Icons.star_rounded
+                        : Icons.star_border_rounded,
+                    color: favourite ? moyiGold : Colors.white,
+                    tooltip: favourite ? '取消收藏' : '收藏频道',
+                    onPressed: () {
+                      unawaited(_store.toggleFavourite(channel));
+                      _showControls();
+                    },
+                  ),
+                  _controlIcon(
+                    key: const ValueKey('live-sleep-timer'),
+                    icon: Icons.bedtime_outlined,
+                    tooltip: _sleepTimer.active
+                        ? '睡眠定时 · ${_sleepTimer.label}'
+                        : '睡眠定时',
+                    onPressed: () => unawaited(_showSleepTimer()),
+                  ),
+                  _controlIcon(
+                    key: const ValueKey('live-control-rotate'),
+                    icon: Icons.screen_rotation_alt_rounded,
+                    tooltip: '旋转与全屏',
+                    onPressed: () => unawaited(_openFullscreen()),
+                  ),
+                  _controlIcon(
+                    key: const ValueKey('live-control-fullscreen-top'),
+                    icon: Icons.fullscreen_rounded,
+                    tooltip: '全屏',
+                    onPressed: () => unawaited(_openFullscreen()),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        // 中央三钮：上一频道 / 播放暂停 / 下一频道。
+        Center(
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _controlIcon(
+                key: const ValueKey('live-control-prev'),
+                icon: Icons.skip_previous_rounded,
+                size: 34,
+                tooltip: '上一频道',
+                onPressed: _channels.length > 1 ? () => _stepChannel(-1) : null,
+              ),
+              const SizedBox(width: 28),
+              DecoratedBox(
+                decoration: const BoxDecoration(
+                  color: Color(0x66000000),
+                  shape: BoxShape.circle,
+                ),
+                child: _controlIcon(
+                  key: const ValueKey('live-control-play'),
+                  icon: _playing
+                      ? Icons.pause_rounded
+                      : Icons.play_arrow_rounded,
+                  size: 44,
+                  tooltip: _playing ? '暂停播放' : '开始播放',
+                  onPressed: () => unawaited(_togglePlay()),
+                ),
+              ),
+              const SizedBox(width: 28),
+              _controlIcon(
+                key: const ValueKey('live-control-next'),
+                icon: Icons.skip_next_rounded,
+                size: 34,
+                tooltip: '下一频道',
+                onPressed: _channels.length > 1 ? () => _stepChannel(1) : null,
+              ),
+            ],
+          ),
+        ),
+        // 底栏：倍速 / 线路 / 静音 / 铺满 / 刷新 / 全屏。
+        Align(
+          alignment: Alignment.bottomCenter,
+          child: DecoratedBox(
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.bottomCenter,
+                end: Alignment.topCenter,
+                colors: [Color(0xB3000000), Color(0x00000000)],
+              ),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(8, 18, 4, 2),
+              child: Row(
+                children: [
+                  TextButton(
+                    key: const ValueKey('live-control-rate'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: const Size(0, 40),
+                    ),
+                    onPressed: () => unawaited(_showSpeedPicker()),
+                    child: Text(
+                      '${_rate == _rate.roundToDouble() ? _rate.toStringAsFixed(1) : _rate}x',
+                      style: const TextStyle(fontSize: 14),
+                    ),
+                  ),
+                  TextButton(
+                    key: const ValueKey('live-control-route'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: const Size(0, 40),
+                    ),
+                    onPressed: () => unawaited(_selectRouteFromControls()),
+                    child: Text(
+                      channel.urls.length > 1
+                          ? '线路 ${_route + 1}/${channel.urls.length}'
+                          : '线路',
+                      style: const TextStyle(fontSize: 14),
+                    ),
+                  ),
+                  const Spacer(),
+                  _controlIcon(
+                    key: const ValueKey('live-control-mute'),
+                    icon: _muted
+                        ? Icons.volume_off_rounded
+                        : Icons.volume_up_rounded,
+                    tooltip: _muted ? '取消静音' : '静音',
+                    onPressed: _toggleMuted,
+                  ),
+                  _controlIcon(
+                    key: const ValueKey('live-control-fill'),
+                    icon: _fillScreen
+                        ? Icons.fit_screen_rounded
+                        : Icons.aspect_ratio_rounded,
+                    tooltip: _fillScreen ? '完整显示' : '铺满画面',
+                    onPressed: _toggleFill,
+                  ),
+                  _controlIcon(
+                    key: const ValueKey('live-control-refresh'),
+                    icon: Icons.refresh_rounded,
+                    tooltip: '重新连接',
+                    onPressed: () {
+                      unawaited(_loadInline(_index));
+                      _showControls();
+                    },
+                  ),
+                  _controlIcon(
+                    key: const ValueKey('live-control-fullscreen'),
+                    icon: Icons.fullscreen_rounded,
+                    tooltip: '全屏',
+                    onPressed: () => unawaited(_openFullscreen()),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _controlIcon({
+    required Key key,
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback? onPressed,
+    double size = 24,
+    Color color = Colors.white,
+  }) {
+    return IconButton(
+      key: key,
+      visualDensity: VisualDensity.compact,
+      tooltip: tooltip,
+      onPressed: onPressed,
+      icon: Icon(icon, size: size, color: color),
+    );
+  }
+
+  /// 触控层隐藏时的底部频道名小字（按钮都在触控层里）。
+  Widget _nowPlaying(LiveChannel channel) {
     return DecoratedBox(
       decoration: const BoxDecoration(
         gradient: LinearGradient(
@@ -1469,52 +1893,6 @@ class _LivePageState extends State<LivePage> {
                 '线路 ${channel.urls.length}',
                 style: const TextStyle(color: Color(0xB3FFFFFF), fontSize: 12),
               ),
-            // 画面下沿三钮（睡眠定时 / 全屏与旋转 / 收藏）按用户
-            // 2026-11-27 令先隐藏：只在渲染层不画，三钮与各自回调
-            // 代码全保留，恢复时把 visible 改回 true 即可。
-            Visibility(
-              visible: false,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  IconButton(
-                    key: const ValueKey('live-sleep-timer'),
-                    visualDensity: VisualDensity.compact,
-                    tooltip: _sleepTimer.active
-                        ? '睡眠定时 · ${_sleepTimer.label}'
-                        : '睡眠定时',
-                    onPressed: _showSleepTimer,
-                    icon: const Icon(
-                      Icons.bedtime_outlined,
-                      size: 20,
-                      color: Colors.white,
-                    ),
-                  ),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    tooltip: '全屏与旋转',
-                    onPressed: _openFullscreen,
-                    icon: const Icon(
-                      Icons.screen_rotation_alt_rounded,
-                      size: 20,
-                      color: Colors.white,
-                    ),
-                  ),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    tooltip: favourite ? '取消收藏' : '收藏频道',
-                    onPressed: () => unawaited(_store.toggleFavourite(channel)),
-                    icon: Icon(
-                      favourite
-                          ? Icons.star_rounded
-                          : Icons.star_border_rounded,
-                      size: 20,
-                      color: favourite ? moyiGold : Colors.white,
-                    ),
-                  ),
-                ],
-              ),
-            ),
           ],
         ),
       ),

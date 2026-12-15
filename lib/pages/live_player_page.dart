@@ -13,6 +13,7 @@ import '../services/live_speed_tracker.dart';
 import '../services/native_player.dart';
 import '../services/player_preferences.dart';
 import '../services/player_system_ui.dart';
+import '../widgets/live_video_surface.dart';
 import '../widgets/series_detail/moyi_detail_theme.dart';
 import 'live_status_panel.dart';
 
@@ -65,6 +66,11 @@ class _LivePlayerPageState extends State<LivePlayerPage> {
 
   /// 当前倍速（照录屏改造批：原「1x」是只弹提示的假钮，改真变速）。
   double _rate = 1;
+
+  /// 静音/铺满（与内嵌页触控层同口径，用户 2026-12-15 令
+  /// 直播加上点播那套触控按钮）：切频道带过去，不重置。
+  bool _muted = false;
+  bool _fillScreen = false;
 
   /// 当前报错是不是 DRM 明示：是的话报错卡不给「重新连接」。
   bool _errorIsDrm = false;
@@ -193,8 +199,9 @@ class _LivePlayerPageState extends State<LivePlayerPage> {
       if (player.lastError case final Object error) throw error;
       if (!_isCurrentLoad(generation, player)) return;
       await player.play();
-      // 切频道/切线路新建的播放器带上当前倍速（1x 时不调）。
+      // 切频道/切线路新建的播放器带上当前倍速（1x 时不调）与静音。
       if (_rate != 1) await player.setRate(_rate);
+      if (_muted) await player.setVolume(0);
       if (!_isCurrentLoad(generation, player)) return;
       if (mounted) setState(() {});
     } catch (error) {
@@ -361,6 +368,17 @@ class _LivePlayerPageState extends State<LivePlayerPage> {
     } else {
       await player.play();
     }
+  }
+
+  void _toggleMuted() {
+    setState(() => _muted = !_muted);
+    unawaited(_player?.setVolume(_muted ? 0 : 1));
+    _showControls();
+  }
+
+  void _toggleFill() {
+    setState(() => _fillScreen = !_fillScreen);
+    _showControls();
   }
 
   Future<void> _showSleepTimer() async {
@@ -682,6 +700,15 @@ class _LivePlayerPageState extends State<LivePlayerPage> {
               onPressed: _toggleRotate,
               tooltip: '旋转与全屏',
             ),
+            IconButton(
+              key: const ValueKey('live-player-fullscreen-exit'),
+              icon: const Icon(
+                Icons.fullscreen_exit_rounded,
+                color: Colors.white,
+              ),
+              onPressed: _exit,
+              tooltip: '退出全屏',
+            ),
           ],
         ),
       ),
@@ -759,6 +786,26 @@ class _LivePlayerPageState extends State<LivePlayerPage> {
                 ),
               ),
               IconButton(
+                key: const ValueKey('live-player-mute'),
+                icon: Icon(
+                  _muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+                  color: Colors.white,
+                ),
+                onPressed: _toggleMuted,
+                tooltip: _muted ? '取消静音' : '静音',
+              ),
+              IconButton(
+                key: const ValueKey('live-player-fill'),
+                icon: Icon(
+                  _fillScreen
+                      ? Icons.fit_screen_rounded
+                      : Icons.aspect_ratio_rounded,
+                  color: Colors.white,
+                ),
+                onPressed: _toggleFill,
+                tooltip: _fillScreen ? '完整显示' : '铺满画面',
+              ),
+              IconButton(
                 icon: const Icon(Icons.grid_view_rounded, color: Colors.white),
                 onPressed: _openChannelSheet,
                 tooltip: '选集',
@@ -785,22 +832,13 @@ class _LivePlayerPageState extends State<LivePlayerPage> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          // 画面按原始比例显示：StackFit.expand 会把 Texture 强行拉满
-          // 整个区域导致压扁（与直播列表页内嵌区同款）。用 Center +
-          // AspectRatio（已计入旋转修正的显示宽高比）包住，多余处留
-          // 黑边，不拉伸、不压扁。
+          // 画面层与内嵌页共用：完整显示保比例留黑边，铺满档
+          // 等比放大裁剪，永不拉伸压扁。
           if (texture != null)
-            Center(
-              child: AspectRatio(
-                aspectRatio: player!.displayAspectRatio,
-                child: RotatedBox(
-                  quarterTurns: player.videoRotationCorrection ~/ 90,
-                  child: Texture(
-                    key: const ValueKey('live-player-texture'),
-                    textureId: texture,
-                  ),
-                ),
-              ),
+            LiveVideoSurface(
+              player: player!,
+              textureKey: const ValueKey('live-player-texture'),
+              fill: _fillScreen,
             ),
           if (_error == null && (waiting || player.buffering))
             const Center(
