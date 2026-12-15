@@ -142,6 +142,23 @@ static JSValue js_request_impl(JSContext *ctx, int argc, JSValueConst *argv, con
     JS_SetPropertyStr(ctx, req, "method", method_val);
     JS_SetPropertyStr(ctx, req, "headers", headers_val);
     JS_SetPropertyStr(ctx, req, "body", body_val);
+    /* Hope 插件信封字段透传（2026-12-15）：host.fetch 要状态码/
+       响应头/二进制/超时/体积上限，老 request 只回正文不够。
+       字段在场才抄，老规则的请求形状一个字节不变。 */
+    if (JS_IsObject(argv[0])) {
+        static const char *hope_fields[] = {
+            "__hopeEnvelope", "timeoutMs", "limit", "binary",
+            "followRedirects", "bodyBase64",
+        };
+        for (size_t i = 0; i < sizeof(hope_fields) / sizeof(hope_fields[0]); i++) {
+            JSValue v = JS_GetPropertyStr(ctx, argv[0], hope_fields[i]);
+            if (!JS_IsUndefined(v)) {
+                JS_SetPropertyStr(ctx, req, hope_fields[i], v);
+            } else {
+                JS_FreeValue(ctx, v);
+            }
+        }
+    }
     char *arg = stringify_value(ctx, req);
     JS_FreeValue(ctx, req);
     if (!arg) return JS_EXCEPTION;

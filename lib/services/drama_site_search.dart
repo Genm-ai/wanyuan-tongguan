@@ -235,6 +235,7 @@ List<GlobalSearchTarget> globalSearchTargets({
         entry.kind != SourceKind.xbpqImport &&
         entry.kind != SourceKind.legadoImport &&
         entry.kind != SourceKind.wasmPlugin &&
+        entry.kind != SourceKind.hopePlugin &&
         entry.kind != SourceKind.idjPlugin) {
       continue;
     }

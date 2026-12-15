@@ -530,6 +530,9 @@ class SourceDetectService {
       case SourceKind.wasmPlugin:
         passed = (entry.extra['pluginId'] ?? '').toString().isNotEmpty;
         detail = passed ? '结构已验 · WASM 插件指针' : '缺少插件指针';
+      case SourceKind.hopePlugin:
+        passed = (entry.extra['pluginId'] ?? '').toString().isNotEmpty;
+        detail = passed ? '结构已验 · Hope 插件指针' : '缺少插件指针';
       case SourceKind.builtinDrama:
         passed = true;
         detail = '结构已验 · 内置实现';

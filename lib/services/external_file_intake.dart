@@ -6,6 +6,7 @@ import '../actress/actress_db_import.dart';
 import '../actress/actress_db_source.dart';
 import '../actress/import_job_service.dart';
 import 'enc_plugin_store.dart';
+import 'hope_plugin.dart';
 import 'idj_plugin_store.dart';
 import 'local_file_import.dart';
 import 'site_library.dart';
@@ -40,6 +41,10 @@ enum ExternalIntakeRoute {
 
   /// .webox.enc 插件包：走 enc 插件店安装登记。
   encPlugin,
+
+  /// Hope 插件包（单站 zip / 133 合包 zip）：走 Hope 插件仓
+  /// 安装登记（2026-12-15 用户令直接运行 Hope 插件）。
+  hopePlugin,
 
   /// 数据库文件：走统一导入认库分发链。
   library,
@@ -173,11 +178,16 @@ class ExternalFileIntakeService {
       );
     }
     final head = bytes.length > 512 ? bytes.sublist(0, 512) : bytes;
-    final route = routeExternalIntakeFile(name, head: head);
+    // Hope 包按内容认（zip 里 manifest.json+main.js 或合包套
+    // zip），扩展名随便改也能进对路；认不出才走原分流。
+    final route = looksLikeHopeBundle(bytes)
+        ? ExternalIntakeRoute.hopePlugin
+        : routeExternalIntakeFile(name, head: head);
     return switch (route) {
       ExternalIntakeRoute.text => await _importText(name, bytes),
       ExternalIntakeRoute.idjPlugin => await _importIdjPlugin(name, bytes),
       ExternalIntakeRoute.encPlugin => await _importEncPlugin(name, bytes),
+      ExternalIntakeRoute.hopePlugin => await _importHopePlugin(name, bytes),
       ExternalIntakeRoute.library => await _importLibrary(name, path),
       ExternalIntakeRoute.localJar => ExternalIntakeResult(
         fileName: name,
@@ -229,6 +239,36 @@ class ExternalFileIntakeService {
         fileName: name,
         ok: false,
         message: idjPluginUserErrorText(e, '安装失败，请稍后重试'),
+      );
+    }
+  }
+
+  Future<ExternalIntakeResult> _importHopePlugin(
+    String name,
+    List<int> bytes,
+  ) async {
+    try {
+      final result = await SourceRegistry.instance.hopeStore.installBytes(
+        bytes,
+      );
+      final names = result.installed.map((m) => m.name).join('、');
+      return ExternalIntakeResult(
+        fileName: name,
+        ok: true,
+        message:
+            '已安装 ${result.installed.length} 个 Hope 插件站'
+            '${result.skipped > 0 ? '（${result.skipped} 个试加载失败已跳过）' : ''}'
+            '：$names',
+        siteIds: [
+          for (final manifest in result.installed)
+            'hope_plugin:${manifest.id}',
+        ],
+      );
+    } catch (e) {
+      return ExternalIntakeResult(
+        fileName: name,
+        ok: false,
+        message: e is HopePluginFailure ? e.message : 'Hope 插件安装失败',
       );
     }
   }

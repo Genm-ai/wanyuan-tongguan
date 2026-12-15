@@ -159,6 +159,7 @@ bool readingZoneAcceptsEntry(ReadingZone zone, SourceEntry entry) {
       // WASM/idj 插件书源登记成 novel 行（12.93 融合），白名单
       // 漏了它们就进不了小说区名单（2026-12-15 全区检查）。
       entry.kind == SourceKind.wasmPlugin ||
+      entry.kind == SourceKind.hopePlugin ||
       entry.kind == SourceKind.idjPlugin ||
       entry.extra['remoteConfigId'] != null;
 }

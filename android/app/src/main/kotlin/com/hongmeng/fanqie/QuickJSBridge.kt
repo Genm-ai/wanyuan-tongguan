@@ -338,10 +338,157 @@ class QuickJSBridge {
                 head.contains("Unauthorized")
         }
 
+        /// Hope 插件 host.fetch 信封（2026-12-15）：回 JSON
+        /// {ok,status,headers,body,bodyBase64,url,blocked}，插件
+        /// 自己判状态码/读响应头/拿二进制，老 request 只回正文
+        /// 的口径不变（__hopeEnvelope 标记才走这里）。
+        private fun hopeEnvelope(json: JSONObject): String {
+            fun fail(message: String, status: Int = 0): String =
+                JSONObject().put("ok", false).put("error", message)
+                    .put("status", status).toString()
+            val url = json.optString("url")
+            if (url.isEmpty()) return fail("缺少请求地址")
+            val method = json.optString("method", "GET").ifEmpty { "GET" }.uppercase()
+            val headersObject = json.optJSONObject("headers")
+            val headerMap = LinkedHashMap<String, String>()
+            if (headersObject != null) {
+                for (key in headersObject.keys()) {
+                    headerMap[key] = headersObject.optString(key)
+                }
+            }
+            val binary = json.optBoolean("binary", false)
+            val limit = json.optLong("limit", 0L).let {
+                if (it <= 0L) 8L * 1024 * 1024
+                else it.coerceIn(64L * 1024, 32L * 1024 * 1024)
+            }
+            val timeoutMs = json.optLong("timeoutMs", 0L).let {
+                if (it <= 0L) 20000L else it.coerceIn(1000L, 60000L)
+            }
+            val bodyBytes: ByteArray? = when {
+                json.has("bodyBase64") -> try {
+                    android.util.Base64.decode(
+                        json.optString("bodyBase64"), android.util.Base64.DEFAULT,
+                    )
+                } catch (error: Throwable) {
+                    ByteArray(0)
+                }
+                json.has("body") -> json.optString("body").toByteArray(Charsets.UTF_8)
+                else -> null
+            }
+            try {
+                val client = httpClient.newBuilder()
+                    .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                    .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                    .followRedirects(json.optBoolean("followRedirects", true))
+                    .followSslRedirects(json.optBoolean("followRedirects", true))
+                    .build()
+                val builder = Request.Builder().url(url)
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept", "*/*")
+                for ((key, value) in headerMap) {
+                    val lk = key.lowercase()
+                    if (lk == "accept-encoding" || lk == "connection" ||
+                        lk == "host" || lk == "content-length"
+                    ) {
+                        continue
+                    }
+                    builder.header(key, value)
+                }
+                val request = if (method == "GET" || method == "HEAD") {
+                    builder.method(method, null).build()
+                } else {
+                    val declared = headerMap.entries
+                        .firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
+                        ?.value?.trim().orEmpty()
+                    val mediaType = (if (declared.isEmpty()) {
+                        "application/octet-stream"
+                    } else {
+                        declared
+                    }).toMediaTypeOrNull()
+                    builder.method(
+                        method,
+                        (bodyBytes ?: ByteArray(0)).toRequestBody(mediaType),
+                    ).build()
+                }
+                client.newCall(request).execute().use { response ->
+                    val bytes = response.body?.bytes() ?: ByteArray(0)
+                    if (bytes.size > limit) {
+                        return fail("响应过大", response.code)
+                    }
+                    val bodyText = if (binary) {
+                        ""
+                    } else {
+                        decodeBody(bytes, response.header("Content-Type"))
+                    }
+                    val blocked = !binary &&
+                        looksLikeCfChallenge(bodyText, response.code)
+                    if (!blocked) {
+                        val headers = JSONObject()
+                        for (name in response.headers.names()) {
+                            headers.put(
+                                name.lowercase(),
+                                response.headers.values(name).joinToString(", "),
+                            )
+                        }
+                        val out = JSONObject()
+                            .put("ok", true)
+                            .put("status", response.code)
+                            .put("headers", headers)
+                            .put("body", bodyText)
+                            .put("url", response.request.url.toString())
+                            .put("blocked", false)
+                        if (binary) {
+                            out.put(
+                                "bodyBase64",
+                                android.util.Base64.encodeToString(
+                                    bytes, android.util.Base64.NO_WRAP,
+                                ),
+                            )
+                        }
+                        return out.toString()
+                    }
+                }
+            } catch (error: Throwable) {
+                // 直连失败落到下面的伪装指纹通道。
+            }
+            // 被盾/直连失败：curl_cffi 伪装指纹兜底（文本口径；
+            // 二进制请求拿到文本也按字节回，聊胜于无）。
+            val viaPython = cfFetch(
+                url, method, headerMap,
+                bodyBytes?.toString(Charsets.UTF_8) ?: "",
+            )
+            if (viaPython != null && !viaPython.optBoolean("blocked", false)) {
+                val body = viaPython.optString("body", "")
+                val host = hostOf(url)
+                if (host.isNotEmpty()) disguiseHosts.add(host)
+                val out = JSONObject()
+                    .put("ok", true)
+                    .put("status", viaPython.optInt("status", 200))
+                    .put("headers", JSONObject())
+                    .put("body", if (binary) "" else body)
+                    .put("url", url)
+                    .put("blocked", false)
+                if (binary) {
+                    out.put(
+                        "bodyBase64",
+                        android.util.Base64.encodeToString(
+                            body.toByteArray(Charsets.UTF_8),
+                            android.util.Base64.NO_WRAP,
+                        ),
+                    )
+                }
+                return out.toString()
+            }
+            return fail("网络请求失败或被站点拦截")
+        }
+
         @JvmStatic
         fun requestJson(arg: String): String {
             return try {
                 val json = JSONObject(arg)
+                if (json.optInt("__hopeEnvelope", 0) == 1) {
+                    return hopeEnvelope(json)
+                }
                 val url = json.optString("url")
                 if (url.isEmpty()) return ""
                 val method = json.optString("method", "GET").ifEmpty { "GET" }.uppercase()

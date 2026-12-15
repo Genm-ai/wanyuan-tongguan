@@ -375,6 +375,7 @@ List<SourceEntry> engineSwitchCandidates(
               entry.kind == SourceKind.xbpqImport ||
               entry.kind == SourceKind.legadoImport ||
               entry.kind == SourceKind.wasmPlugin ||
+              entry.kind == SourceKind.hopePlugin ||
               entry.kind == SourceKind.idjPlugin ||
               entry.extra['remoteConfigId'] != null))
         entry,

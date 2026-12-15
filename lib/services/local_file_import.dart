@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../hiker/haikuo_store.dart';
 import 'file_text_picker.dart';
+import 'hope_plugin.dart';
 import 'source_registry.dart';
 
 /// 本地文件批量导入：统一入口的服务层（站源管理页“批量导入本地文件”
@@ -337,6 +338,27 @@ class LocalFileImportService {
       try {
         if (file.bytes == null) {
           throw StateError(file.error ?? '读取文件失败');
+        }
+        // Hope 插件包（单站/合包 zip）按内容认，先于文本判型
+        // （2026-12-15 用户令直接运行 Hope 插件）。
+        if (looksLikeHopeBundle(file.bytes!)) {
+          final installed = await SourceRegistry.instance.hopeStore
+              .installBytes(file.bytes!);
+          results.add(
+            LocalImportFileResult(
+              fileName: file.name,
+              ok: true,
+              sites: [
+                for (final manifest in installed.installed)
+                  (name: manifest.name, zone: '插件区'),
+              ],
+              siteIds: [
+                for (final manifest in installed.installed)
+                  'hope_plugin:${manifest.id}',
+              ],
+            ),
+          );
+          continue;
         }
         final text = decodePickedText(file.bytes!);
         final kind = classifyLocalImportFile(file.name, text);

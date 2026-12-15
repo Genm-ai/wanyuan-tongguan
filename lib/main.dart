@@ -85,6 +85,7 @@ import 'services/player_style_config.dart';
 import 'services/site_library.dart';
 import 'services/source_registry.dart';
 import 'services/idj_plugin_store.dart';
+import 'services/hope_plugin.dart';
 import 'services/idj_runtime.dart';
 import 'services/jar_bridge.dart';
 import 'services/zakatv_builtin.dart';
@@ -411,6 +412,9 @@ Future<void> _initializeLocalData() async {
     ).probe;
     IdjPluginStore.onInstalledChanged = () {
       unawaited(SourceRegistry.instance.syncIdjPluginSites());
+    };
+    HopePluginStore.onInstalledChanged = () {
+      unawaited(SourceRegistry.instance.syncHopePluginSites());
     };
     IdjPluginStore.siteKeyTaken = (siteKey) {
       if (SourceRegistry.instance.customById(siteKey) != null) return true;

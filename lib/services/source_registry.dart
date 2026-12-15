@@ -27,6 +27,7 @@ import 'site_library.dart';
 import 'sql_text_stream.dart' show importFailureZh;
 import 'zakatv_builtin.dart';
 import 'idj_plugin_store.dart';
+import 'hope_plugin.dart';
 import 'idj_runtime.dart';
 import 'js_bridge.dart';
 import 'js_spider_package.dart';
@@ -61,6 +62,12 @@ enum SourceKind {
   // 装/卸/启停后经 syncWasmPluginSites 对账，进小说区与原有
   // 书源并存，原有书源引擎/规则解析不动。
   wasmPlugin,
+  // Hope 插件站（2026-12-15 用户令逆向 Hopeapp 后直接运行其
+  // 插件）：zip 包（manifest.json + main.js）由 HopePluginStore
+  // 管，登记行只是指针（extra['pluginId']），装/卸后经
+  // syncHopePluginSites 对账；影视/短剧/直播进 video、小说进
+  // novel、漫画/图片进 comic。
+  hopePlugin,
 }
 
 extension SourceKindLabel on SourceKind {
@@ -77,6 +84,7 @@ extension SourceKindLabel on SourceKind {
     SourceKind.idjPlugin => 'JS 插件',
     SourceKind.cloudDrive => '网盘',
     SourceKind.wasmPlugin => 'WASM 书源插件',
+    SourceKind.hopePlugin => 'Hope 插件',
   };
 }
 
@@ -323,6 +331,7 @@ String siteZoneOfEntry(SourceEntry entry) {
   }
   if (entry.kind == SourceKind.idjPlugin ||
       entry.kind == SourceKind.wasmPlugin ||
+      entry.kind == SourceKind.hopePlugin ||
       entry.id.startsWith('plugin:')) {
     return 'plugin';
   }
@@ -469,6 +478,9 @@ class SourceRegistry {
 
   /// 插件仓库（登记对账与插件站客户端共用一个实例）。
   final IdjPluginStore idjStore = IdjPluginStore();
+
+  /// Hope 插件仓库（登记对账与插件站客户端共用一个实例）。
+  final HopePluginStore hopeStore = HopePluginStore();
 
   /// 影视区站点解锁键（2026-12-08 用户令：影视区站点整批剥离到插件市场）。
   ///
@@ -729,6 +741,7 @@ class SourceRegistry {
     await _autoClassifyMixedPy();
     await syncIdjPluginSites();
     await syncWasmPluginSites();
+    await syncHopePluginSites();
     // 走对账本体不走共飞口：本体开头会 await load()，若这里走
     // 共飞口、对账在飞时 load 尾链会等一程正在等 load 的对账，
     // 自等死锁。本体内部的 load() 此时已 _loaded、直接返回。
@@ -1133,6 +1146,7 @@ class SourceRegistry {
             (entry.extra['configId'] as String? ?? '').isNotEmpty;
       case SourceKind.idjPlugin:
       case SourceKind.wasmPlugin:
+      case SourceKind.hopePlugin:
         return (entry.extra['pluginId'] as String? ?? '').isNotEmpty;
       default:
         return true;
@@ -2442,6 +2456,66 @@ class SourceRegistry {
     }
   }
 
+  /// Hope 插件站对账（2026-12-15，仿 syncIdjPluginSites
+  /// wanted-map 模式）：已装插件按 manifest 形态登记成站
+  /// （影视/短剧/直播 video、小说 novel、漫画/图片 comic），
+  /// 成人标记照 manifest；装/卸后由 HopePluginStore 的
+  /// onInstalledChanged 回调触发（main.dart 接线），load 末尾
+  /// 也调一次兜底。整体 fail-soft。
+  Future<void> syncHopePluginSites() async {
+    try {
+      await load();
+      final installed = await hopeStore.listInstalled();
+      final wanted = <String, SourceEntry>{};
+      for (final manifest in installed) {
+        final siteId = 'hope_plugin:${manifest.id}';
+        wanted[siteId] = SourceEntry(
+          id: siteId,
+          name: manifest.name,
+          kind: SourceKind.hopePlugin,
+          enabled: true,
+          extra: {
+            'pluginId': manifest.id,
+            'contentType': manifest.contentType,
+            'adult': manifest.adult,
+            'isAdult': manifest.adult,
+            'shortDrama': manifest.shortDrama,
+            'live': manifest.live,
+            'pluginVersion': manifest.version,
+            'siteZone': 'plugin',
+          },
+        );
+      }
+      final oldPlugins = <String, SourceEntry>{
+        for (final entry in _custom)
+          if (entry.kind == SourceKind.hopePlugin) entry.id: entry,
+      };
+      var changed = oldPlugins.length != wanted.length;
+      if (!changed) {
+        for (final item in wanted.entries) {
+          final old = oldPlugins[item.key];
+          if (old == null ||
+              old.name != item.value.name ||
+              old.extra['pluginVersion'] != item.value.extra['pluginVersion'] ||
+              old.extra['contentType'] != item.value.extra['contentType']) {
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (!changed) return;
+      _custom = [
+        for (final entry in _custom)
+          if (entry.kind != SourceKind.hopePlugin) entry,
+        ...wanted.values,
+      ];
+      _registerCustomSites();
+      await _persist();
+    } catch (_) {
+      // 对账失败不打断启动与选站；下次装/卸会再触发。
+    }
+  }
+
   Future<void>? _syncSqlFlight;
 
   /// 站点库对账（公开口）：并发调用共飞——冷启链、登记表
@@ -3038,6 +3112,11 @@ class SourceRegistry {
         final pluginId = custom.extra['pluginId'] as String? ?? '';
         if (pluginId.isEmpty) return null;
         return IdjSiteContentClient(pluginId: pluginId, store: idjStore);
+      }
+      if (custom.kind == SourceKind.hopePlugin) {
+        final pluginId = custom.extra['pluginId'] as String? ?? '';
+        if (pluginId.isEmpty) return null;
+        return HopeContentClient(store: hopeStore, pluginId: pluginId);
       }
       if (custom.kind == SourceKind.wasmPlugin) {
         final pluginId = custom.extra['pluginId'] as String? ?? '';
