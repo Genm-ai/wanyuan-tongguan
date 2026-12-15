@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
@@ -373,7 +374,16 @@ class _ArcDialState extends State<_ArcDial>
               onPanStart: (d) => _panStart(d, center),
               onPanUpdate: (d) => _panUpdate(d, center),
               onPanEnd: _panEnd,
-              child: Container(color: Colors.black.withValues(alpha: 0.45)),
+              // 弧形是玻璃透明（用户令）：毛玻璃模糊透出底下页面，
+              // 只压一层极淡的白，不用黑幕盖死。
+              child: ClipRect(
+                child: BackdropFilter(
+                  filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                  child: Container(
+                    color: Colors.white.withValues(alpha: 0.08),
+                  ),
+                ),
+              ),
             ),
           ),
           // 弧线 + 刻度（照相机变焦弧）。
