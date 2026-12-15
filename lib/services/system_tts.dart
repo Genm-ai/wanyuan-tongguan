@@ -820,6 +820,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     } catch (_) {}
     await _notificationQueue;
     await NativePlayer.stopListenForeground();
-    dispose();
+    // 不 dispose：朗读页可能还挂着这个已关闭会话显示「朗读已关闭」并
+    // 等重新朗读换绑新会话，dispose 后 ListenableBuilder 摘挂监听会踩
+    // 已释放对象。closed 标记已封口所有入口，监听由页面卸载时摘除。
   }
 }

@@ -137,12 +137,23 @@ class PlayerPlaybackInfo {
 
 /// Flutter-side wrapper of the native ExoPlayer host.
 class NativePlayer {
-  NativePlayer({this.audioOnly = false, this.preview = false});
+  NativePlayer({
+    this.audioOnly = false,
+    this.preview = false,
+    this.systemTts = false,
+  });
 
   /// 胶片带静音预览播放器：起播不走 [beforePlay] 门禁——预览是
   /// 无声的，不该把正在听的听书/音频会话暂停掉；也不参与
   /// 「新播放暂停旧播放」的互斥（并发上限由胶片带自己管，≤3）。
   final bool preview;
+
+  /// 自带朗读逐句播放器：它就是朗读会话本身的出声口，起播不走
+  /// [beforePlay] 门禁——门禁会先暂停当前朗读会话，等于每句一出声
+  /// 就把自己停掉（其他书源强制走自带朗读时必中，表现为点了听书
+  /// 没声音、续播也起不来）。会话起播前已 pauseOthers，不会与别的
+  /// 媒体叠声；别的媒体起播时门禁照旧暂停朗读会话并连带停本播放器。
+  final bool systemTts;
 
   static const _channel = AppMethodChannel('fqapp/native_player');
   static const _events = AppEventChannel('fqapp/native_player/events');
@@ -533,11 +544,12 @@ class NativePlayer {
     // TG 鉴权运行时触发点：每次正式播放重新验凭证（预览不触发）。
     // 凭证失效 → 锁内置源 + 2 分钟倒计时；不挡本次播放起播，
     // 已验证用户零感知。
-    if (!preview) {
+    if (!preview && !systemTts) {
       unawaited(TgGroupAuth.instance.guardRuntime('playback'));
     }
     return _setPlayWhenReady(true);
   }
+
   Future<void> pause() => _setPlayWhenReady(false);
 
   Future<void> _setPlayWhenReady(bool value) async {
@@ -546,7 +558,7 @@ class NativePlayer {
     final previous = _playWhenReady;
     _updatePlayWhenReady(value);
     try {
-      if (value && !preview) {
+      if (value && !preview && !systemTts) {
         await beforePlay?.call(this);
         if (_disposed || generation != _playWhenReadyGeneration) return;
       }

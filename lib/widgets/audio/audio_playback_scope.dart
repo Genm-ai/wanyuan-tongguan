@@ -429,6 +429,16 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
     await session?.close();
   }
 
+  /// 已关闭的朗读页点「重新朗读」：按原书起新会话并让本页换绑，
+  /// 不再停在「朗读已关闭」死页上只能退出重进。
+  Future<SystemTtsPlayback?> _restartTts(SystemTtsPlayback old) async {
+    await startSystemTts(old.book);
+    final session = _tts;
+    if (session == null || session.closed) return null;
+    _ttsPage = session;
+    return session;
+  }
+
   void _openTts(SystemTtsPlayback session) {
     if (session.closed ||
         !identical(_tts, session) ||
@@ -444,7 +454,8 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
             MaterialPageRoute<void>(
               builder: (_) => SystemTtsPlaybackPage(
                 session: session,
-                onClose: () => unawaited(stopTts(session)),
+                onClose: (current) => unawaited(stopTts(current)),
+                onRestart: () => _restartTts(session),
               ),
             ),
           )

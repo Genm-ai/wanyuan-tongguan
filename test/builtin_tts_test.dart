@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/builtin_tts.dart';
+import 'package:fqapp/services/native_player.dart';
 import 'package:fqapp/services/system_tts.dart';
 
 class _FakePlayer implements BuiltinTtsPlayer {
@@ -128,6 +129,19 @@ void main() {
     ]);
     await engine.shutdown();
     await sub.cancel();
+  });
+
+  test('自带朗读逐句播放器不走播放门禁，不会把朗读会话自己暂停', () async {
+    var gateCalls = 0;
+    final previous = NativePlayer.beforePlay;
+    NativePlayer.beforePlay = (_) async => gateCalls++;
+    addTearDown(() => NativePlayer.beforePlay = previous);
+    final player = NativePlayer(audioOnly: true, systemTts: true);
+    // 未 create 时 play 在门禁之后才因未创建抛错：门禁若被调用，
+    // gateCalls 就会涨——真实链路里门禁暂停的正是朗读会话本身。
+    await expectLater(player.play(), throwsStateError);
+    expect(gateCalls, 0);
+    await player.dispose();
   });
 
   test('系统引擎缺失时 initialize 自动切自带朗读，引擎列表恒含自带', () async {

@@ -10,6 +10,7 @@ import 'package:fqapp/services/listening_session.dart';
 import 'package:fqapp/services/narration_sentence.dart';
 import 'package:fqapp/services/system_tts.dart';
 import 'package:fqapp/services/text_replacement_store.dart';
+import 'package:fqapp/widgets/audio/system_tts_controls.dart';
 import 'package:fqapp/models/text_replacement_rule.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -451,5 +452,27 @@ void main() {
       await playback.close();
       await tester.pump();
     }
+  });
+
+  testWidgets('已关闭的朗读页可重新朗读并换绑新会话', (tester) async {
+    final old = session();
+    await old.close();
+    final next = session();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SystemTtsPlaybackPage(
+          session: old,
+          onClose: (_) {},
+          onRestart: () async => next,
+        ),
+      ),
+    );
+    expect(find.text('朗读已关闭'), findsOneWidget);
+    await tester.tap(find.text('重新朗读'));
+    await tester.pump();
+    expect(find.text('朗读已关闭'), findsNothing);
+    expect(find.text('继续'), findsOneWidget);
+    await next.close();
+    await tester.pump();
   });
 }
