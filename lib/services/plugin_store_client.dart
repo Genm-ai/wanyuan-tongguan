@@ -89,18 +89,54 @@ class PluginStoreSnapshot {
   final List<RevokedPluginEntry> revoked;
 }
 
+/// WASM 书源插件商店地址（2026-12-15 用户令：上游安装商店加到
+/// 我们仓库、用我们的地址）。上游 ch6vip 已下线在线插件商店
+/// （官方插件默认内置+手动导入），商店索引改放我们自己的插件
+/// 市场仓 fanren-apk-plugins 的 wasm-plugins/ 目录，与插件市场
+/// index.json 同仓不同目录、互不干扰。
+const String kPluginStoreBaseUrl =
+    'https://raw.githubusercontent.com/hoyittvggfh45/fanren-apk-plugins/main/wasm-plugins';
+
+/// 商店索引候选（与插件市场同口径：直连 raw → 加速前缀 →
+/// jsDelivr 兜底，jsDelivr 对 @main 长缓存只作最后兜底）。
+const List<String> kPluginStoreBaseCandidates = <String>[
+  kPluginStoreBaseUrl,
+  'https://gh-proxy.com/$kPluginStoreBaseUrl',
+  'https://gh-proxy.playdreamer.cn/$kPluginStoreBaseUrl',
+  'https://gh-proxy.org/$kPluginStoreBaseUrl',
+  'https://cdn.jsdelivr.net/gh/hoyittvggfh45/fanren-apk-plugins@main/wasm-plugins',
+];
+
 class PluginStoreClient {
   PluginStoreClient({http.Client? client, String? baseUrl})
     : _client = client ?? http.Client(),
-      _baseUrl =
-          baseUrl ??
-          'https://raw.githubusercontent.com/ch6vip/novel-sound-plugins/main';
+      _baseCandidates = baseUrl != null
+          ? <String>[baseUrl]
+          : kPluginStoreBaseCandidates;
 
   final http.Client _client;
-  final String _baseUrl;
+  final List<String> _baseCandidates;
+
+  /// 实际命中的商店基址（相对 downloadUrl 按它解析）。
+  String get _baseUrl => _hitBase ?? _baseCandidates.first;
+  String? _hitBase;
 
   Future<PluginStoreSnapshot> fetchSnapshot() async {
-    final idxUri = Uri.parse('$_baseUrl/index.json');
+    Object? lastError;
+    for (final base in _baseCandidates) {
+      try {
+        final snap = await _fetchSnapshotFrom(base);
+        _hitBase = base;
+        return snap;
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    throw lastError ?? StateError('拉取插件索引失败');
+  }
+
+  Future<PluginStoreSnapshot> _fetchSnapshotFrom(String base) async {
+    final idxUri = Uri.parse('$base/index.json');
     final idxResp = await _client
         .get(idxUri)
         .timeout(const Duration(seconds: 12));
@@ -118,7 +154,7 @@ class PluginStoreClient {
 
     List<RevokedPluginEntry> revoked = const [];
     try {
-      final revUri = Uri.parse('$_baseUrl/revoked.json');
+      final revUri = Uri.parse('$base/revoked.json');
       final revResp = await _client
           .get(revUri)
           .timeout(const Duration(seconds: 8));
@@ -142,11 +178,40 @@ class PluginStoreClient {
 
   /// Download plugin ZIP and verify SHA-256 before returning the local file path.
   Future<String> downloadAndVerifyZip(StorePluginEntry entry) async {
-    final uri = Uri.parse(entry.downloadUrl);
-    final resp = await _client.get(uri).timeout(const Duration(seconds: 20));
-    if (resp.statusCode != 200) {
-      throw HttpException('下载插件失败（HTTP ${resp.statusCode}）', uri: uri);
+    // 索引里 downloadUrl 可写相对路径（我们仓内 packages/…），
+    // 按命中的商店基址解析；绝对地址原样用。直连失败换加速前缀。
+    final raw = entry.downloadUrl.trim();
+    final resolved = raw.startsWith('http://') || raw.startsWith('https://')
+        ? raw
+        : '$_baseUrl/${raw.replaceFirst(RegExp(r'^/+'), '')}';
+    final candidates = <String>[
+      resolved,
+      if (resolved.startsWith('https://raw.githubusercontent.com/')) ...[
+        'https://gh-proxy.com/$resolved',
+        'https://gh-proxy.playdreamer.cn/$resolved',
+        'https://gh-proxy.org/$resolved',
+      ],
+    ];
+    http.Response? resp;
+    Object? lastError;
+    for (final url in candidates) {
+      try {
+        final r = await _client
+            .get(Uri.parse(url))
+            .timeout(const Duration(seconds: 20));
+        if (r.statusCode == 200) {
+          resp = r;
+          break;
+        }
+        lastError = HttpException(
+          '下载插件失败（HTTP ${r.statusCode}）',
+          uri: Uri.parse(url),
+        );
+      } catch (e) {
+        lastError = e;
+      }
     }
+    if (resp == null) throw lastError ?? StateError('下载插件失败');
     final bytes = resp.bodyBytes;
     final actualSha = sha256.convert(bytes).toString().toLowerCase();
     if (entry.sha256.isEmpty || actualSha != entry.sha256) {
