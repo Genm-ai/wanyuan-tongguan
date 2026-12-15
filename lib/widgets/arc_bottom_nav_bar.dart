@@ -8,9 +8,10 @@ import 'editable_bottom_nav_bar.dart';
 /// 测试版弧形导航（2026-12-15 用户令，照相机变焦半圆弧形）：
 /// 底栏只留三个页签 首页 | 短剧流（中间播放圆钮）| 我的；
 /// 长按中间播放圆钮弹出半圆弧形导航，其余全部页签沿弧排布，
-/// 弧从手机左边缘拉到右边缘（横向半径=屏宽一半）；不松手
-/// 滑动转动，滑到哪个页签页面就实时显示哪个页签，松手半圆
-/// 导航消失、停在滑到的页签（2026-12-15 用户令）。支持
+/// 弧两端与底导航栏左右两边齐（不靠手机屏幕边缘）；取消
+/// 松手消失：松手弧形导航留着，手动滑动弧/页签转动选页签，
+/// 滑到哪个页签页面就实时显示哪个页签，松手吸附顶心、弧
+/// 不消失，点页签直达收起、点空白收起（2026-12-15 用户令）。支持
 /// 360 度来回滑动旋转：转过头尾自动绕回、一直转一直换页签，
 /// 反向滑即反向转回（2026-12-15 用户令）。图标上方不显
 /// 页签大字（2026-12-15 用户令）；页签名称按弧度排在
@@ -63,14 +64,22 @@ const Map<String, Color> kArcNavTabColors = <String, Color>{
 Color arcNavTabColor(String id) =>
     kArcNavTabColors[id] ?? const Color(0xFFFFFFFF);
 
-/// 弧的纵向压扁比（2026-12-15 用户令：半圆弧度太高降低）。
-/// 横向展开不变，纵向半径只取横向的这个比例，弧变浅变低，
-/// 顶心不再顶到屏幕中部。
-const double kArcNavVerticalScale = 0.62;
+/// 弧的纵向压扁比（2026-12-15 用户令：半圆弧度太高降低，
+/// 后令两边弧度稍微圆一点）。纵向半径取横向的这个比例：
+/// 比此前 0.62 稍圆、两侧弧线更圆润，顶心仍不顶到屏幕中部。
+const double kArcNavVerticalScale = 0.74;
 
-/// 弧的横向半径：屏宽一半，弧线两端正好落在手机左、右边缘
-/// （2026-12-15 用户令：弧度至少从手机边缘左边到右边边缘）。
-double arcNavRadiusForWidth(double width) => width / 2;
+/// 弧两端与底导航栏左右两边的对齐内缩（2026-12-15 用户令：
+/// 不用靠手机屏幕边缘、与导航栏两边齐即可）。浮动胶囊底栏
+/// 左右各留白 16，弧端就落在导航栏两边正上方。
+const double kArcNavSideInset = 16;
+
+/// 弧的横向半径：(屏宽 - 两侧内缩) 一半，弧线两端与底
+/// 导航栏左右两边齐，不贴手机屏幕边缘。
+double arcNavRadiusForWidth(
+  double width, {
+  double sideInset = kArcNavSideInset,
+}) => math.max(0, (width - sideInset * 2) / 2);
 
 /// 360 度循环：页签下标与旋转量的环形差，折到半圈内
 /// （-页签数/2, 页签数/2]。旋转量无界累积（来回滑多少圈
@@ -125,6 +134,7 @@ class ArcBottomNavBar extends StatefulWidget {
     required this.indicatorColor,
     required this.onSelect,
     this.onSelectDrama,
+    this.arcSideInset = kArcNavSideInset,
   });
 
   final String selectedId;
@@ -135,6 +145,9 @@ class ArcBottomNavBar extends StatefulWidget {
 
   /// 短剧双入口：true=中间圆钮全屏流，false=弧上短剧区列表。
   final ValueChanged<bool>? onSelectDrama;
+
+  /// 弧两端内缩：与底导航栏左右两边齐（浮动栏 16、通栏 0）。
+  final double arcSideInset;
 
   @override
   State<ArcBottomNavBar> createState() => _ArcBottomNavBarState();
@@ -174,6 +187,7 @@ class _ArcBottomNavBarState extends State<ArcBottomNavBar> {
         key: _dialKey,
         selectedId: widget.selectedId,
         accent: widget.selectedColor,
+        sideInset: widget.arcSideInset,
         onRotateSelect: _selectTab,
         onPick: (id) {
           _selectTab(id);
@@ -264,9 +278,9 @@ class _ArcBottomNavBarState extends State<ArcBottomNavBar> {
     );
   }
 
-  /// 中间播放圆钮：点按短剧全屏流，长按弹出弧形导航，
-  /// 长按后不松手滑动转动（滑到哪个页签页面就显示哪个），
-  /// 松手弧形导航消失、停在滑到的页签。
+  /// 中间播放圆钮：点按短剧全屏流，长按弹出弧形导航；
+  /// 长按滑动可转动，松手弧形导航不消失（取消松手消失），
+  /// 之后手动滑动弧/页签选页签，点页签或点空白才收起。
   Widget _centerSlot() {
     final selected = widget.selectedId == 'drama';
     return GestureDetector(
@@ -279,10 +293,10 @@ class _ArcBottomNavBarState extends State<ArcBottomNavBar> {
       onLongPressStart: (_) => _openArc(),
       onLongPressMoveUpdate: (details) =>
           _dialKey.currentState?.rotateByPixels(details.offsetFromOrigin.dx),
-      // 松手就消失（用户令）：页面已在滑动中切到顶心页签，
-      // 收弧即停在该页，不再吸附后留着等点选。
-      onLongPressEnd: (_) => _closeArc(),
-      onLongPressCancel: _closeArc,
+      // 取消松手消失（用户令）：松手弧留着、吸附到顶心页签，
+      // 改手动滑动弧/页签继续选，点页签/点空白才收起。
+      onLongPressEnd: (_) => _dialKey.currentState?.snapToApex(),
+      onLongPressCancel: () => _dialKey.currentState?.snapToApex(),
       child: Semantics(
         button: true,
         label: '短剧流，长按打开弧形导航',
@@ -341,17 +355,20 @@ class _ArcBottomNavBarState extends State<ArcBottomNavBar> {
   }
 }
 
-/// 半圆弧形转盘：圆心在底栏中间圆钮处，弧横向半径=屏宽一半，
-/// 两端落在手机左、右边缘；纵向按 kArcNavVerticalScale 压扁
-/// 成浅弧（弧度太高用户令降低），页签沿上半弧排布，弧顶心
-/// （正上方）为当前页签。360 度来回滑动旋转、转过头尾绕回，
-/// 页面实时跟着顶心页签变，松手转盘消失。图标上方不显大字，
+/// 半圆弧形转盘：圆心在底栏中间圆钮处，弧两端与底导航栏
+/// 左右两边齐（不靠手机屏幕边缘）；纵向按
+/// kArcNavVerticalScale 压扁成浅弧、两侧稍圆，页签沿上半弧
+/// 排布，弧顶心（正上方）为当前页签。360 度来回手动滑动
+/// 旋转、转过头尾绕回，页面实时跟着顶心页签变；取消松手
+/// 消失，松手吸附顶心、转盘留着手动继续滑，点页签直达
+/// 收起、点空白收起。图标上方不显大字，
 /// 页签名称按弧度排在内圈（图标内侧朝圆心），外圈无名称。
 class _ArcDial extends StatefulWidget {
   const _ArcDial({
     super.key,
     required this.selectedId,
     required this.accent,
+    required this.sideInset,
     required this.onRotateSelect,
     required this.onPick,
     required this.onClose,
@@ -360,13 +377,16 @@ class _ArcDial extends StatefulWidget {
   final String selectedId;
   final Color accent;
 
+  /// 弧两端内缩，与底导航栏左右两边齐。
+  final double sideInset;
+
   /// 转动中顶心页签变化即回调切页（滑到哪个页签显示哪个）。
   final ValueChanged<String> onRotateSelect;
 
   /// 点弧上页签：切页并收起。
   final ValueChanged<String> onPick;
 
-  /// 松手/点空白：收起转盘，停在已滑到的页签。
+  /// 点空白：收起转盘，停在已滑到的页签（松手不收起）。
   final VoidCallback onClose;
 
   @override
@@ -384,8 +404,8 @@ class _ArcDialState extends State<_ArcDial> {
   double _longPressBase = 0;
   double? _panLastAngle;
 
-  /// 屏宽（build 时记下）：长按滑动像素换算按屏宽走，弧已
-  /// 拉满左右边缘，从中间滑到一侧边缘约转过大半圈页签。
+  /// 屏宽（build 时记下）：长按滑动像素换算按屏宽走，
+  /// 从中间滑到导航栏一侧约转过大半圈页签。
   double _screenWidth = 390;
 
   @override
@@ -409,10 +429,10 @@ class _ArcDialState extends State<_ArcDial> {
     }
   }
 
-  /// 长按圆钮不松手滑动：横移像素换算旋转量。整屏宽约转
+  /// 长按圆钮滑动：横移像素换算旋转量。整屏宽约转
   /// 12 个页签位（下限 28 像素一位防小屏过灵），从中间滑到
-  /// 一侧边缘能转过大半圈页签；滑到哪个页签页面实时显示
-  /// 哪个，松手由父级收弧。
+  /// 导航栏一侧能转过大半圈页签；滑到哪个页签页面实时显示
+  /// 哪个，松手不消失、吸附顶心后手动滑动继续选。
   void rotateByPixels(double dxFromOrigin) {
     final pixelsPerTab = math.max(28.0, _screenWidth / 12);
     _setRotation(_longPressBase - dxFromOrigin / pixelsPerTab);
@@ -442,16 +462,18 @@ class _ArcDialState extends State<_ArcDial> {
     _setRotation(_rotation - delta / _step);
   }
 
-  // 松手就消失（用户令）：页面已在滑动中切到顶心页签。
-  void _panEnd(DragEndDetails d) {
+  /// 松手吸附到最近顶心页签，弧不消失（取消松手消失，
+  /// 改手动滑动选择页签）：页面已在滑动中切到顶心页签，
+  /// 吸附后顶心页签居中，手动再滑继续转。
+  void snapToApex() {
     _panLastAngle = null;
-    widget.onClose();
+    _setRotation(_rotation.roundToDouble());
+    _longPressBase = _rotation;
   }
 
-  void _panCancel() {
-    _panLastAngle = null;
-    widget.onClose();
-  }
+  void _panEnd(DragEndDetails d) => snapToApex();
+
+  void _panCancel() => snapToApex();
 
   @override
   Widget build(BuildContext context) {
@@ -461,15 +483,19 @@ class _ArcDialState extends State<_ArcDial> {
     // 在栏内偏上（44 圆 + 11 字），约距屏底 64。
     _screenWidth = size.width;
     final center = Offset(size.width / 2, size.height - bottomInset - 64);
-    // 弧拉满左右边缘：半径=屏宽一半，两端落在 x=0 与 x=屏宽。
-    final radius = arcNavRadiusForWidth(size.width);
+    // 弧两端与导航栏两边齐：半径=(屏宽-两侧内缩)/2，
+    // 两端落在 x=内缩 与 x=屏宽-内缩，不靠手机屏幕边缘。
+    final radius = arcNavRadiusForWidth(
+      size.width,
+      sideInset: widget.sideInset,
+    );
     final vRadius = radius * kArcNavVerticalScale;
 
     return Material(
       type: MaterialType.transparency,
       child: Stack(
         children: [
-          // 弧外空白：点按收起；拖动也转动（整屏可转），松手消失。
+          // 弧外空白：点按收起；手动拖动转动选页签，松手不消失。
           Positioned.fill(
             child: GestureDetector(
               key: const Key('arc_dial_backdrop'),

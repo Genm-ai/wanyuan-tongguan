@@ -30,8 +30,8 @@ void main() {
     expect(colors.length, all.length, reason: '每签图标色不重样');
   });
 
-  /// 长按住中间圆钮打开弧形导航（不松手）：松手弧就消失，
-  /// 故打开态断言都须在按住期间做。
+  /// 长按住中间圆钮打开弧形导航：取消松手消失，松手后
+  /// 弧留着手动滑动选页签。
   Future<TestGesture> holdArc(WidgetTester tester) async {
     final gesture = await tester.startGesture(
       tester.getCenter(find.byKey(const Key('arc_nav_drama_center'))),
@@ -74,12 +74,17 @@ void main() {
     expect(picked, 'mine');
   });
 
-  test('弧横向半径=屏宽一半，两端落在左右边缘（用户令）', () {
-    expect(arcNavRadiusForWidth(390), 195);
-    expect(arcNavRadiusForWidth(430), 215);
-    // 圆心在屏宽正中，半径半屏宽即左端 x=0、右端 x=屏宽。
-    expect(390 / 2 - arcNavRadiusForWidth(390), 0);
-    expect(390 / 2 + arcNavRadiusForWidth(390), 390);
+  test('弧两端与导航栏两边齐、不靠屏幕边缘（用户令）', () {
+    // 浮动导航栏左右留白 16：半径=(390-32)/2=179，
+    // 两端落在 x=16 与 x=374，与导航栏两边齐。
+    expect(arcNavRadiusForWidth(390), 179);
+    expect(390 / 2 - arcNavRadiusForWidth(390), kArcNavSideInset);
+    expect(390 / 2 + arcNavRadiusForWidth(390), 390 - kArcNavSideInset);
+    // 通栏导航内缩 0 时两端与栏边（屏边）齐。
+    expect(arcNavRadiusForWidth(390, sideInset: 0), 195);
+    // 两边弧度稍微圆一点：压扁比比此前 0.62 大、仍浅于正半圆。
+    expect(kArcNavVerticalScale, greaterThan(0.62));
+    expect(kArcNavVerticalScale, lessThan(0.85));
   });
 
   test('360度来回旋转取模绕回（用户令）', () {
@@ -98,8 +103,9 @@ void main() {
     expect(arcNavWrappedDelta(4, 0), 4);
   });
 
-  testWidgets('长按弹出贴左右边缘的弧形导航，滑动切页松手消失', (tester) async {
-    // 手机尺寸面：弧半径=195 贴左右边，纵向压扁后顶心仍低。
+  testWidgets('长按弹出与导航栏两边齐的弧形导航，松手不消失手动滑动选页签', (tester) async {
+    // 手机尺寸面：弧半径=179 两端与导航栏两边齐（x=16/374），
+    // 两侧稍圆（压扁比 0.74）后顶心仍低。
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -116,10 +122,10 @@ void main() {
     // 全部透明不模糊（用户令）：转盘背景无毛玻璃模糊层，
     // 底下页面原样清晰透出。
     expect(find.byType(BackdropFilter), findsNothing);
-    // 弧度降低（用户令半圆弧度太高）：纵向压扁成浅弧，
-    // 顶心离屏底约 64+195*0.62≈185，844 高面上 y≈659，
-    // 明显低于正半圆（y≈585）的位置。
-    expect(kArcNavVerticalScale, lessThan(0.7));
+    // 两边稍圆但仍浅弧：顶心离屏底约 64+179*0.74≈196，
+    // 844 高面上 y≈648，明显低于正半圆（y≈601）的位置。
+    expect(kArcNavVerticalScale, greaterThan(0.62));
+    expect(kArcNavVerticalScale, lessThan(0.85));
     final apexCenter = tester.getCenter(
       find.byKey(const Key('arc_dial_drama')),
     );
@@ -130,18 +136,32 @@ void main() {
     }
     expect(find.text('点播'), findsOneWidget);
 
-    // 不松手向左滑约三个页签位：滑到网盘，页面实时显示网盘，
-    // 弧还在；松手弧消失、停在网盘页，不误触全屏流。
+    // 长按向左滑约三个页签位：滑到网盘，页面实时显示网盘；
+    // 取消松手消失：松手弧留着、吸附顶心，不误触全屏流。
     await gesture.moveBy(const Offset(-100, 0));
     await tester.pump();
     expect(picked, 'cloud');
     expect(find.text('page:cloud'), findsOneWidget);
-    expect(find.byKey(const Key('arc_dial_cloud')), findsOneWidget);
     await gesture.up();
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('arc_dial_cloud')), findsNothing);
+    expect(find.byKey(const Key('arc_dial_cloud')), findsOneWidget);
     expect(find.text('page:cloud'), findsOneWidget);
     expect(dramaFullscreen, isNull);
+    // 手动滑动弧面选页签：沿弧向左拖，顶心换页、页面跟着变，
+    // 松手弧仍不消失。
+    await tester.drag(
+      find.byKey(const Key('arc_dial_backdrop')),
+      const Offset(-160, -40),
+    );
+    await tester.pumpAndSettle();
+    expect(picked, isNot('cloud'));
+    expect(find.text('page:$picked'), findsOneWidget);
+    expect(find.byKey(Key('arc_dial_$picked')), findsOneWidget);
+    // 点弧上页签直达收起。
+    await tester.tap(find.byKey(Key('arc_dial_$picked')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(Key('arc_dial_$picked')), findsNothing);
+    expect(find.text('page:$picked'), findsOneWidget);
   });
 
   test('页签名称内圈几何：中心朝圆心内收、转角沿弧切线（用户令）', () {
@@ -190,9 +210,14 @@ void main() {
     }
     await gesture.up();
     await tester.pumpAndSettle();
+    // 松手不消失，点空白收起。
+    expect(find.byKey(const Key('arc_dial_drama')), findsOneWidget);
+    await tester.tapAt(const Offset(195, 200));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('arc_dial_drama')), findsNothing);
   });
 
-  testWidgets('弧形导航滑动到哪个页签页面就显示哪个，松手消失', (tester) async {
+  testWidgets('弧形导航滑动到哪个页签页面就显示哪个，松手不消失', (tester) async {
     final pickedLog = <String>[];
     await tester.pumpWidget(host(initial: 'film', onPicked: pickedLog.add));
     final gesture = await holdArc(tester);
@@ -208,14 +233,18 @@ void main() {
     expect(find.text('page:film'), findsNothing);
     expect(find.byKey(Key('arc_dial_${pickedLog.last}')), findsOneWidget);
 
-    // 松手半圆导航消失，页面停在滑到的页签。
+    // 取消松手消失：松手弧留着，页面停在滑到的页签，
+    // 点空白才收起。
     await gesture.up();
     await tester.pumpAndSettle();
-    expect(find.byKey(Key('arc_dial_${pickedLog.last}')), findsNothing);
+    expect(find.byKey(Key('arc_dial_${pickedLog.last}')), findsOneWidget);
     expect(find.text('page:${pickedLog.last}'), findsOneWidget);
+    await tester.tapAt(const Offset(400, 100));
+    await tester.pumpAndSettle();
+    expect(find.byKey(Key('arc_dial_${pickedLog.last}')), findsNothing);
   });
 
-  testWidgets('长按不松手横拖转动弧形导航', (tester) async {
+  testWidgets('长按横拖转动弧形导航，松手不消失', (tester) async {
     final pickedLog = <String>[];
     bool? dramaFullscreen;
     await tester.pumpWidget(
@@ -233,10 +262,14 @@ void main() {
     expect(pickedLog, isNotEmpty);
     await gesture.up();
     await tester.pumpAndSettle();
-    // 松手弧消失、停在滑到的页签，不误触全屏流。
-    expect(find.byKey(Key('arc_dial_${pickedLog.last}')), findsNothing);
+    // 松手弧不消失、停在滑到的页签，不误触全屏流；
+    // 手动点弧上页签收起。
+    expect(find.byKey(Key('arc_dial_${pickedLog.last}')), findsOneWidget);
     expect(find.text('page:${pickedLog.last}'), findsOneWidget);
     expect(dramaFullscreen, isNull);
+    await tester.tap(find.byKey(Key('arc_dial_${pickedLog.last}')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(Key('arc_dial_${pickedLog.last}')), findsNothing);
   });
   testWidgets('360度来回滑动旋转：转过头尾绕回、反向滑转回', (tester) async {
     final pickedLog = <String>[];
@@ -267,8 +300,12 @@ void main() {
     expect(find.text('page:listen'), findsOneWidget);
     await gesture.up();
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('arc_dial_listen')), findsNothing);
+    // 松手不消失，点顶心页签收起、停在听书页。
+    expect(find.byKey(const Key('arc_dial_listen')), findsOneWidget);
     expect(find.text('page:listen'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('arc_dial_listen')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('arc_dial_listen')), findsNothing);
   });
 }
 
