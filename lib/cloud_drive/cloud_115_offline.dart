@@ -53,6 +53,7 @@ class Pan115OfflineTask {
     required this.percent,
     required this.done,
     this.failed = false,
+    this.message = '',
   });
 
   /// infohash（小写）；接口没给时为空。
@@ -69,6 +70,11 @@ class Pan115OfflineTask {
   /// 是否已失败（状态字段 -1）：磁力播放等待状态机据此
   /// 收尾，不让用户对着死任务干等。
   final bool failed;
+
+  /// 服务端给的失败原因（message/error/state_text 等字段，
+  /// 拿不到为空）：自动化离线失败列表直接上屏，不再只显
+  /// 一句无从下手的「失败」。
+  final String message;
 }
 
 /// 从磁力链接里取 infohash（btih 值，小写）；取不到回空。
@@ -345,12 +351,67 @@ CloudDriveFile? pan115FileForCode(List<CloudDriveFile> files, String code) {
 
 /// 提交结果：成功与否 + 任务 info_hash（响应 data 解密后
 /// 拿得到才有，拿不到为空——成功本身不靠它判断，照星辰
-/// 口径）。
+/// 口径）+ 失败原因。旧实现只留 ok，115 回的
+/// error/errno 全被丢掉，自动化离线失败 33 条只显旧文案
+/// 「磁力已获取，等待提交离线」，用户和我们都看不到真因
+/// （2026-12-15 截图）。
 class Pan115SubmitResult {
-  const Pan115SubmitResult({required this.ok, this.infoHash = ''});
+  const Pan115SubmitResult({
+    required this.ok,
+    this.infoHash = '',
+    this.message = '',
+    this.errorCode = '',
+  });
 
   final bool ok;
   final String infoHash;
+
+  /// 服务端失败原话（已拼错误码），成功/拿不到为空。
+  final String message;
+  final String errorCode;
+}
+
+/// 从 115 回包（root 或 data 对象）里提失败原因：原话键
+/// 多路兜底，错误码单列；只有码没原话也拼一句可上屏的。
+({String message, String code}) _pan115ErrorOf(Map decoded) {
+  final scopes = [
+    if (decoded['data'] is Map) decoded['data'] as Map,
+    decoded,
+  ];
+  var text = '';
+  var code = '';
+  for (final scope in scopes) {
+    if (text.isEmpty) {
+      for (final key in const [
+        'error_msg', 'error', 'message', 'msg', 'errmsg', 'reason',
+      ]) {
+        final v = scope[key];
+        if (v is String && v.trim().isNotEmpty) {
+          text = v.trim();
+          break;
+        }
+      }
+    }
+    if (code.isEmpty) {
+      for (final key in const [
+        'errno', 'errNo', 'errcode', 'error_code', 'code',
+      ]) {
+        final v = scope[key];
+        final parsed = v is num ? v.toInt() : int.tryParse('$v');
+        if (parsed != null && parsed != 0) {
+          code = '$parsed';
+          break;
+        }
+      }
+    }
+  }
+  if (text.length > 120) text = text.substring(0, 120);
+  final message = text.isEmpty
+      ? (code.isEmpty ? '' : '115接口报错（错误码 $code）')
+      : (code.isEmpty || text.contains(code)
+          ? text
+          : '$text（错误码 $code）');
+  return (message: message, code: code);
 }
 
 /// ssp 提交响应解析（照星辰 addOfflineTask）：先
@@ -366,8 +427,17 @@ Pan115SubmitResult pan115SubmitResultOf(
   try {
     final plain = m115ContentMaybeDecrypt(bodyBytes);
     final decoded = jsonDecode(utf8.decode(plain, allowMalformed: true));
-    if (decoded is! Map) return const Pan115SubmitResult(ok: false);
-    if (decoded['state'] != true) return const Pan115SubmitResult(ok: false);
+    if (decoded is! Map) {
+      return const Pan115SubmitResult(ok: false, message: '115回包无法解析');
+    }
+    if (decoded['state'] != true) {
+      final err = _pan115ErrorOf(decoded);
+      return Pan115SubmitResult(
+        ok: false,
+        message: err.message.isEmpty ? '115拒绝提交，未给原因' : err.message,
+        errorCode: err.code,
+      );
+    }
     var infoHash = '';
     final data = decoded['data'];
     if (data is Map) {
@@ -384,7 +454,7 @@ Pan115SubmitResult pan115SubmitResultOf(
     }
     return Pan115SubmitResult(ok: true, infoHash: infoHash.toLowerCase());
   } catch (_) {
-    return const Pan115SubmitResult(ok: false);
+    return const Pan115SubmitResult(ok: false, message: '115回包无法解析');
   }
 }
 
@@ -513,6 +583,19 @@ List<Pan115OfflineTask> pan115TasksOf(String body) {
         statusCode == 2 ||
         percent >= 1 ||
         (row['state_text'] ?? '').toString().contains('完成');
+    var failMessage = '';
+    for (final key in const [
+      'message', 'error_msg', 'error', 'errmsg', 'reason',
+    ]) {
+      final v = row[key];
+      if (v is String && v.trim().isNotEmpty) {
+        failMessage = v.trim();
+        break;
+      }
+    }
+    if (failMessage.isEmpty && statusCode == -1) {
+      failMessage = (row['state_text'] ?? '').toString().trim();
+    }
     tasks.add(
       Pan115OfflineTask(
         infoHash: (row['info_hash'] ?? row['infoHash'] ?? '')
@@ -522,6 +605,9 @@ List<Pan115OfflineTask> pan115TasksOf(String body) {
         percent: percent,
         done: done,
         failed: statusCode == -1,
+        message: failMessage.length > 120
+            ? failMessage.substring(0, 120)
+            : failMessage,
       ),
     );
   }
@@ -616,8 +702,9 @@ class Pan115OfflineClient {
   String _wpPathId;
 
   static final Uri _sspUrl = Uri.parse('https://clouddownload.115.com/lixianssp/');
-  static final Uri _listUrl = Uri.parse(
-    'https://clouddownload.115.com/web/?ac=task_lists&page=1&page_size=30&stat=0',
+  static Uri _listUrl(int page, int pageSize) => Uri.parse(
+    'https://clouddownload.115.com/web/'
+    '?ac=task_lists&page=$page&page_size=$pageSize&stat=0',
   );
   static final Uri _quotaUrl = Uri.parse(
     'https://clouddownload.115.com/?ac=get_quota_info',
@@ -663,11 +750,31 @@ class Pan115OfflineClient {
     return pan115SubmitResultOf(bytes);
   }
 
-  /// 当前离线任务列表（第一页 30 条，stat=0 全部，明文
-  /// web 路）。
-  Future<List<Pan115OfflineTask>> listTasks() async {
-    final body = await _send('GET', _listUrl);
+  /// 当前离线任务列表（默认第一页 30 条，stat=0 全部，
+  /// 明文 web 路）。
+  Future<List<Pan115OfflineTask>> listTasks({
+    int page = 1,
+    int pageSize = 30,
+  }) async {
+    final body = await _send('GET', _listUrl(page, pageSize));
     return pan115TasksOf(utf8.decode(body, allowMalformed: true));
+  }
+
+  /// 拉满多页任务列表（自动化离线轮询用）：离线中几十条
+  /// 时只拉第一页 30 条，排后面的任务永远轮询不到、只能
+  /// 靠搜盘兜底误判（2026-12-15 截图离线中 68 条）。满页
+  /// 才翻下一页，上限 [maxPages] 页防无限拉。
+  Future<List<Pan115OfflineTask>> listAllTasks({int maxPages = 4}) async {
+    final out = <Pan115OfflineTask>[];
+    final seen = <String>{};
+    for (var page = 1; page <= maxPages; page++) {
+      final rows = await listTasks(page: page);
+      for (final t in rows) {
+        if (seen.add('${t.infoHash}|${t.name}')) out.add(t);
+      }
+      if (rows.length < 30) break;
+    }
+    return out;
   }
 
   /// 云下载配额（总/已用）；读不齐回 null。

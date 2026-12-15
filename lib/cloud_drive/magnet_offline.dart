@@ -84,10 +84,12 @@ class MagnetOfflineSubmitter {
           successMessage,
         );
       }
-      // 接口明确回失败又没给原因：用通用兜底文案。
-      return const MagnetTapResult(
+      // 接口明确回失败：服务端原话优先，没给才通用兜底。
+      return MagnetTapResult(
         MagnetTapOutcome.failed,
-        genericFailureMessage,
+        result.message.isEmpty
+            ? genericFailureMessage
+            : '提交失败：${result.message}',
       );
     } catch (e) {
       return MagnetTapResult(MagnetTapOutcome.failed, failureMessageOf(e));
@@ -198,7 +200,9 @@ Future<List<MagnetBatchItemResult>> submitMagnetBatch(
         r.ok,
         r.ok
             ? MagnetOfflineSubmitter.successMessage
-            : MagnetOfflineSubmitter.genericFailureMessage,
+            : (r.message.isEmpty
+                ? MagnetOfflineSubmitter.genericFailureMessage
+                : '提交失败：${r.message}'),
       );
     } catch (e) {
       item = MagnetBatchItemResult(

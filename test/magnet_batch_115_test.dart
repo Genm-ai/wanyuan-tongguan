@@ -1,5 +1,7 @@
 // 115 磁力批量：提取（混合文本/分隔/去重/纯哈希/无效跳过）、
 // 逐条提交报结果、离线页剪贴板自动填+一键全部离线。
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/cloud_drive/cloud_115_offline.dart';
@@ -140,5 +142,33 @@ void main() {
       findsOneWidget,
     );
     expect(find.textContaining('成功 2 / 共 2'), findsOneWidget);
+  });
+
+  test('115提交失败回包原因与错误码不丢弃', () {
+    final r = pan115SubmitResultOf(utf8.encode(jsonEncode({
+      'state': false,
+      'errno': 10008,
+      'error_msg': '离线任务数已达上限',
+    })));
+    expect(r.ok, isFalse);
+    expect(r.errorCode, '10008');
+    expect(r.message, contains('已达上限'));
+    expect(r.message, contains('10008'));
+  });
+
+  test('115任务列表失败原因解析', () {
+    final tasks = pan115TasksOf(jsonEncode({
+      'tasks': [
+        {
+          'info_hash': 'ABC',
+          'name': 'SONE-351.mp4',
+          'status': -1,
+          'percentDone': 0,
+          'message': '磁力无资源',
+        },
+      ],
+    }));
+    expect(tasks.single.failed, isTrue);
+    expect(tasks.single.message, '磁力无资源');
   });
 }

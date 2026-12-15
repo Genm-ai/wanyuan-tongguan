@@ -2,7 +2,10 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/cloud_drive/cloud_drive_types.dart';
+import 'package:fqapp/cloud_drive/cloud_providers.dart'
+    show CloudDriveException;
 import 'package:fqapp/cloud_drive/mp_auto_offline.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   MpAutoOfflineEngine engine({
@@ -433,4 +436,96 @@ void main() {
     );
   });
 
+
+  test('提交撞115名额上限不烧重试不落失败且本轮停撞墙', () async {
+    // 截图失败33条定根：离线中68条占满名额，后面连交
+    // 3轮全被判死，文案还停在等待提交。
+    List<MpAutoTask> saved = [];
+    var calls = 0;
+    await engine(
+      tasks: const [
+        MpAutoTask(id: 'a', code: 'AAA-001', title: 'a',
+            link: 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+            message: '磁力已获取，等待提交离线'),
+        MpAutoTask(id: 'b', code: 'BBB-002', title: 'b',
+            link: 'magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+            message: '磁力已获取，等待提交离线'),
+      ],
+      submitFn: (_, _, _) async {
+        calls++;
+        throw CloudDriveException('离线任务数已达上限');
+      },
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(calls, 1);
+    expect(saved.every((t) => t.status == MpTaskStatus.waiting), isTrue);
+    expect(saved.every((t) => t.retries == 0), isTrue);
+    expect(saved.first.message, contains('已达上限'));
+    expect(saved.first.message, isNot(contains('磁力已获取')));
+  });
+
+  test('提交回任务已存在转离线中轮询不算失败', () async {
+    List<MpAutoTask> saved = [];
+    await engine(
+      poll: 'running',
+      tasks: const [
+        MpAutoTask(id: 'a', code: 'AAA-001', title: 'a',
+            link: 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'),
+      ],
+      submitFn: (_, _, _) async =>
+          throw CloudDriveException('该任务已存在'),
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(saved.single.status, MpTaskStatus.offlining);
+    expect(saved.single.retries, 0);
+    expect(saved.single.message, contains('已在115离线任务中'));
+  });
+
+  test('提交失败真因上屏覆盖旧文案耗尽落失败', () async {
+    List<MpAutoTask> saved = [];
+    await engine(
+      submitOk: false,
+      tasks: const [
+        MpAutoTask(id: 'a', code: 'AAA-001', title: 'a', retries: 3,
+            link: 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+            message: '磁力已获取，等待提交离线'),
+      ],
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(saved.single.status, MpTaskStatus.failed);
+    expect(saved.single.message, contains('接口未给原因'));
+    expect(saved.single.message, isNot(contains('等待提交')));
+  });
+
+  test('轮询失败带服务端原因上屏', () async {
+    List<MpAutoTask> saved = [];
+    await engine(
+      poll: 'failed:磁力无资源',
+      tasks: const [
+        MpAutoTask(id: 'x', code: 'A-1', title: 't', retries: 3,
+            status: MpTaskStatus.offlining),
+      ],
+      onSave: (t) => saved = t,
+    ).runOnce();
+    expect(saved.single.status, MpTaskStatus.failed);
+    expect(saved.single.message, contains('磁力无资源'));
+  });
+
+  test('手动重试有订阅的失败任务换磁力不原链重交', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = MpAutoOfflineStore();
+    await store.ensureLoaded();
+    store.subs = [codeSub];
+    store.tasks = const [
+      MpAutoTask(id: 'x', code: 'SONE-351', title: 't', retries: 3,
+          status: MpTaskStatus.failed,
+          link: 'magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+          message: '提交失败'),
+    ];
+    await store.retryTask('x');
+    expect(store.tasks.single.status, MpTaskStatus.waiting);
+    expect(store.tasks.single.link, isEmpty);
+    expect(store.tasks.single.failedLink, contains('AAAA'));
+    expect(store.tasks.single.message, contains('换一条磁力'));
+  });
 }
