@@ -680,7 +680,7 @@ class _CloudDriveBodyState extends State<CloudDriveBody> {
                 leading: const Icon(Icons.auto_awesome),
                 title: const Text('自动化离线'),
                 subtitle: const Text(
-                  '订阅女优/番号自动离线入库通知群里；段德收磁力自动建任务',
+                  '订阅女优/番号自动离线，入库私发通知本人；段德收磁力自动建任务',
                 ),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => Navigator.of(context).push(

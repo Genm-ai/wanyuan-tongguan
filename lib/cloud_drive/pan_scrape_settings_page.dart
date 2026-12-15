@@ -269,10 +269,10 @@ class _PanScrapeSettingsPageState extends State<PanScrapeSettingsPage> {
             ),
             CheckboxListTile(
               key: const ValueKey('pan-setting-tg-notify'),
-              title: const Text('入库通知发鸿蒙群'),
+              title: const Text('入库通知私发本人'),
               subtitle: const Text(
-                '网盘刮削新入库的作品由机器人发到鸿蒙群'
-                '（封面+标题+番号+女优），批量合并一条汇总防刷屏',
+                '网盘刮削新入库的作品由机器人私发绑定本人，不发群'
+                '（封面+标题+番号+女优），每部一条封面卡',
               ),
               value: _settings.tgNotifyGroup,
               onChanged: (v) =>
