@@ -188,8 +188,7 @@ void main() {
     await pumpUntilFound(tester, row);
     await tester.longPress(row);
     // 给可能的异步卸载流留出跑完的时间窗：确认框始终不许出现。
-    // （卡上没挂长按处理：长按抬手至多按点按处理选中该站、关弹窗，
-    // 绝不许走卸载。）
+    // （插件站长按只提示去「我的 → 插件管理」，绝不许在弹窗里卸包。）
     for (var i = 0; i < 10; i++) {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 100)),

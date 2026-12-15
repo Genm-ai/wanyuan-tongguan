@@ -11,8 +11,9 @@ import 'package:fqapp/widgets/site_grid_dialog.dart';
 
 /// 共用区验收（2026-12-05 海阔移植一期）：
 /// 插件区里海阔站与原插件站同区共存；海阔条目点选回带 `hiker:`
-/// 标记的 id（宿主据此开运行页）；长按海阔条目出菜单（分享/卸载）；
-/// 卸载确认后条目当场消失；原插件站条目与点选路径不变（回归）。
+/// 标记的 id（宿主据此开运行页）；长按海阔条目直接卸载该站
+/// （2026-12-15 用户令），分享在编辑态点卡菜单；卸载确认后条目
+/// 当场消失进回收站；原插件站条目与点选路径不变（回归）。
 /// 海阔仓库真身（落盘）在 hiker_core_chain_test 里验真删；本文件
 /// 的卸载/分享走注入回调，验的是弹窗分发本身。
 void main() {
@@ -151,7 +152,10 @@ void main() {
       tester,
       find.byKey(const ValueKey('site-grid-row-idj_demo')),
     );
-    expect(find.byKey(const ValueKey('site-grid-row-idj_demo')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('site-grid-row-idj_demo')),
+      findsOneWidget,
+    );
     expect(
       find.byKey(const ValueKey('site-grid-row-hiker:abc123def456')),
       findsOneWidget,
@@ -179,32 +183,34 @@ void main() {
     expect(dialogResult, 'idj_demo');
   });
 
-  testWidgets('长按海阔条目 → 分享：口令进剪切板并给中文提示', (tester) async {
+  testWidgets('编辑态点海阔条目 → 分享：口令进剪切板并给中文提示', (tester) async {
     await openDialog(tester);
     final row = find.byKey(const ValueKey('site-grid-row-hiker:abc123def456'));
     await pumpUntilFound(tester, row);
-    await tester.longPress(row);
-    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('site-grid-edit-toggle')));
+    // 编辑态站卡抖动动画常驻，pumpAndSettle 永不落定，定步 pump。
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(row);
+    await tester.pump(const Duration(milliseconds: 400));
     expect(find.byKey(const ValueKey('site-grid-hiker-menu')), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('site-grid-hiker-share')));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 600));
     expect(sharedEntry?.id, 'hiker:abc123def456');
     expect(clipboardText, contains('￥home_rule￥'));
     // 剪贴板里是 ￥ 长口令（短码没传上去的回落形），提示如实说长口令。
-    expect(
-      find.text('云端短码这次没传上去（网络），已复制长口令，粘贴照样能导入'),
-      findsOneWidget,
-    );
+    expect(find.text('云端短码这次没传上去（网络），已复制长口令，粘贴照样能导入'), findsOneWidget);
   });
 
-  testWidgets('长按海阔条目 → 卸载：确认后条目当场消失', (tester) async {
+  testWidgets('长按海阔条目 → 直接卸载该站：确认后条目当场消失', (tester) async {
     await openDialog(tester);
     final row = find.byKey(const ValueKey('site-grid-row-hiker:abc123def456'));
     await pumpUntilFound(tester, row);
+    await tester.ensureVisible(row);
+    await tester.pumpAndSettle();
     await tester.longPress(row);
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('site-grid-hiker-uninstall')));
-    await tester.pumpAndSettle();
+    // 不出菜单、不进编辑态：直接弹被按住那个站的卸载确认。
+    expect(find.byKey(const ValueKey('site-grid-hiker-menu')), findsNothing);
     expect(
       find.byKey(const ValueKey('site-grid-hiker-uninstall-confirm')),
       findsOneWidget,
@@ -213,12 +219,13 @@ void main() {
       find.byKey(const ValueKey('site-grid-hiker-uninstall-ok')),
     );
     await tester.pumpAndSettle();
-    expect(uninstalledEntry?.id, 'hiker:abc123def456');
+    // 进回收站软删：真删回调还没调，列表消失。
+    expect(uninstalledEntry, isNull);
     expect(
       find.byKey(const ValueKey('site-grid-row-hiker:abc123def456')),
       findsNothing,
     );
-    expect(find.text('已卸载「海阔演示站」'), findsOneWidget);
+    expect(find.text('「海阔演示站」已移入回收站，可恢复'), findsOneWidget);
   });
 
   testWidgets('长按插件站不出海阔菜单（分发不串）', (tester) async {

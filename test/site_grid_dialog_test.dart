@@ -7,7 +7,7 @@ import 'package:fqapp/services/site_recycle_bin.dart';
 import 'package:fqapp/widgets/site_grid_dialog.dart';
 
 /// 切换站点弹窗测试：成人/普通两区、区签切区、左右滑切区、
-/// 搜索跨区、长按编辑态卸载进回收站、当前站回落纯函数。
+/// 搜索跨区、长按哪个站就卸载哪个进回收站、当前站回落纯函数。
 
 const _entries = <SiteGridEntry>[
   (
@@ -210,8 +210,8 @@ void main() {
     });
   });
 
-  group('长按编辑态与回收站', () {
-    testWidgets('长按进编辑态，点卸载角标进回收站，可恢复', (tester) async {
+  group('长按卸载与回收站', () {
+    testWidgets('长按哪个站就卸载哪个：直达确认进回收站，可恢复', (tester) async {
       final deleted = <SiteGridEntry>[];
       await _pumpHost(
         tester,
@@ -228,17 +228,14 @@ void main() {
       await tester.ensureVisible(find.text('导入影视站'));
       await tester.pumpAndSettle();
       await tester.longPress(find.text('导入影视站'));
-      await tester.pump();
-      // 编辑态：卸载角标出现。
+      await tester.pump(const Duration(milliseconds: 400));
+      // 不进编辑态、不出卸载角标：直接弹被按住那个站的卸载确认。
       expect(
         find.byKey(const ValueKey('site-grid-uninstall-i-video')),
-        findsOneWidget,
+        findsNothing,
       );
-      await tester.tap(
-        find.byKey(const ValueKey('site-grid-uninstall-i-video')),
-      );
-      await tester.pump(const Duration(milliseconds: 400));
       expect(find.text('删除导入站'), findsOneWidget);
+      expect(find.textContaining('「导入影视站」'), findsOneWidget);
 
       await tester.tap(
         find.byKey(const ValueKey('site-grid-delete-confirm-ok')),
@@ -247,11 +244,11 @@ void main() {
       // 进回收站软删：真删回调还没调，列表消失。
       expect(deleted, isEmpty);
       expect(find.text('导入影视站'), findsNothing);
+      // 只卸被按住的那个，邻站不动。
+      expect(find.text('导入短剧站'), findsOneWidget);
       expect(SiteRecycleBin.instance.count, 1);
 
       // 点回收站弹窗口，恢复回原位置。
-      await tester.tap(find.byKey(const ValueKey('site-grid-edit-toggle')));
-      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('site-grid-recycle-bin')));
       await tester.pumpAndSettle();
       expect(
@@ -279,7 +276,8 @@ void main() {
       await _openDialog(tester);
       await tester.ensureVisible(find.text('导入影视站'));
       await tester.pumpAndSettle();
-      await tester.longPress(find.text('导入影视站'));
+      // 编辑态从顶栏「编辑」进（长按已恢复为直接卸载该站）。
+      await tester.tap(find.byKey(const ValueKey('site-grid-edit-toggle')));
       await tester.pump();
       // 即时 Draggable 会吃掉上下滑动致列表滚不动；须长按拖动。
       expect(find.byType(LongPressDraggable<SiteGridEntry>), findsWidgets);
@@ -300,11 +298,8 @@ void main() {
       await tester.ensureVisible(find.text('导入影视站'));
       await tester.pumpAndSettle();
       await tester.longPress(find.text('导入影视站'));
-      await tester.pump();
-      await tester.tap(
-        find.byKey(const ValueKey('site-grid-uninstall-i-video')),
-      );
       await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('删除导入站'), findsOneWidget);
       await tester.tap(
         find.byKey(const ValueKey('site-grid-delete-confirm-cancel')),
       );

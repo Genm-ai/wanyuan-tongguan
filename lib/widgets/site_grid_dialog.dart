@@ -142,9 +142,10 @@ Future<bool> deleteSiteGridEntry(SiteGridEntry entry) async {
 ///
 /// 区签栏（内置区 / 导入区，启用插件区时加插件区，带站数）在顶栏
 /// 下方，点签或左右滑切区；区内再按短剧 / 视频 / 午夜分组（组标题
-/// 「名 + 空格 + 数」）。搜索框只过滤活动区内的站。长按站名删/藏
-/// （见 [deleteSiteGridEntry]，确认框由弹窗内弹，导入站删、内置站
-/// 藏）；插件站不在弹窗里挂长按——卸载去「我的 → 插件管理」。
+/// 「名 + 空格 + 数」）。搜索框只过滤活动区内的站。长按哪个站点
+/// 就卸载哪个（见 [deleteSiteGridEntry]，确认框由弹窗内弹，导入站
+/// 删、内置站卸载进回收站）；插件站长按只提示去「我的 → 插件
+/// 管理」卸载。编辑态从顶栏「编辑」进（拖动排序/点卡菜单）。
 Future<String?> showSiteGridDialog({
   required BuildContext context,
   required List<SiteGridEntry> sites,
@@ -1061,25 +1062,41 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     await _recycleEntries([entry], '长按卸载');
   }
 
-  /// 插件站永不挂长按（管理只留「我的 → 插件管理」一处）；其余站
+  /// 插件站不走弹窗卸载（管理只留「我的 → 插件管理」一处）；其余站
   /// 有删/藏执行入口时才挂。
   bool _canDelete(SiteGridEntry entry) =>
       entry.zone != SiteGridZone.plugin && widget.onDeleteSite != null;
 
-  /// 海阔条目挂长按菜单（卸载/分享）：只在调用方开了并区并给了
-  /// 回调时。海阔条目同在插件区，但不走插件站那套「弹窗不挂
-  /// 长按」的口径——用户 2026-12-05 令海阔站长按卸载/分享就挂
-  /// 在这个共用区里。
+  /// 长按卸载（2026-12-15 用户令恢复以前那个：按住哪个站点就卸载
+  /// 哪个）。普通态长按直接弹该站的卸载确认，不再先长按进编辑态
+  /// 再点角标；编辑态仍从顶栏「编辑」进，拖动排序与点卡菜单
+  /// （爬取/分享/导出/改区）都在编辑态。批量态长按不挂（点卡勾选）。
+  /// 插件站长按只提示去插件管理，不在弹窗里卸包。
+  VoidCallback? _longPressHandler(SiteGridEntry entry) {
+    if (_batchMode || _editMode) return null;
+    if (_canHikerMenu(entry)) {
+      if (widget.onUninstallHiker == null) return null;
+      return () => unawaited(_confirmUninstallHiker(entry));
+    }
+    if (_canDelete(entry)) {
+      return () => unawaited(_confirmDelete(entry));
+    }
+    if (entry.zone == SiteGridZone.plugin) {
+      return () => _snackHere('插件站卸载去「我的 → 插件管理」');
+    }
+    return null;
+  }
+
+  /// 海阔条目判定：只在调用方开了并区并给了回调时。海阔条目同在
+  /// 插件区，但不走插件站那套「弹窗不卸载」的口径——长按直接卸
+  /// 该海阔站，分享/导出在编辑态点卡菜单里。
   bool _canHikerMenu(SiteGridEntry entry) =>
       widget.enableHikerInPluginZone &&
       isHikerSiteId(entry.id) &&
       (widget.onUninstallHiker != null || widget.onShareHiker != null);
 
-  /// 非内置区条目的长按菜单：爬取数据（调用方给了回调时）、
-  /// 海阔站的分享/导出/卸载、导入站的删除。内置区长按仍是原来的
-  /// 隐藏确认，行为不变。
-
-  /// 单个站长按菜单：爬取数据 / 分享 / 导出规则 / 卸载 / 删除。
+  /// 单个站菜单（编辑态点卡出）：爬取数据 / 分享 / 导出规则 /
+  /// 改区 / 卸载 / 删除。普通态长按不走菜单，直接卸载该站。
   Future<void> _showSiteMenu(SiteGridEntry entry) async {
     final canCrawl =
         widget.onCrawlSite != null && entry.zone != SiteGridZone.builtin;
@@ -1642,7 +1659,7 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
                 Text(
                   _editMode
                       ? '上下滑动选站，点左上角角标卸载到回收站；长按住拖动排序自动补位，拖到成人/普通页签改区，点「完成」退出'
-                      : '长按站点进编辑态可拖动排序/卸载，右上角可批量管理',
+                      : '长按哪个站点就卸载哪个，点「编辑」可拖动排序，右上角可批量管理',
                   style: TextStyle(fontSize: 12, color: moyiMutedOnDark),
                 ),
               ],
@@ -1816,8 +1833,9 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     );
   }
 
-  /// 站卡拖动包装：长按进编辑态并直接拖（苹果桌面同款），
-  /// 编辑态内按住即拖；拖过其他站自动换位补位，松手落位保存。
+  /// 站卡拖动包装：编辑态（顶栏「编辑」进）内长按拖动排序，
+  /// 拖过其他站自动换位补位，松手落位保存。普通态不拖，长按
+  /// 直接卸载该站。
   Widget _draggableTile(
     SiteGridEntry entry,
     Color selectedColor,
@@ -1847,7 +1865,7 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     }
 
     if (!_editMode) {
-      // 长按先进编辑态（站卡 InkWell onLongPress），编辑态内拖动。
+      // 普通态不挂拖动：长按走站卡 onLongPress 直接卸载该站。
       return tile;
     }
     if (_editMode) {
@@ -2147,9 +2165,7 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
           : _editMode
           ? () => _showSiteMenu(entry)
           : () => Navigator.pop(context, entry.id),
-      onLongPress: _batchMode || _editMode
-          ? null
-          : () => setState(() => _editMode = true),
+      onLongPress: _longPressHandler(entry),
       borderRadius: BorderRadius.circular(12),
       child: Container(
         decoration: BoxDecoration(
