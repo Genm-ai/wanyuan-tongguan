@@ -2997,6 +2997,7 @@ class SourceRegistry {
         return PySiteContentClient(
           path,
           ext: custom.extra['ext'] as String? ?? '',
+          siteKey: custom.id,
         );
       }
       if (custom.kind == SourceKind.jsImport) {

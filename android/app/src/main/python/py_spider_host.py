@@ -256,10 +256,13 @@ def cf_fetch_bytes(url, headers_json="{}"):
 
 
 class _FetchResult(str):
-    def __new__(cls, body, status=200, headers=None, url=""):
+    def __new__(cls, body, status=200, headers=None, url="", raw=None):
         obj = super().__new__(cls, body)
         obj.text = body
-        obj.content = body.encode("utf-8", "ignore")
+        # 原始字节单独留一份：正文先 decode 再 encode 回去，二进制
+        # （图片/加密正文）会被 utf-8 ignore 吃掉字节，net 的
+        # buffer=3 / openStream / download 必须拿真字节。
+        obj.content = raw if raw is not None else body.encode("utf-8", "ignore")
         obj.status_code = status
         obj.headers = dict(headers or {})
         obj.url = url
@@ -324,18 +327,28 @@ def _is_cf_challenge(result):
     )
 
 
-def _do_http_urllib(method, url, hdrs, data, timeout):
+def _do_http_urllib(method, url, hdrs, data, timeout, redirect=True):
     import urllib.error
     import urllib.request
 
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method.upper())
+    opener = None
+    if not redirect:
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+
+        opener = urllib.request.build_opener(_NoRedirect)
+    open_fn = opener.open if opener is not None else urllib.request.urlopen
     try:
-        with urllib.request.urlopen(req, timeout=_norm_timeout(timeout)) as resp:
-            body = resp.read().decode("utf-8", "ignore")
-            return _FetchResult(body, resp.status, dict(resp.headers), resp.url)
+        with open_fn(req, timeout=_norm_timeout(timeout)) as resp:
+            raw = resp.read()
+            body = raw.decode("utf-8", "ignore")
+            return _FetchResult(body, resp.status, dict(resp.headers), resp.url, raw)
     except urllib.error.HTTPError as err:
-        body = err.read().decode("utf-8", "ignore")
-        return _FetchResult(body, err.code, dict(err.headers), url)
+        raw = err.read()
+        body = raw.decode("utf-8", "ignore")
+        return _FetchResult(body, err.code, dict(err.headers), url, raw)
 
 
 # Cloudflare 托管挑战（managed challenge）在手机上只有一条真能过的路：
@@ -409,7 +422,7 @@ def _do_http_cloudscraper(method, url, hdrs, data, timeout):
         )
         body = resp.text
         headers = dict(resp.headers) if resp.headers is not None else {}
-        return _FetchResult(body, resp.status_code, headers, resp.url)
+        return _FetchResult(body, resp.status_code, headers, resp.url, resp.content)
     except Exception:
         return None
 
@@ -433,7 +446,9 @@ def _do_http_curl(method, url, hdrs, data, timeout):
             )
             body = resp.text
             headers = dict(resp.headers) if resp.headers is not None else {}
-            return _FetchResult(body, resp.status_code, headers, resp.url)
+            return _FetchResult(
+                body, resp.status_code, headers, resp.url, resp.content
+            )
         finally:
             try:
                 session.close()
@@ -485,7 +500,16 @@ def _fill_default_headers(hdrs, url):
     return hdrs
 
 
-def _do_http(method, url, headers=None, cookies=None, data=None, payload=None, timeout=None):
+def _do_http(
+    method,
+    url,
+    headers=None,
+    cookies=None,
+    data=None,
+    payload=None,
+    timeout=None,
+    redirect=True,
+):
     hdrs = dict(headers or {})
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
@@ -504,7 +528,7 @@ def _do_http(method, url, headers=None, cookies=None, data=None, payload=None, t
     last_error = None
     for attempt in range(2):
         try:
-            result = _do_http_urllib(method, url, hdrs, data, timeout)
+            result = _do_http_urllib(method, url, hdrs, data, timeout, redirect)
             break
         except Exception as error:
             last_error = error
@@ -513,11 +537,15 @@ def _do_http(method, url, headers=None, cookies=None, data=None, payload=None, t
                 import time
                 time.sleep(0.6)
     if result is None:
-        disguised = _do_http_disguised(method, url, hdrs, data, timeout)
+        # 不跟随重定向时伪装通道（requests 系默认跟随）不能顶上，
+        # 否则蜘蛛要的 302 本体被换成落地页。
+        disguised = (
+            _do_http_disguised(method, url, hdrs, data, timeout) if redirect else None
+        )
         if disguised is not None:
             return disguised
         raise last_error
-    if _is_cf_challenge(result):
+    if redirect and _is_cf_challenge(result):
         disguised = _do_http_disguised(method, url, hdrs, data, timeout)
         if disguised is not None:
             return disguised
@@ -732,6 +760,677 @@ def _ensure_crypto_shim():
 _cache_file_lock = threading.Lock()
 
 
+# ---------------------------------------------------------------------------
+# 宿主注入对象（CatVod 新 API，2026-12-15 补齐）
+#
+# 新写法蜘蛛不再自己 import requests 取页，而是靠宿主在 init 前注入
+# self.net / self.local / self.dialog / self.js / self.loadModule /
+# self.loadSpider。咱们桥此前只给了旧的 fetch/post/getCache，imported_py
+# 里的新站（禁果短剧 site_24.py、短剧one one.py）一进 catalog 就
+# AttributeError: 'Spider' object has no attribute 'net' 整站打不开。
+# 这里按新 API 口径把注入对象补齐，底层仍走既有 _do_http 链
+# （重试补头 + cloudscraper 过盾），不另开一条网络路。
+# ---------------------------------------------------------------------------
+
+
+class _NetResponse(dict):
+    """net.req 的回包：dict 形态（error/code/content/headers/
+    contentType/url），另挂属性别名兼容顺手写 .text/.status_code 的站。"""
+
+    @property
+    def text(self):
+        content = self.get("content")
+        if isinstance(content, bytes):
+            return content.decode("utf-8", "ignore")
+        return "" if content is None else str(content)
+
+    @property
+    def content(self):
+        return self.get("content")
+
+    @property
+    def status_code(self):
+        return self.get("code") or 0
+
+    @property
+    def headers(self):
+        return self.get("headers") or {}
+
+    @property
+    def url(self):
+        return self.get("url") or ""
+
+    def json(self):
+        return json.loads(self.text)
+
+
+class _StreamReader:
+    """net.openStream 的 reader：read(size) 逐块回 bytes，结束回 None。"""
+
+    def __init__(self, data, code=200, headers=None, url=""):
+        self._data = data or b""
+        self._pos = 0
+        self.code = code
+        self.headers = dict(headers or {})
+        self.url = url
+        self.contentType = self.headers.get("Content-Type", "") or self.headers.get(
+            "content-type", ""
+        )
+        self._closed = False
+
+    def read(self, size=65536):
+        if self._closed or self._pos >= len(self._data):
+            return None
+        try:
+            size = int(size)
+        except Exception:
+            size = 65536
+        size = min(max(size, 1), 1048576)
+        chunk = self._data[self._pos : self._pos + size]
+        self._pos += len(chunk)
+        return chunk
+
+    def close(self):
+        self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+        return False
+
+
+class _WsConnection:
+    """net.connect 的连接句柄：send 回布尔，close/cancel 停。"""
+
+    def __init__(self, ws):
+        self._ws = ws
+        self._closed = False
+
+    def send(self, data):
+        if self._closed:
+            return False
+        try:
+            self._ws.send(data)
+            return True
+        except Exception:
+            return False
+
+    def close(self):
+        self._closed = True
+        try:
+            self._ws.close()
+        except Exception:
+            pass
+
+    def cancel(self):
+        self.close()
+
+
+class _NetBridge:
+    """self.net：req/json/session/batch/map/cached/stream/download/ws。
+
+    Cookie 罐按实例隔离：主 net 一份，session() 子会话各自一份，
+    关子会话不影响父站点。options 口径与 CatVod 新 API 一致：
+    params/headers/method/postType/data/body/buffer/timeout(毫秒)/
+    callTimeout/redirect/cookie。
+    """
+
+    def __init__(self):
+        self._cookies = {}  # host -> {name: value}
+        self._cookie_lock = threading.Lock()
+        self._cache = {}  # key -> (expire_at, value)
+        self._cache_lock = threading.Lock()
+        self._closed = False
+
+    # -- 基础请求 ------------------------------------------------------
+    def req(self, url, options=None):
+        opts = dict(options or {})
+        if opts.get("async") is not None or opts.get("complete") is not None:
+            return _NetResponse(
+                error="net.req 不支持 async/complete 选项",
+                code=0,
+                content="",
+                headers={},
+                contentType="",
+                url=str(url or ""),
+            )
+        try:
+            full_url = self._with_params(str(url or ""), opts.get("params"))
+            headers = {
+                str(k): str(v) for k, v in dict(opts.get("headers") or {}).items()
+            }
+            data = self._encode_body(opts, headers)
+            method = str(opts.get("method") or "").upper()
+            if not method:
+                method = "POST" if data is not None else "GET"
+            if method in ("GET", "HEAD"):
+                data = None
+            timeout_ms = opts.get("timeout", 10000)
+            call_ms = opts.get("callTimeout")
+            if call_ms:
+                try:
+                    timeout_ms = min(float(timeout_ms), float(call_ms))
+                except Exception:
+                    pass
+            timeout = _norm_timeout(float(timeout_ms) / 1000.0)
+            use_cookie = bool(opts.get("cookie"))
+            if use_cookie:
+                cookie = self._cookie_header(full_url)
+                if cookie and not any(
+                    k.lower() == "cookie" for k in headers
+                ):
+                    headers["Cookie"] = cookie
+            result = _do_http(
+                method,
+                full_url,
+                headers=headers,
+                data=data,
+                timeout=timeout,
+                redirect=opts.get("redirect") != 0,
+            )
+        except Exception as error:
+            return _NetResponse(
+                error=str(error) or type(error).__name__,
+                code=0,
+                content="",
+                headers={},
+                contentType="",
+                url=str(url or ""),
+            )
+        if use_cookie:
+            self._store_cookies(full_url, result.headers)
+        raw = result.content or b""
+        buffer_mode = opts.get("buffer") or 0
+        if buffer_mode == 1:
+            content = list(raw)
+        elif buffer_mode == 2:
+            content = base64.b64encode(raw).decode("ascii")
+        elif buffer_mode == 3:
+            content = raw
+        else:
+            content = result.text
+        resp_headers = dict(result.headers or {})
+        content_type = ""
+        for key, value in resp_headers.items():
+            if str(key).lower() == "content-type":
+                content_type = str(value)
+                break
+        return _NetResponse(
+            code=int(result.status_code or 0),
+            content=content,
+            headers=resp_headers,
+            contentType=content_type,
+            url=result.url or full_url,
+        )
+
+    def json(self, url, options=None):
+        result = self.req(url, options)
+        if result.get("error"):
+            raise RuntimeError(str(result["error"]))
+        code = int(result.get("code") or 0)
+        if not 200 <= code < 300:
+            raise RuntimeError("HTTP %s" % code)
+        return json.loads(result.text)
+
+    # 顺手别名：个别站把 net 当 requests 用
+    def get(self, url, options=None):
+        return self.req(url, options)
+
+    def post(self, url, options=None):
+        opts = dict(options or {})
+        opts.setdefault("method", "POST")
+        return self.req(url, opts)
+
+    def request(self, method, url, options=None):
+        opts = dict(options or {})
+        opts["method"] = method
+        return self.req(url, opts)
+
+    @staticmethod
+    def _with_params(url, params):
+        if not params:
+            return url
+        from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+        pairs = []
+        if isinstance(params, dict):
+            items = params.items()
+        else:
+            items = params
+        for key, value in items:
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    if item is not None:
+                        pairs.append((str(key), str(item)))
+            else:
+                pairs.append((str(key), str(value)))
+        if not pairs:
+            return url
+        parts = urlsplit(url)
+        existing = parse_qsl(parts.query, keep_blank_values=True)
+        query = urlencode(existing + pairs)
+        return urlunsplit(
+            (parts.scheme, parts.netloc, parts.path, query, parts.fragment)
+        )
+
+    @staticmethod
+    def _encode_body(opts, headers):
+        if "data" in opts and "body" in opts:
+            raise ValueError("data 与 body 互斥，只能传一个")
+        if "body" in opts and opts["body"] is not None:
+            body = opts["body"]
+            if isinstance(body, (bytes, bytearray)):
+                return bytes(body)
+            if isinstance(body, (list, tuple)):
+                return bytes(bytearray(int(b) & 0xFF for b in body))
+            return str(body).encode("utf-8")
+        if "data" not in opts or opts["data"] is None:
+            return None
+        data = opts["data"]
+        post_type = str(opts.get("postType") or "json").lower()
+        if post_type == "form":
+            from urllib.parse import urlencode
+
+            fields = {
+                str(k): str(v).strip()
+                for k, v in dict(data).items()
+                if v is not None
+            }
+            headers.setdefault(
+                "Content-Type", "application/x-www-form-urlencoded"
+            )
+            return urlencode(fields).encode("utf-8")
+        if post_type == "form-data":
+            boundary = "----huoyi%d" % int(time.time() * 1000)
+            chunks = []
+            for key, value in dict(data).items():
+                if value is None:
+                    continue
+                chunks.append(
+                    (
+                        "--%s\r\nContent-Disposition: form-data; "
+                        'name="%s"\r\n\r\n%s\r\n'
+                        % (boundary, key, str(value).strip())
+                    ).encode("utf-8")
+                )
+            chunks.append(("--%s--\r\n" % boundary).encode("utf-8"))
+            headers.setdefault(
+                "Content-Type", "multipart/form-data; boundary=%s" % boundary
+            )
+            return b"".join(chunks)
+        headers.setdefault("Content-Type", "application/json")
+        return json.dumps(data, ensure_ascii=False).encode("utf-8")
+
+    # -- Cookie / UA ---------------------------------------------------
+    @staticmethod
+    def _host_of(url):
+        try:
+            from urllib.parse import urlsplit
+
+            return urlsplit(str(url or "")).hostname or ""
+        except Exception:
+            return ""
+
+    def _cookie_header(self, url):
+        host = self._host_of(url)
+        with self._cookie_lock:
+            jar = dict(self._cookies.get(host) or {})
+        return "; ".join("%s=%s" % item for item in jar.items())
+
+    def _store_cookies(self, url, headers):
+        host = self._host_of(url)
+        if not host:
+            return
+        for key, value in dict(headers or {}).items():
+            if str(key).lower() == "set-cookie":
+                self.setCookie(url, str(value))
+
+    def getCookie(self, url):
+        return self._cookie_header(url)
+
+    def setCookie(self, url, cookie):
+        host = self._host_of(url)
+        text = str(cookie or "").strip()
+        if not host or "=" not in text:
+            return False
+        first = text.split(";", 1)[0].strip()
+        name, _, value = first.partition("=")
+        name = name.strip()
+        if not name:
+            return False
+        expired = "max-age=0" in text.lower().replace(" ", "")
+        with self._cookie_lock:
+            jar = self._cookies.setdefault(host, {})
+            if expired:
+                jar.pop(name, None)
+            else:
+                jar[name] = value.strip()
+        return True
+
+    def getUserAgent(self):
+        return _DEFAULT_UA
+
+    # -- Session -------------------------------------------------------
+    def session(self):
+        return _NetSession(self)
+
+    def close(self):
+        # 共用 self.net 不许被子蜘蛛关掉：主 net 的 close 是空操作，
+        # 子 session 用自己的 close。
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    # -- 并发 ----------------------------------------------------------
+    def batch(self, requests, concurrency=4):
+        items = list(requests or [])
+        if not items:
+            return []
+
+        def run(item):
+            if isinstance(item, dict):
+                return self.req(item.get("url") or "", item.get("options"))
+            if isinstance(item, (list, tuple)) and item:
+                return self.req(item[0], item[1] if len(item) > 1 else None)
+            return self.req(str(item))
+
+        return self._parallel(items, lambda item, index: run(item), concurrency)
+
+    def map(self, items, mapper, concurrency=4):
+        return self._parallel(list(items or []), mapper, concurrency)
+
+    @staticmethod
+    def _parallel(items, fn, concurrency):
+        if not items:
+            return []
+        try:
+            workers = int(concurrency or 4)
+        except Exception:
+            workers = 4
+        workers = min(max(workers, 1), 16, len(items))
+        if workers == 1:
+            return [fn(item, index) for index, item in enumerate(items)]
+        from concurrent.futures import ThreadPoolExecutor
+
+        results = [None] * len(items)
+        first_error = []
+
+        def task(index, item):
+            try:
+                results[index] = fn(item, index)
+            except Exception as error:
+                if not first_error:
+                    first_error.append(error)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(task, index, item) for index, item in enumerate(items)
+            ]
+            for future in futures:
+                future.result()
+        if first_error:
+            raise first_error[0]
+        return results
+
+    def sleep(self, ms):
+        try:
+            time.sleep(max(float(ms), 0.0) / 1000.0)
+        except Exception:
+            pass
+
+    # -- TTL 缓存 ------------------------------------------------------
+    def cached(self, key, options, loader):
+        opts = dict(options or {})
+        ttl_ms = opts.get("ttl")
+        if ttl_ms is None:
+            raise ValueError("net.cached 必须给 ttl（毫秒）")
+        ttl = float(ttl_ms) / 1000.0
+        if ttl <= 0:
+            return loader()
+        now = time.time()
+        with self._cache_lock:
+            entry = self._cache.get(str(key))
+        if entry is not None and entry[0] > now:
+            return entry[1]
+        if entry is not None and opts.get("stale", True):
+            self.refresh(key, options, loader)
+            return entry[1]
+        value = loader()
+        with self._cache_lock:
+            self._cache[str(key)] = (time.time() + ttl, value)
+        return value
+
+    def cachedText(self, key, options, loader):
+        value = self.cached(key, options, loader)
+        if isinstance(value, str):
+            return value
+        return json.dumps(value, ensure_ascii=False)
+
+    def peek(self, key):
+        with self._cache_lock:
+            entry = self._cache.get(str(key))
+        return entry[1] if entry is not None else None
+
+    def refresh(self, key, options, loader):
+        opts = dict(options or {})
+        ttl = float(opts.get("ttl") or 0) / 1000.0
+
+        def run():
+            try:
+                value = loader()
+            except Exception:
+                return
+            with self._cache_lock:
+                self._cache[str(key)] = (time.time() + ttl, value)
+
+        threading.Thread(target=run, daemon=True).start()
+        return self.peek(key)
+
+    def clearCache(self, key=None):
+        with self._cache_lock:
+            if key is None:
+                self._cache.clear()
+            else:
+                self._cache.pop(str(key), None)
+
+    # -- 流 / 下载 -----------------------------------------------------
+    def openStream(self, url, options=None):
+        opts = dict(options or {})
+        opts["buffer"] = 3
+        result = self.req(url, opts)
+        if result.get("error"):
+            raise RuntimeError(str(result["error"]))
+        return _StreamReader(
+            result.get("content") or b"",
+            code=int(result.get("code") or 0),
+            headers=result.get("headers") or {},
+            url=result.get("url") or str(url or ""),
+        )
+
+    def stream(self, source, options=None):
+        if isinstance(source, str):
+            opts = dict(options or {})
+            opts["buffer"] = 3
+            result = self.req(source, opts)
+            if result.get("error"):
+                raise RuntimeError(str(result["error"]))
+            return {
+                "code": int(result.get("code") or 0),
+                "contentType": result.get("contentType") or "",
+                "stream": result.get("content") or b"",
+                "headers": result.get("headers") or {},
+            }
+        iterable = source() if callable(source) else source
+        chunks = []
+        for chunk in iterable:
+            if chunk is None:
+                continue
+            if isinstance(chunk, str):
+                chunks.append(chunk.encode("utf-8"))
+            else:
+                chunks.append(bytes(chunk))
+        return b"".join(chunks)
+
+    def download(self, url, path, options=None):
+        opts = dict(options or {})
+        req_opts = {
+            k: v
+            for k, v in opts.items()
+            if k not in ("maxBytes", "size", "threads")
+        }
+        req_opts["buffer"] = 3
+        result = self.req(url, req_opts)
+        if result.get("error"):
+            raise RuntimeError(str(result["error"]))
+        data = result.get("content") or b""
+        max_bytes = opts.get("maxBytes")
+        if max_bytes and len(data) > int(max_bytes):
+            raise RuntimeError("下载超过 maxBytes 上限")
+        expected = opts.get("size")
+        if expected and len(data) != int(expected):
+            raise RuntimeError("下载大小与预期不符")
+        parent = os.path.dirname(os.path.abspath(str(path)))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(str(path), "wb") as handle:
+            handle.write(data)
+        return True
+
+    # -- WebSocket -----------------------------------------------------
+    def ws(self, url, options=None):
+        opts = dict(options or {})
+        try:
+            import websocket
+        except Exception:
+            return _NetResponse(
+                error="websocket-client 不可用", code=0, content=""
+            )
+        headers = [
+            "%s: %s" % item
+            for item in dict(opts.get("headers") or {}).items()
+        ]
+        timeout = _norm_timeout(float(opts.get("timeout") or 10000) / 1000.0)
+        try:
+            conn = websocket.create_connection(
+                str(url), header=headers, timeout=timeout
+            )
+            try:
+                if opts.get("body") is not None:
+                    conn.send(opts["body"])
+                elif opts.get("data") is not None:
+                    conn.send(json.dumps(opts["data"], ensure_ascii=False))
+                content = conn.recv()
+            finally:
+                conn.close()
+        except Exception as error:
+            return _NetResponse(error=str(error), code=0, content="")
+        return _NetResponse(code=101, content=content, headers={}, contentType="")
+
+    def connect(self, url, options, callback):
+        opts = dict(options or {})
+        try:
+            import websocket
+        except Exception as error:
+            raise RuntimeError("websocket-client 不可用") from error
+        headers = [
+            "%s: %s" % item
+            for item in dict(opts.get("headers") or {}).items()
+        ]
+        timeout = _norm_timeout(float(opts.get("timeout") or 10000) / 1000.0)
+        conn = websocket.create_connection(
+            str(url), header=headers, timeout=timeout
+        )
+        handle = _WsConnection(conn)
+
+        def emit(event):
+            try:
+                callback(handle, event)
+            except Exception:
+                pass
+
+        def run():
+            emit({"type": "open", "code": 101})
+            try:
+                while not handle._closed:
+                    message = conn.recv()
+                    if message is None or message == "":
+                        break
+                    emit(
+                        {
+                            "type": "message",
+                            "binary": isinstance(message, bytes),
+                            "content": message,
+                        }
+                    )
+                emit({"type": "close"})
+            except Exception as error:
+                if not handle._closed:
+                    emit({"type": "error", "error": str(error)})
+
+        threading.Thread(target=run, daemon=True).start()
+        return handle
+
+
+class _NetSession(_NetBridge):
+    """子 Session：独立 Cookie 罐，close 只释放自己。"""
+
+    def __init__(self, parent):
+        super().__init__()
+        self._parent = parent
+
+    def close(self):
+        self._closed = True
+        with self._cookie_lock:
+            self._cookies.clear()
+
+
+class _LocalStore:
+    """self.local：小型持久化设置，按站点隔离（借蜘蛛缓存文件存，
+    local: 前缀与旧 getCache 键分开，互不串）。"""
+
+    def __init__(self, spider):
+        self._spider = spider
+
+    def get(self, key, default=None):
+        value = self._spider.getCache("local:" + str(key), None)
+        return default if value is None else value
+
+    def set(self, key, value):
+        self._spider.setCache("local:" + str(key), value)
+        return None
+
+    def delete(self, key):
+        self._spider.delCache("local:" + str(key))
+        return None
+
+
+class _DialogBridge:
+    """self.dialog：壳里没有蜘蛛弹窗 UI，如实回 None（取消），
+    蜘蛛按取消分支走，不再 AttributeError 整站挂。"""
+
+    def __call__(self, options=None, on_action=None):
+        return None
+
+    def show(self, options=None, on_action=None):
+        return None
+
+
+class _JsBridge:
+    """self.js：py 桥里没有 JS 引擎，eval 明说不支持，不假装。"""
+
+    def eval(self, source, options=None):
+        raise RuntimeError("py 桥暂不支持 self.js.eval")
+
+
+
 def _ensure_base_spider_stub():
     if "base.spider" in sys.modules:
         return
@@ -744,6 +1443,69 @@ def _ensure_base_spider_stub():
     spider_module = types.ModuleType("base.spider")
 
     class BaseSpider:
+        # 宿主注入对象：类属性兜底（蜘蛛 __init__ 没调 super 也能拿到
+        # net），_load_spider 时再换成每站独立实例（Cookie 罐隔离）。
+        net = _NetBridge()
+        local = None
+        dialog = _DialogBridge()
+        js = _JsBridge()
+
+        def __init__(self, *args, **kwargs):
+            self.net = _NetBridge()
+            self.local = _LocalStore(self)
+            self.dialog = _DialogBridge()
+            self.js = _JsBridge()
+
+        def proxyUrl(self, params=None, local=True):
+            """生成回打本机代理的地址：proxy://do=py&siteKey=<站>&业务参数，
+            壳侧 resolveCoverUrl/local_proxy_route 按 siteKey 分发回
+            本站 proxy/localProxy。"""
+            from urllib.parse import urlencode
+
+            query = {"do": "py"}
+            site_key = getattr(self, "_huoyi_site_key", "") or ""
+            if site_key:
+                query["siteKey"] = site_key
+            if isinstance(params, dict):
+                for key, value in params.items():
+                    if value is None or key in ("do", "siteKey"):
+                        continue
+                    query[str(key)] = str(value)
+            return "proxy://" + urlencode(query)
+
+        def getProxyUrl(self, local=True):
+            if isinstance(local, dict):
+                return self.proxyUrl(local)
+            return self.proxyUrl({}, local=bool(local))
+
+        def loadModule(self, name):
+            """加载蜘蛛同目录下的本地模块（站点隔离，不进全局包）。"""
+            base_dir = os.path.dirname(getattr(self, "_huoyi_path", "") or "")
+            file_name = str(name or "")
+            if not file_name.endswith(".py"):
+                file_name += ".py"
+            path = os.path.join(base_dir, file_name)
+            if not os.path.isfile(path):
+                raise ImportError("本地模块不存在：%s" % file_name)
+            digest = hashlib.md5(path.encode("utf-8")).hexdigest()[:12]
+            module_name = "py_spider_mod_%s" % digest
+            spec = importlib.util.spec_from_file_location(module_name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[module_name] = module
+            spec.loader.exec_module(module)
+            return module
+
+        def loadSpider(self, name):
+            """加载同目录子蜘蛛并注入同一套宿主对象。"""
+            module = self.loadModule(name)
+            spider_class = getattr(module, "Spider", None)
+            if spider_class is None:
+                raise ImportError("子蜘蛛缺少 class Spider：%s" % name)
+            child = spider_class()
+            _inject_host_objects(child, getattr(self, "_huoyi_path", ""))
+            child._huoyi_site_key = getattr(self, "_huoyi_site_key", "")
+            return child
+
         def _cache_state(self):
             state = getattr(self, "_huoyi_cache_state", None)
             if state is None:
@@ -958,6 +1720,40 @@ _DEFAULT_IMPLS = {
     "manualVideoCheck": lambda: False,
     "action": lambda action=None: "",
 }
+
+
+def _inject_host_objects(spider, path=""):
+    """init 前注入宿主对象（net/local/dialog/js）。
+
+    蜘蛛形态五花八门：继承咱们 BaseSpider 的、自己定义空基类的、
+    __init__ 里把 self.net=None 等宿主注入的、压根没基类的——
+    只要实例上没有可用的 net/local，就在这里补上每站独立实例。
+    蜘蛛自己已经备好 net 的（自测替身等）不覆盖。"""
+    if path:
+        spider._huoyi_path = path
+    if getattr(spider, "net", None) is None:
+        spider.net = _NetBridge()
+    if getattr(spider, "local", None) is None:
+        # local 落盘借 getCache/setCache；没继承基类的蜘蛛没有这
+        # 三方法，先给它补上同一套缓存实现再挂 local。
+        if not callable(getattr(spider, "getCache", None)):
+            _ensure_base_spider_stub()
+            base = sys.modules["base.spider"].BaseSpider
+            for name in (
+                "_cache_state",
+                "_cache_save",
+                "getCache",
+                "setCache",
+                "putCache",
+                "delCache",
+            ):
+                setattr(spider, name, getattr(base, name).__get__(spider))
+        spider.local = _LocalStore(spider)
+    if getattr(spider, "dialog", None) is None:
+        spider.dialog = _DialogBridge()
+    if getattr(spider, "js", None) is None:
+        spider.js = _JsBridge()
+    return spider
 
 
 def _fill_defaults(spider):
@@ -1188,6 +1984,7 @@ def _load_spider(path):
     spider._huoyi_cache_path = os.path.join(
         os.path.dirname(path), "py_spider_cache", digest + ".json"
     )
+    _inject_host_objects(spider, path)
     _fill_defaults(spider)
     spider._huoyi_stubbed_imports = stubbed
     _instances[path] = (mtime, spider)
@@ -1297,7 +2094,15 @@ def _dispatch(spider, request):
         return result if isinstance(result, dict) else {}
     if action == "proxy":
         param = request.get("param") or {}
-        result = _call_arity(spider.localProxy, (param,))
+        # 新 API 入口叫 proxy(params)，旧叫 localProxy(param)；
+        # _fill_defaults 给没实现的站填了 404 localProxy，认 filled
+        # 名单区分真实现与填充，别把新站的 proxy 挡在门外。
+        filled = list(getattr(spider, "_huoyi_filled", []) or [])
+        proxy_fn = getattr(spider, "proxy", None)
+        if callable(proxy_fn) and "localProxy" in filled:
+            result = _call_arity(proxy_fn, (param,))
+        else:
+            result = _call_arity(spider.localProxy, (param,))
         if isinstance(result, (list, tuple)) and len(result) >= 3:
             body = result[2]
             if len(result) >= 5 and result[4] == 1:
@@ -1306,8 +2111,22 @@ def _dispatch(spider, request):
                 body_bytes = base64.b64decode(body)
             elif isinstance(body, str):
                 body_bytes = body.encode("utf-8")
-            elif isinstance(body, bytes):
-                body_bytes = body
+            elif isinstance(body, (bytes, bytearray)):
+                body_bytes = bytes(body)
+            elif isinstance(body, dict) and "stream" in body:
+                # net.stream(url) 的回包直接塞进第三格的形态
+                inner = body.get("stream")
+                body_bytes = inner if isinstance(inner, bytes) else bytes(inner or b"")
+            elif hasattr(body, "read"):
+                chunks = []
+                while True:
+                    chunk = body.read(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk if isinstance(chunk, bytes) else bytes(chunk))
+                body_bytes = b"".join(chunks)
+            elif body is None:
+                body_bytes = b""
             else:
                 raise ValueError("localProxy body 类型不支持")
             headers = result[3] if len(result) > 3 and isinstance(result[3], dict) else {}
@@ -1315,7 +2134,12 @@ def _dispatch(spider, request):
                 "status": int(result[0]),
                 "mime": str(result[1] or ""),
                 "bodyBase64": base64.b64encode(body_bytes).decode("ascii"),
-                "headers": {str(k): str(v) for k, v in headers.items()},
+                "headers": {
+                    str(k): ", ".join(str(x) for x in v)
+                    if isinstance(v, (list, tuple))
+                    else str(v)
+                    for k, v in headers.items()
+                },
             }
         raise ValueError("localProxy 返回格式不正确")
     raise ValueError("不支持的动作：%s" % action)
@@ -1364,7 +2188,13 @@ def handle(path, request_json):
         ):
             dispose(path)
             spider = _load_spider(path)
+        site_key = str(request.get("siteKey") or "")
+        if site_key:
+            spider._huoyi_site_key = site_key
         if not getattr(spider, "_huoyi_inited", False):
+            # init 前再注入一轮：蜘蛛 __init__ 里 self.net=None 等
+            # 宿主注入的形态，装载时补的那份可能已被它重置。
+            _inject_host_objects(spider, path)
             try:
                 spider.init(extend_text)
             except TypeError:

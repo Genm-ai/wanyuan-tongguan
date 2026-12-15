@@ -406,13 +406,18 @@ Future<DramaPlaySource> parseTvboxPlayResolved(
 
 class PySiteContentClient extends DramaSiteContentClient
     implements LocalProxyCapable {
-  PySiteContentClient(this.pyPath, {this.ext = ''});
+  PySiteContentClient(this.pyPath, {this.ext = '', this.siteKey = ''});
 
   final String pyPath;
   final String ext;
 
+  /// 站点注册 id：py 桥注入 self.net 的同时靠它生成 proxyUrl
+  /// （proxy://do=py&siteKey=…），本地代理按 siteKey 分发回本站
+  /// proxy/localProxy。不传则蜘蛛生成的代理地址回不了站。
+  final String siteKey;
+
   Future<Map<String, dynamic>> _call(Map<String, dynamic> request) =>
-      PyBridge.call(pyPath, {...request, 'extend': ext});
+      PyBridge.call(pyPath, {...request, 'extend': ext, 'siteKey': siteKey});
 
   /// 首页分类/列表缓存（12.95 py 加载失败韧性）：catalog 连接被
   /// 远端断开时先重试一轮，仍失败回退首页缓存列表不整页报错；
