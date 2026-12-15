@@ -72,15 +72,16 @@ Future<SiteImportFlowResult> runSiteImportFlow(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            // 站点分享的导入口（2026-12-15 用户令「有分享没有导入口」）：
-            // 长按分享出云6短码，导入口必须在一级菜单明摆着，不能只
-            // 藏在「导入海阔规则 → 粘贴口令」二级里靠剪贴板自动检测。
+            // 站点分享的导入口（2026-12-15 用户令「有分享没有导入口」，
+            // 同日又令 py 分享/导入与海阔区分开）：站点短码入口在一级
+            // 菜单明摆着且文案只说站点，海阔口令只走下面「导入海阔
+            // 规则」一路，两边入口不混写。
             ListTile(
               key: const ValueKey('site-import-route-code'),
               leading: Icon(Icons.content_paste, color: XpPalette.iconAccent),
-              title: const Text('粘贴短码导入', style: TextStyle(fontSize: 15)),
+              title: const Text('粘贴站点短码导入', style: TextStyle(fontSize: 15)),
               subtitle: const Text(
-                '朋友分享的站点云6短码/长口令粘贴进来就能导，海阔口令也能导',
+                '朋友分享的站点云6短码/长口令（带「站点：站名」那行）粘贴进来就能导',
                 style: TextStyle(fontSize: 12),
               ),
               onTap: () => Navigator.pop(dialogContext, 'code'),
@@ -207,7 +208,8 @@ Future<_PastedCodeOutcome> _importPastedCode(
   return outcome;
 }
 
-/// 粘贴短码导入（2026-12-15 用户令「有分享没有导入口」）：站点
+/// 粘贴站点短码导入（2026-12-15 用户令「有分享没有导入口」＋
+/// py 分享/导入与海阔区分开）：站点
 /// 长按分享出云6短码，接收方要有明摆着的导入口——切站弹窗
 /// 「导入站点」一级菜单与站源管理页都挂这个入口。剪贴板里已经
 /// 有短码/口令时自动预填，点导入即可；空粘贴明说不静默。
@@ -231,8 +233,8 @@ Future<SiteImportFlowResult> runSiteShareCodeImportFlow(
   if (!context.mounted) return const SiteImportFlowResult([]);
   final text = await _promptHikerText(
     context,
-    title: '粘贴短码导入',
-    hint: '把朋友分享的云6短码粘贴到这里（连同「站点：站名」那行一起），长口令、海阔口令也能导',
+    title: '粘贴站点短码导入',
+    hint: '把朋友分享的站点云6短码粘贴到这里（连同「站点：站名」那行一起），站点长口令也能导',
     actionLabel: '导入',
     initialText: prefill,
   );
@@ -309,7 +311,7 @@ Future<SiteImportFlowResult> _importHikerFlow(
             leading: Icon(Icons.content_paste, color: XpPalette.iconAccent),
             title: const Text('粘贴口令', style: TextStyle(fontSize: 15)),
             subtitle: const Text(
-              '海阔 ￥ 口令、站点云6短码、rule:// 或规则 JSON 文本',
+              '海阔云6短码（带「小程序：名称」那行）、海阔 ￥ 口令、rule:// 或规则 JSON 文本',
               style: TextStyle(fontSize: 12),
             ),
             onTap: () => Navigator.pop(dialogContext, 'code'),
@@ -454,7 +456,7 @@ Future<SiteImportFlowResult> _importHikerFlow(
         final text = await _promptHikerText(
           context,
           title: '粘贴口令',
-          hint: '把云6短码、￥ 口令、rule:// 或规则 JSON 粘贴到这里',
+          hint: '把海阔云6短码（连同「小程序：名称」那行一起）、￥ 口令、rule:// 或规则 JSON 粘贴到这里',
           actionLabel: '导入',
         );
         if (text != null && text.trim().isNotEmpty) {

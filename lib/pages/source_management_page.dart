@@ -858,7 +858,7 @@ class _SourceManagementPageState extends State<SourceManagementPage> {
                         foregroundColor: moyiGold,
                         side: BorderSide(color: moyiDarkCardBorder),
                       ),
-                      child: const Text('粘贴短码导入（站点分享 / 海阔口令）'),
+                      child: const Text('粘贴站点短码导入'),
                     ),
                   ),
                   Padding(

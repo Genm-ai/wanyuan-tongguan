@@ -220,7 +220,7 @@ void main() {
 
     // 2026-12-15 用户令「有分享没有导入口」：站点短码导入口必须
     // 在「导入站点」一级菜单明摆着（不靠海阔二级菜单/剪贴板自动）。
-    testWidgets('粘贴短码导入：一级菜单有入口，空粘贴明说不静默', (tester) async {
+    testWidgets('粘贴站点短码导入：一级菜单有入口且与海阔文案分开，空粘贴明说不静默', (tester) async {
       // 剪贴板预填走平台通道，测试里 mock 成空剪贴板。
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
         SystemChannels.platform,
@@ -240,10 +240,11 @@ void main() {
         find.byKey(const ValueKey('site-import-route-code')),
         findsOneWidget,
       );
-      expect(find.text('粘贴短码导入'), findsOneWidget);
+      expect(find.text('粘贴站点短码导入'), findsOneWidget);
+      expect(find.textContaining('海阔口令也能导'), findsNothing);
       await tester.tap(find.byKey(const ValueKey('site-import-route-code')));
       await tester.pumpAndSettle();
-      expect(find.text('粘贴短码导入'), findsOneWidget);
+      expect(find.text('粘贴站点短码导入'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('hiker-import-text-ok')));
       await tester.pumpAndSettle();
       expect(find.text('没导成'), findsOneWidget);
@@ -254,7 +255,7 @@ void main() {
       expect(result!.hasImported, isFalse);
     });
 
-    testWidgets('粘贴短码导入：站点长口令粘进来真导入落登记表', (tester) async {
+    testWidgets('粘贴站点短码导入：站点长口令粘进来真导入落登记表', (tester) async {
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
         SystemChannels.platform,
         (call) async => null,
