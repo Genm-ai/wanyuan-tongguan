@@ -739,10 +739,19 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
         entry,
   ];
 
-  /// 区签计数认本区全部站（成人+普通）：只算当前档时，装的全是
-  /// 成人站的扩展区在普通档显「扩展区（0）」，用户以为装没了。
-  int _zoneTotalCount(int zone) =>
-      _visibleEntries.where((entry) => entry.zone == _zones[zone]).length;
+  /// 区签计数只认当前档（成人/普通）本区站，与下方列表同口径：
+  /// 2026-12-15 用户截图普通档扩展区列表 44 个、区签却显 415，
+  /// 是旧口径把成人档的站也算进了区签。另一档有站时靠空态
+  /// 明说去哪找（见 _listBody），不再靠区签总数暗示。
+  int _zoneCount(int zone) => _zoneEntries(zone).length;
+
+  /// 本区在另一档（成人/普通）的站数，空态指路用。
+  int _zoneOtherCount(int zone) => _visibleEntries
+      .where(
+        (entry) =>
+            entry.zone == _zones[zone] && _isAdultEntry(entry) != _adultZone,
+      )
+      .length;
 
   @override
   void initState() {
@@ -1110,10 +1119,18 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
                   Icons.share_outlined,
                   color: XpPalette.iconAccent,
                 ),
-                title: const Text('分享', style: TextStyle(fontSize: 15)),
-                subtitle: const Text(
-                  '上传换云6短码复制到剪切板，朋友复制短码就能导入这个站',
-                  style: TextStyle(fontSize: 12),
+                // py 站点分享与海阔小程序分享区分开（2026-12-15
+                // 用户令）：入口文案按条目形态分开说，海阔叫小程序、
+                // 站点叫站点（分享文本段头也分别是「小程序：/站点：」）。
+                title: Text(
+                  isHikerSiteId(entry.id) ? '分享海阔小程序' : '分享站点',
+                  style: const TextStyle(fontSize: 15),
+                ),
+                subtitle: Text(
+                  isHikerSiteId(entry.id)
+                      ? '上传换云6短码复制到剪切板，朋友复制短码就能导入这个小程序'
+                      : '上传换云6短码复制到剪切板，朋友复制短码就能导入这个站（只有鸿蒙视界能导）',
+                  style: const TextStyle(fontSize: 12),
                 ),
                 onTap: () => Navigator.pop(menuContext, 'share'),
               ),
@@ -1220,7 +1237,10 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     // 护栏二：这是 App 自己复制的口令，落摘要防全局剪贴板
     // 监听回前台时把自己的口令又弹回来问导入。
     await markHaikuoSelfCopiedText(code);
-    final outcome = await SharePlusLite.share(title: '站点分享', text: code);
+    final outcome = await SharePlusLite.share(
+      title: isHikerSiteId(entry.id) ? '海阔小程序分享' : '站点分享',
+      text: code,
+    );
     if (!mounted) return;
     // 12.63：云端短码传不上去时会回落成几百字的 ￥ 长口令（还能导，只是长）。
     // 这时候要如实告诉用户是网络没传上去，别让他以为短码功能又没了。
@@ -1902,7 +1922,7 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     Widget tab(int index) {
       final zone = _zones[index];
       final selected = _zoneIndex == index;
-      final count = _zoneTotalCount(index);
+      final count = _zoneCount(index);
       return Expanded(
         child: InkWell(
           key: ValueKey(keys[index]),
@@ -1948,7 +1968,7 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     if (filtered.isEmpty) {
       // 本区有站但全在另一档（成人/普通）：明说去哪找，不报
       // 「没有匹配的站点」让用户以为装没了。
-      final otherTabCount = _zoneTotalCount(_zoneIndex);
+      final otherTabCount = _zoneOtherCount(_zoneIndex);
       final emptyText = searching
           ? '没有匹配的站点'
           : otherTabCount > 0
@@ -1991,10 +2011,23 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     Color selectedColor,
   ) {
     if (filtered.isEmpty) {
+      // 本区有站但全在另一档（成人/普通）：明说去哪找，不报
+      // 「还没有插件站」让用户以为装没了（区签只数当前档后
+      // 这句是唯一的指路）。
+      final otherTabCount = _zoneOtherCount(_zoneIndex);
+      final emptyText = searching
+          ? '没有匹配的站点'
+          : otherTabCount > 0
+          ? '本区 $otherTabCount 个站点在${_adultZone ? '普通影视区' : '成人区'}，点上方页签切换'
+          : '还没有插件站，去「我的 → 插件管理」安装';
       return Center(
-        child: Text(
-          searching ? '没有匹配的站点' : '还没有插件站，去「我的 → 插件管理」安装',
-          style: TextStyle(fontSize: 14, color: moyiMutedOnDark),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: Text(
+            emptyText,
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 14, color: moyiMutedOnDark),
+          ),
         ),
       );
     }

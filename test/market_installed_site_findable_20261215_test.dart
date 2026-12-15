@@ -89,13 +89,18 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 100)),
       );
       await tester.pump(const Duration(milliseconds: 50));
-      if (find.text('扩展区（1）').evaluate().isNotEmpty && i > 5) break;
+      if (find.textContaining('本区 1 个站点在成人区').evaluate().isNotEmpty && i > 5) {
+        break;
+      }
     }
-    // 成人站归成人区：普通档下扩展区计数认全部站（不显 0），
-    // 空态指明去成人区；切过去能看到站。
-    expect(find.text('扩展区（1）'), findsOneWidget);
+    // 区签只数当前档（2026-12-15 用户截图：普通档扩展区列表
+    // 44 个、区签显 415）：成人站归成人区，普通档扩展区显 0，
+    // 空态指明去成人区；切过去计数变 1、能看到站。
+    expect(find.text('扩展区（0）'), findsOneWidget);
+    expect(find.textContaining('本区 1 个站点在成人区'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('site-grid-adult-adult')));
     await tester.pumpAndSettle();
+    expect(find.text('扩展区（1）'), findsOneWidget);
     expect(find.text('黄色仓库'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('site-grid-row-import_7')));
     await tester.pumpAndSettle();
