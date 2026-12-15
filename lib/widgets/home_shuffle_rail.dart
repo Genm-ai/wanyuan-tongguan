@@ -210,6 +210,10 @@ class _HomeShuffleFilmRailState extends State<HomeShuffleFilmRail> {
                     : Image.network(
                         item.cover,
                         fit: BoxFit.cover,
+                        cacheWidth:
+                            (width * MediaQuery.devicePixelRatioOf(context))
+                                .ceil(),
+                        gaplessPlayback: true,
                         errorBuilder: (_, _, _) =>
                             Container(color: moyiDarkCardFill),
                       ),

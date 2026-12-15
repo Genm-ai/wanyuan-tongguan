@@ -128,36 +128,41 @@ class _StoryCoverState extends State<StoryCover> {
   Widget build(BuildContext context) {
     // 封面为空/加载失败：照演员库头像口径出名字首字占位，不留空白块
     // （女优 folder 卡站方无照片时靠这个认人）。标题为空才退图标。
-    final title = widget.item.title.trim();
-    final fallback = CustomPaint(
-      painter: _CoverArtwork(widget.item.kind),
-      child: Center(
-        child: title.isEmpty
-            ? Icon(
-                homeKindIcon(widget.item.kind),
-                color: moyiInkNow.withValues(alpha: 0.32),
-                size: 38,
-              )
-            : Text(
-                title.characters.first,
-                style: TextStyle(
-                  color: moyiInkNow.withValues(alpha: 0.55),
-                  fontSize: 44,
-                  fontWeight: FontWeight.w700,
+    // 占位懒建：图已加载的卡每帧重建不再白建 CustomPaint+首字，
+    // 只有 placeholder/error 真触发时才建（列表滑动每卡都走 build）。
+    Widget fallback() {
+      final title = widget.item.title.trim();
+      return CustomPaint(
+        painter: _CoverArtwork(widget.item.kind),
+        child: Center(
+          child: title.isEmpty
+              ? Icon(
+                  homeKindIcon(widget.item.kind),
+                  color: moyiInkNow.withValues(alpha: 0.32),
+                  size: 38,
+                )
+              : Text(
+                  title.characters.first,
+                  style: TextStyle(
+                    color: moyiInkNow.withValues(alpha: 0.55),
+                    fontSize: 44,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
-              ),
-      ),
-    );
+        ),
+      );
+    }
+
     // 女优 folder 卡封面为空：按名走头像候选链（上次成功→JavDB
     // 同名→潮流同名，成功账/黑名单与演员库共用），全失败才首字
     // 占位。补图只进缓存账，不写导入库（只读口径）。
     final avatarName = widget.item.actressAvatarName.trim();
     Widget avatarFallback() => avatarName.isEmpty
-        ? fallback
+        ? fallback()
         : ActressAvatarImage(
             name: avatarName,
             candidates: const [],
-            placeholder: fallback,
+            placeholder: fallback(),
             fit: widget.fit,
           );
     if (widget.item.cover.isEmpty) return avatarFallback();
@@ -181,10 +186,11 @@ class _StoryCoverState extends State<StoryCover> {
       fit: widget.fit,
       alignment: widget.alignment,
       memCacheWidth: widget.cacheWidth.clamp(1, 1200),
-      fadeInDuration: MediaQuery.disableAnimationsOf(context)
-          ? Duration.zero
-          : const Duration(milliseconds: 220),
-      placeholder: (_, _) => fallback,
+      // 不淡入：滑动时新封面成排加载，每张 220ms 透明度动画 =
+      // 成排卡每帧重绘，滑动发涩；封面直接出图。
+      fadeInDuration: Duration.zero,
+      fadeOutDuration: Duration.zero,
+      placeholder: (_, _) => fallback(),
       // 站方封面死了也按名补头像（女优卡），普通卡仍首字占位。
       errorWidget: (_, _, _) => avatarFallback(),
       errorListener: _onLoadError,
@@ -196,12 +202,17 @@ class _StoryCoverState extends State<StoryCover> {
 class _CoverArtwork extends CustomPainter {
   final String kind;
 
-  const _CoverArtwork(this.kind);
+  /// 构造时定格的占位色（主题色在 build 时取）：shouldRepaint
+  /// 只比 kind+色，旧实现恒 true，占位卡滚动中每帧重画渐变+圆环。
+  final List<Color> colors;
 
-  @override
-  void paint(Canvas canvas, Size size) {
+  final Color ink = moyiInkNow;
+
+  _CoverArtwork(this.kind) : colors = _colorsFor(kind);
+
+  static List<Color> _colorsFor(String kind) {
     final pal = activeBackgroundPalette();
-    final colors = pal != null
+    return pal != null
         ? [pal.surfaceHigh, pal.gradientBottom]
         : switch (kind) {
             // 影视/短剧占位走魔蚁深紫蓝渐变（与全页底同套），不再用棕色。
@@ -212,6 +223,10 @@ class _CoverArtwork extends CustomPainter {
             'audio' => [const Color(0xFF426C78), const Color(0xFF233B42)],
             _ => [const Color(0xFF6A7964), const Color(0xFF293C35)],
           };
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
     canvas.drawRect(
       Offset.zero & size,
       Paint()
@@ -224,7 +239,7 @@ class _CoverArtwork extends CustomPainter {
     final line = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 0.8
-      ..color = moyiInkNow.withValues(alpha: 0.22);
+      ..color = ink.withValues(alpha: 0.22);
     final center = Offset(size.width * 0.92, size.height * 0.30);
     for (var i = 0; i < 6; i++) {
       canvas.drawCircle(center, size.width * (0.27 + i * 0.14), line);
@@ -243,7 +258,11 @@ class _CoverArtwork extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_CoverArtwork oldDelegate) => true; // 主题切换占位同色
+  bool shouldRepaint(_CoverArtwork oldDelegate) =>
+      oldDelegate.kind != kind ||
+      oldDelegate.colors[0] != colors[0] ||
+      oldDelegate.colors[1] != colors[1] ||
+      oldDelegate.ink != ink;
 }
 
 /// The one book card on the shelf.

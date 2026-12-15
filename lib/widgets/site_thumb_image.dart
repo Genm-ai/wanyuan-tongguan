@@ -177,6 +177,8 @@ class _SiteThumbImageState extends State<SiteThumbImage> {
     return CachedNetworkImage(
       imageUrl: url,
       fit: BoxFit.cover,
+      // 卡片缩图按 480 解码，不全尺寸进内存。
+      memCacheWidth: 480,
       placeholder: (context, _) => widget.fallback,
       errorWidget: (context, _, _) => widget.fallback,
     );

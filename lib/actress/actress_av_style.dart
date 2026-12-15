@@ -247,6 +247,12 @@ class AvWorkCard extends StatelessWidget {
                         : Image.network(
                             cover,
                             fit: BoxFit.cover,
+                            // 格宽 ≤140dp：按格宽解码，旧实现全尺寸
+                            // 解码原图，演员库列表滚动解码卡顿+占内存。
+                            cacheWidth:
+                                (160 * MediaQuery.devicePixelRatioOf(context))
+                                    .ceil(),
+                            gaplessPlayback: true,
                             errorBuilder: (_, _, _) => const SizedBox.shrink(),
                           ),
                   ),

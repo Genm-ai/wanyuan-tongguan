@@ -64,22 +64,41 @@ class CoverPreviewCoordinator {
   final _failedAt = <String, DateTime>{};
   Timer? _pollTimer;
 
+  /// 上一轮各卡可见比例：判列表是不是还在动（见 [_sync] 滚动门）。
+  final _lastRatios = <_CoverPreviewEntry, double>{};
+
+  /// 同步合并标记：滚动时一帧内几十张卡进出视口（注册/注销），
+  /// 旧实现每次注销都同步全表扫描（每卡 localToGlobal 走渲染树），
+  /// 一帧扫几十遍就是滑动卡顿。一帧最多真同步一次。
+  bool _syncScheduled = false;
+
+  void _scheduleSync() {
+    if (_syncScheduled) return;
+    _syncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _syncScheduled = false;
+      _sync();
+    });
+  }
+
   void _register(String id, _CoverPreviewEntry entry) {
     _entries[entry] = id;
     _pollTimer ??= Timer.periodic(
       const Duration(milliseconds: 250),
       (_) => _sync(),
     );
-    WidgetsBinding.instance.addPostFrameCallback((_) => _sync());
+    _scheduleSync();
   }
 
   void _unregister(String id, _CoverPreviewEntry entry) {
     _entries.remove(entry);
+    _lastRatios.remove(entry);
     if (_entries.isEmpty) {
       _pollTimer?.cancel();
       _pollTimer = null;
+      return;
     }
-    _sync();
+    _scheduleSync();
   }
 
   void _markFailed(String id) => _failedAt[id] = DateTime.now();
@@ -94,18 +113,34 @@ class CoverPreviewCoordinator {
     if (_entries.isEmpty) return;
     final now = DateTime.now();
     final candidates = <_CoverPreviewEntry, ({double ratio, Duration dwell})>{};
+    // 滚动门：任一卡可见比例还在明显变化 = 列表在动。动的时候
+    // 不新起播（慢滑时卡停留够 600ms 照样起播、滑出又销毁，
+    // 取流+解码器反复建拆抢主线程与带宽，滑动发涩）；已在播的
+    // 不停（停/起 churn 更贵），滚出门槛的照常收回。停稳一轮
+    // 轮询（≤250ms）后按停留时长正常挑，观感不迟。
+    var moving = false;
     for (final entry in _entries.entries) {
       final ratio = entry.key.visibleRatio();
+      final last = _lastRatios[entry.key];
+      if (last != null && (ratio - last).abs() > 0.03) moving = true;
+      _lastRatios[entry.key] = ratio;
       entry.key.noteRatio(ratio, now);
       // 冷却中的卡不进候选：旧实现先挑后滤，取流失败的头几张
       // 占着名额冷却 5 分钟，后面的卡永远轮不到，整屏静止。
       if (_inCooldown(entry.value)) continue;
       candidates[entry.key] = (ratio: ratio, dwell: entry.key.dwell(now));
     }
-    final picked = coverPreviewPicked(
-      candidates: candidates,
-      cap: PreviewPlayerBudget.instance.coverCap,
-    ).toSet();
+    final picked = moving
+        ? <_CoverPreviewEntry>{
+            for (final entry in candidates.entries)
+              if (entry.key.wanted &&
+                  entry.value.ratio >= kCoverPreviewMinRatio)
+                entry.key,
+          }
+        : coverPreviewPicked(
+            candidates: candidates,
+            cap: PreviewPlayerBudget.instance.coverCap,
+          ).toSet();
     for (final entry in _entries.keys) {
       entry.setWanted(picked.contains(entry));
     }
@@ -115,12 +150,15 @@ class CoverPreviewCoordinator {
   void resetForTest() {
     _entries.clear();
     _failedAt.clear();
+    _lastRatios.clear();
+    _syncScheduled = false;
     _pollTimer?.cancel();
     _pollTimer = null;
   }
 }
 
 abstract class _CoverPreviewEntry {
+  bool get wanted;
   double visibleRatio();
   void noteRatio(double ratio, DateTime now);
   Duration dwell(DateTime now);
@@ -173,7 +211,7 @@ class _CoverPreviewLayerState extends State<CoverPreviewLayer>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     FilmStripPreviewPreferences.instance.load().then((_) {
-      if (mounted) CoverPreviewCoordinator.instance._sync();
+      if (mounted) CoverPreviewCoordinator.instance._scheduleSync();
     });
     FilmStripPreviewPreferences.instance.enabled.addListener(_onSwitch);
     PreviewPlayerBudget.instance.heroActive.addListener(_onBudget);
@@ -198,7 +236,7 @@ class _CoverPreviewLayerState extends State<CoverPreviewLayer>
     if (!_appActive) {
       _stop();
     } else {
-      CoverPreviewCoordinator.instance._sync();
+      CoverPreviewCoordinator.instance._scheduleSync();
     }
   }
 
@@ -211,7 +249,7 @@ class _CoverPreviewLayerState extends State<CoverPreviewLayer>
       _stop();
     } else {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) CoverPreviewCoordinator.instance._sync();
+        if (mounted) CoverPreviewCoordinator.instance._scheduleSync();
       });
     }
   }
@@ -230,16 +268,19 @@ class _CoverPreviewLayerState extends State<CoverPreviewLayer>
     super.activate();
     _active = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) CoverPreviewCoordinator.instance._sync();
+      if (mounted) CoverPreviewCoordinator.instance._scheduleSync();
     });
   }
 
   void _onSwitch() {
     if (!_enabled) _stop();
-    CoverPreviewCoordinator.instance._sync();
+    CoverPreviewCoordinator.instance._scheduleSync();
   }
 
-  void _onBudget() => CoverPreviewCoordinator.instance._sync();
+  void _onBudget() => CoverPreviewCoordinator.instance._scheduleSync();
+
+  @override
+  bool get wanted => _wanted;
 
   @override
   double visibleRatio() {

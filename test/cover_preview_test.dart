@@ -253,6 +253,41 @@ void main() {
       await tester.pump(const Duration(seconds: 13));
     });
 
+    testWidgets('列表还在动时不新起播，停稳后才触发取流（滑动卡顿门）', (tester) async {
+      final calls = <String>[];
+      CoverPreviewResolver resolver(String id) => () async {
+        calls.add(id);
+        return null;
+      };
+      final controller = ScrollController();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListView.builder(
+              controller: controller,
+              itemExtent: 100,
+              itemCount: 9,
+              itemBuilder: (_, i) =>
+                  CoverPreviewLayer(previewId: 'm$i', resolve: resolver('m$i')),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      // 停留门槛已过，但列表随即动起来：这一轮同步不许起播。
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 750)),
+      );
+      controller.jumpTo(50);
+      await tester.pump();
+      expect(calls, isEmpty, reason: '滚动中起播取流+建解码器抢滑动帧');
+      // 停稳一轮轮询后正常触发。
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump();
+      expect(calls, isNotEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets('同 previewId 两张卡都触发（双挂载不互相覆盖）', (tester) async {
       final calls = <int>[];
       CoverPreviewResolver resolver(int n) => () async {

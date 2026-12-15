@@ -488,6 +488,10 @@ class _FilmStripPreviewState extends State<FilmStripPreview>
                             ? null
                             : item.coverHeaders,
                         fit: BoxFit.cover,
+                        cacheWidth: (_cardWidth *
+                                MediaQuery.devicePixelRatioOf(context))
+                            .ceil(),
+                        gaplessPlayback: true,
                         errorBuilder: (_, _, _) =>
                             const ColoredBox(color: Color(0xFF2A2F3A)),
                       )

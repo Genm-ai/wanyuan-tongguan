@@ -119,6 +119,37 @@ class _DramaSiteGridState extends State<DramaSiteGrid> {
   /// 按阅读形态打开，同站视频分类照常。
   String get _categoryName => widget.browseCategory?.name ?? widget.categoryId;
 
+  /// 过滤结果缓存：build 每帧都可能跑（滚动中父级重建/翻页），
+  /// 旧实现每次对全部已加载条目（翻几页后几百条）逐条跑过滤
+  /// 判定（正则/归一）。条目表/配置/已看集任一换新才重算。
+  List<DramaSiteItem>? _visibleCache;
+  List<DramaSiteItem>? _visibleCacheItems;
+  ContentFilterConfig? _visibleCacheConfig;
+  Set<String>? _visibleCacheWatched;
+
+  List<DramaSiteItem> _visibleItems() {
+    final prefs = ContentFilterPreferences.instance;
+    final config = prefs.config.value;
+    final watched = prefs.watchedIds;
+    final cached = _visibleCache;
+    if (cached != null &&
+        identical(_visibleCacheItems, _items) &&
+        identical(_visibleCacheConfig, config) &&
+        identical(_visibleCacheWatched, watched)) {
+      return cached;
+    }
+    final visible = ContentFilter.visibleSiteItems(
+      config,
+      _items,
+      watchedIds: watched,
+    );
+    _visibleCache = visible;
+    _visibleCacheItems = _items;
+    _visibleCacheConfig = config;
+    _visibleCacheWatched = watched;
+    return visible;
+  }
+
   String get _cardKind {
     final id = widget.siteId;
     final name =
@@ -542,11 +573,9 @@ class _DramaSiteGridState extends State<DramaSiteGrid> {
     final scaler = MediaQuery.textScalerOf(context);
     // 混排:规则把 banner / 网格 / 横条 / 文字行混在一份列表里时,
     // 按 col_type 分段画,别一股脑塞进同一个网格。
-    final visibleItems = ContentFilter.visibleSiteItems(
-      ContentFilterPreferences.instance.config.value,
-      _items,
-      watchedIds: ContentFilterPreferences.instance.watchedIds,
-    );
+    final visibleItems = _visibleItems();
+    // kind 每 build 只查一次登记表，不逐卡查。
+    final cardKind = _cardKind;
     final mixed =
         widget.mixedLayout &&
         itemsNeedMixedLayout(visibleItems, ruleColType: widget.ruleColType);
@@ -563,6 +592,7 @@ class _DramaSiteGridState extends State<DramaSiteGrid> {
             ),
             cardWidth: cardWidth,
             scaler: scaler,
+            cardKind: cardKind,
           ),
           ..._tailSlivers(),
         ],
@@ -581,45 +611,57 @@ class _DramaSiteGridState extends State<DramaSiteGrid> {
               mainAxisSpacing: 20,
               mainAxisExtent: homeCardExtent(context, cardWidth, scaler),
             ),
-            delegate: SliverChildBuilderDelegate((context, index) {
-              final item = visibleItems[index];
-              return HomeMediaCard(
-                item: MediaItem(
-                  id: item.id,
-                  title: item.title,
-                  cover: item.cover,
-                  author: '',
-                  badge: '',
-                  ep: item.remark,
-                  kind: _cardKind,
-                  coverHeaders: item.picHeaders,
-                  categoryLabel: item.category,
-                  actressAvatarName: item.isActressFolder ? item.title : '',
-                ),
-                coverWidth: cardWidth,
-                previewId: 'site:${widget.siteId}:${item.id}',
-                previewResolver: item.isFolder
-                    ? null
-                    : () async {
-                        final source = await resolveSitePreviewSource(
-                          widget.siteId,
-                          item,
-                        );
-                        return source == null
-                            ? null
-                            : FilmStripSource(
-                                source.url,
-                                keyHex: source.keyHex,
-                              );
-                      },
-                onTap: () => openDramaSiteItem(
-                  context,
-                  widget.siteId,
-                  item,
-                  categoryName: _categoryName,
-                ),
-              );
-            }, childCount: visibleItems.length),
+            delegate: SliverChildBuilderDelegate(
+              (context, index) {
+                final item = visibleItems[index];
+                return HomeMediaCard(
+                  key: ValueKey('site-card-${item.id}'),
+                  item: MediaItem(
+                    id: item.id,
+                    title: item.title,
+                    cover: item.cover,
+                    author: '',
+                    badge: '',
+                    ep: item.remark,
+                    kind: cardKind,
+                    coverHeaders: item.picHeaders,
+                    categoryLabel: item.category,
+                    actressAvatarName: item.isActressFolder ? item.title : '',
+                  ),
+                  coverWidth: cardWidth,
+                  previewId: 'site:${widget.siteId}:${item.id}',
+                  previewResolver: item.isFolder
+                      ? null
+                      : () async {
+                          final source = await resolveSitePreviewSource(
+                            widget.siteId,
+                            item,
+                          );
+                          return source == null
+                              ? null
+                              : FilmStripSource(
+                                  source.url,
+                                  keyHex: source.keyHex,
+                                );
+                        },
+                  onTap: () => openDramaSiteItem(
+                    context,
+                    widget.siteId,
+                    item,
+                    categoryName: _categoryName,
+                  ),
+                );
+              },
+              childCount: visibleItems.length,
+              // 卡片状态（封面重试/预览层）跟条目走：翻页追加/
+              // 过滤后下标变了不串卡重载封面、不重启预览。
+              findChildIndexCallback: (key) {
+                if (key is! ValueKey<String>) return null;
+                final id = key.value.replaceFirst('site-card-', '');
+                final index = visibleItems.indexWhere((e) => e.id == id);
+                return index < 0 ? null : index;
+              },
+            ),
           ),
         ),
         ..._tailSlivers(),
@@ -703,6 +745,7 @@ class _DramaSiteGridState extends State<DramaSiteGrid> {
     List<MixedBlock> blocks, {
     required double cardWidth,
     required TextScaler scaler,
+    required String cardKind,
   }) {
     final slivers = <Widget>[];
     for (final block in blocks) {
@@ -746,45 +789,57 @@ class _DramaSiteGridState extends State<DramaSiteGrid> {
                   mainAxisSpacing: 20,
                   mainAxisExtent: homeCardExtent(context, width, scaler),
                 ),
-                delegate: SliverChildBuilderDelegate((context, index) {
-                  final item = block.items[index];
-                  return HomeMediaCard(
-                    item: MediaItem(
-                      id: item.id,
-                      title: item.title,
-                      cover: item.cover,
-                      author: '',
-                      badge: '',
-                      ep: item.remark,
-                      kind: _cardKind,
-                      coverHeaders: item.picHeaders,
-                      categoryLabel: item.category,
-                      actressAvatarName: item.isActressFolder ? item.title : '',
-                    ),
-                    coverWidth: width,
-                    previewId: 'site:${widget.siteId}:${item.id}',
-                    previewResolver: item.isFolder
-                        ? null
-                        : () async {
-                            final source = await resolveSitePreviewSource(
-                              widget.siteId,
-                              item,
-                            );
-                            return source == null
-                                ? null
-                                : FilmStripSource(
-                                    source.url,
-                                    keyHex: source.keyHex,
-                                  );
-                          },
-                    onTap: () => openDramaSiteItem(
-                      context,
-                      widget.siteId,
-                      item,
-                      categoryName: _categoryName,
-                    ),
-                  );
-                }, childCount: block.items.length),
+                delegate: SliverChildBuilderDelegate(
+                  (context, index) {
+                    final item = block.items[index];
+                    return HomeMediaCard(
+                      key: ValueKey('site-card-${item.id}'),
+                      item: MediaItem(
+                        id: item.id,
+                        title: item.title,
+                        cover: item.cover,
+                        author: '',
+                        badge: '',
+                        ep: item.remark,
+                        kind: cardKind,
+                        coverHeaders: item.picHeaders,
+                        categoryLabel: item.category,
+                        actressAvatarName: item.isActressFolder
+                            ? item.title
+                            : '',
+                      ),
+                      coverWidth: width,
+                      previewId: 'site:${widget.siteId}:${item.id}',
+                      previewResolver: item.isFolder
+                          ? null
+                          : () async {
+                              final source = await resolveSitePreviewSource(
+                                widget.siteId,
+                                item,
+                              );
+                              return source == null
+                                  ? null
+                                  : FilmStripSource(
+                                      source.url,
+                                      keyHex: source.keyHex,
+                                    );
+                            },
+                      onTap: () => openDramaSiteItem(
+                        context,
+                        widget.siteId,
+                        item,
+                        categoryName: _categoryName,
+                      ),
+                    );
+                  },
+                  childCount: block.items.length,
+                  findChildIndexCallback: (key) {
+                    if (key is! ValueKey<String>) return null;
+                    final id = key.value.replaceFirst('site-card-', '');
+                    final index = block.items.indexWhere((e) => e.id == id);
+                    return index < 0 ? null : index;
+                  },
+                ),
               ),
             ),
           );
@@ -931,7 +986,11 @@ class _MixedRowCard extends StatelessWidget {
                 aspectRatio: 3 / 4,
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(8),
-                  child: _MixedCover(cover: item.cover, title: item.title),
+                  child: _MixedCover(
+                    cover: item.cover,
+                    title: item.title,
+                    decodeWidth: 74,
+                  ),
                 ),
               ),
             ),
@@ -997,7 +1056,11 @@ class _MixedTextRow extends StatelessWidget {
                 child: SizedBox(
                   width: 34,
                   height: 34,
-                  child: _MixedCover(cover: item.cover, title: item.title),
+                  child: _MixedCover(
+                    cover: item.cover,
+                    title: item.title,
+                    decodeWidth: 34,
+                  ),
                 ),
               ),
               const SizedBox(width: 10),
@@ -1030,10 +1093,14 @@ class _MixedTextRow extends StatelessWidget {
 /// 混排段的封面:有地址就加载,没有/加载失败退成名字首字占位
 /// （照演员库头像口径）,卡片形状不塌、不留空白块。
 class _MixedCover extends StatelessWidget {
-  const _MixedCover({required this.cover, this.title = ''});
+  const _MixedCover({required this.cover, this.title = '', this.decodeWidth});
 
   final String cover;
   final String title;
+
+  /// 显示宽（dp）：按格宽解码，旧实现裸 Image.network 全尺寸
+  /// 解码（banner/横条/文字行封面原图几千像素），滚动解码卡顿。
+  final double? decodeWidth;
 
   Widget _placeholder() {
     final name = title.trim();
@@ -1057,9 +1124,13 @@ class _MixedCover extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (cover.isEmpty) return _placeholder();
+    final width = decodeWidth;
     return Image.network(
       cover,
       fit: BoxFit.cover,
+      cacheWidth: width == null
+          ? 720
+          : (width * MediaQuery.devicePixelRatioOf(context)).ceil(),
       errorBuilder: (context, error, stack) => _placeholder(),
     );
   }
