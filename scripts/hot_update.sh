@@ -29,9 +29,11 @@ command -v shorebird >/dev/null || {
 }
 
 # shorebird.yaml 由 app_id 现生成（不入仓，见 .gitignore）。
-# auto_update 保持默认开：启动后台查补丁，壳侧再主动查+弹重启确认。
+# auto_update:false，检查下载走壳内主动查+弹重启确认。
 cat > shorebird.yaml <<YAML
 app_id: $SHOREBIRD_APP_ID
+auto_update: false
+flutter_version: ${FLUTTER_VERSION:-3.50.0}
 YAML
 
 cmd="${1:-}"
@@ -41,8 +43,9 @@ case "$cmd" in
     # arm64 单架构与现行整包口径一致；--no-upload 先构建，
     # 双签（CI lineage 步）后用 upload-from 发布同一产物。
     shorebird release android --artifact apk \
-      --target-platform android-arm64 --no-upload "$@"
-    echo "基线包已构建未上传：双签后执行 shorebird release android --upload-from <apk> 发布"
+      --target-platform android-arm64 \
+      --flutter-version="${FLUTTER_VERSION:-3.50.0}" --no-upload "$@"
+    echo "基线包已构建未上传：双签后执行 shorebird release --upload-from build/shorebird/release-android.json 发布"
     ;;
   patch)
     shorebird patch android --target-platform android-arm64 "$@"

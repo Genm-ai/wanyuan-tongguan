@@ -5,16 +5,16 @@
 //
 // 本文件是壳侧全链：启动/回前台自动检查、下载、弹「已更新
 // 重启生效」、走现成 fqapp/core_restart 换进程重启、补丁号
-// 展示。底层补丁通道收在 HotUpdateGateway 一处：官方包
-// shorebird_code_push 的 ShorebirdUpdater 接入时只换网关实现
-// （checkForUpdate/update/readCurrentPatch 一一对应），其余
-// 逻辑不动。基线包不是 shorebird release 构建时网关不可用，
-// 全链静默不挡启动、不弹任何东西。
+// 展示。底层补丁通道收在 HotUpdateGateway 一处，已接官方包
+// shorebird_code_push 的 ShorebirdUpdater（ShorebirdHotUpdate
+// Gateway）。基线包不是 shorebird release 构建时更新器不可用，
+// 全链静默不挡启动、不弹任何东西；基线包里真查真下。
 import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shorebird_code_push/shorebird_code_push.dart';
 
 import 'app_log.dart';
 
@@ -96,9 +96,48 @@ class UnavailableHotUpdateGateway implements HotUpdateGateway {
   Future<int?> nextPatch() async => null;
 }
 
+/// Shorebird 官方网关（2026-12-15 接通）：普通 flutter build
+/// 包里 isAvailable=false 全链静默，shorebird release 基线包
+/// 里才真查真下补丁。shorebird.yaml 设 auto_update:false，
+/// 检查/下载全走本服务（启动+回前台+手动），下完弹重启确认。
+class ShorebirdHotUpdateGateway implements HotUpdateGateway {
+  ShorebirdHotUpdateGateway([ShorebirdUpdater? updater])
+    : _updater = updater ?? ShorebirdUpdater();
+
+  final ShorebirdUpdater _updater;
+
+  /// 最近一次 checkForUpdate 的状态：download 据此决定真下
+  /// （outdated）还是已落盘只等重启（restartRequired，含
+  /// 回滚已摘补丁），不重复打网络。
+  UpdateStatus? _lastStatus;
+
+  @override
+  bool get isAvailable => _updater.isAvailable;
+
+  @override
+  Future<int?> currentPatch() async =>
+      (await _updater.readCurrentPatch())?.number;
+
+  @override
+  Future<bool> hasUpdate() async {
+    _lastStatus = await _updater.checkForUpdate();
+    return _lastStatus == UpdateStatus.outdated ||
+        _lastStatus == UpdateStatus.restartRequired;
+  }
+
+  @override
+  Future<void> download() async {
+    if (_lastStatus == UpdateStatus.restartRequired) return;
+    await _updater.update();
+  }
+
+  @override
+  Future<int?> nextPatch() async => (await _updater.readNextPatch())?.number;
+}
+
 class HotUpdateService {
   HotUpdateService({HotUpdateGateway? gateway, DateTime Function()? now})
-    : _gateway = gateway ?? const UnavailableHotUpdateGateway(),
+    : _gateway = gateway ?? ShorebirdHotUpdateGateway(),
       _now = now ?? DateTime.now;
 
   static final HotUpdateService instance = HotUpdateService();

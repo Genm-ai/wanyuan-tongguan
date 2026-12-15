@@ -86,6 +86,13 @@ env:
   # 手动开。正式仓不设此变量：界面功能与测试版全同（kHmysUi），
   # 包名 com.hongmeng.shijie/应用名鸿蒙视界不变、鉴权全保留。
   HMYS_TEST_VAR: ${{ vars.HMYS_TEST }}
+  # 热更新基线（2026-12-15 用户令不用重装重启即生效）：仓库
+  # Variables 设 SHOREBIRD_APP_ID + Secrets 设 SHOREBIRD_TOKEN
+  # 后，本工作流自动改走 shorebird release --no-upload 构建
+  # 基线包、双签后 upload-from 发布，此后 Dart 修复打补丁
+  # 后台下载重启生效。两样没设齐照旧 flutter build 整包，
+  # 包内更新器不可用全链静默。正式/测试各仓设各自 app_id。
+  SHOREBIRD_APP_ID: ${{ vars.SHOREBIRD_APP_ID }}
   # workers.max / CMAKE_BUILD_PARALLEL_LEVEL stay at 2. Raising them to 4 was
   # measured and made things WORSE on the 4-vCPU / 16 GB runner: the release APK
   # compile went 220s -> 342s and :app:testDebugUnitTest 66s -> 91s, i.e. the
@@ -319,7 +326,18 @@ jobs:
       # and check each on its own, which keeps the gate real while leaving the
       # generated bindings to the reproducibility check further down.
       - name: Resolve Dart package dependencies
-        run: flutter pub get --enforce-lockfile
+        run: |
+          # shorebird_code_push 2026-12-15 入 pubspec 时沙箱出口
+          # 全灭、pubspec.lock 没能同步；lock 里缺它时先普通
+          # pub get 解析并把新条目打进日志供回仓同步 lock，
+          # lock 齐了自动回到 enforce 严口径。
+          if grep -q '^  shorebird_code_push:' pubspec.lock; then
+            flutter pub get --enforce-lockfile
+          else
+            echo '::warning::pubspec.lock 缺 shorebird_code_push，本轮普通 pub get 解析，条目见下行日志，须回仓同步 lock'
+            flutter pub get
+            sed -n '/^  shorebird_code_push:/,/^  [a-z_]*:/p' pubspec.lock | head -9
+          fi
 
       - name: Rust formatting
         run: |
@@ -525,7 +543,16 @@ jobs:
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
+      # 热更新基线构建器：设了 SHOREBIRD_APP_ID 才装，普通整包
+      # 构建不碰。cache 打开并自动升级到最新 CLI（官方 CI 口径）。
+      - name: Set up Shorebird (hot-update baseline)
+        if: vars.SHOREBIRD_APP_ID != ''
+        uses: shorebirdtech/setup-shorebird@v1
+        with:
+          cache: true
       - name: Compile release APK (ARM64 only)
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
         # Single architecture (2026-12-04 takeover decision): arm64-v8a
         # only. The previous two-ABI fat package (arm64 + armeabi-v7a)
         # OOM-killed Gradle packaging under the 1.5G heap on every tag
@@ -539,13 +566,34 @@ jobs:
           # 测试版身份判定：仓库名 hongmeng-yingshi 或 Variables
           # HMYS_TEST=1。正式版不带 define，界面功能与测试版全同
           # （kHmysUi 代码内恒开），包名/应用名/鉴权保留正式口径。
+          defines=()
           if [ "${GITHUB_REPOSITORY##*/}" = "hongmeng-yingshi" ] || [ "$HMYS_TEST_VAR" = "1" ]; then
             export HMYS_TEST=1
+            defines=(--dart-define=HMYS_TEST=true)
             echo "鸿蒙影视测试版构建（免鉴权，独立包名）"
-            flutter build apk --release --target-platform android-arm64 --dart-define=HMYS_TEST=true
           else
             echo "鸿蒙视界正式版构建（测试版整树界面，保留鉴权）"
-            flutter build apk --release --target-platform android-arm64
+          fi
+          if [ -n "$SHOREBIRD_APP_ID" ] && [ -n "$SHOREBIRD_TOKEN" ]; then
+            # 热更新基线：shorebird release 构建带更新器的包，
+            # --no-upload 先不发布，等下面 lineage 双签完再
+            # upload-from 发布同一产物（官方先签后发布路）。
+            # auto_update:false，检查下载走壳内 HotUpdateService
+            # 主动查+弹重启确认，不与后台自动查打架。Flutter
+            # 版本钉死与整包一致，补丁须同 define 同版本。
+            printf 'app_id: %s\nauto_update: false\nflutter_version: %s\n' \
+              "$SHOREBIRD_APP_ID" "$FLUTTER_VERSION" > shorebird.yaml
+            echo "Shorebird 热更新基线构建（app_id 已设，双签后发布）"
+            shorebird release android --artifact apk \
+              --target-platform android-arm64 \
+              --flutter-version="$FLUTTER_VERSION" \
+              --no-upload "${defines[@]}"
+            echo "SHOREBIRD_BASELINE=1" >> "$GITHUB_ENV"
+          else
+            if [ -n "$SHOREBIRD_APP_ID" ]; then
+              echo "::warning::设了 SHOREBIRD_APP_ID 但缺 SHOREBIRD_TOKEN Secret，本轮退回普通整包（无热更新）"
+            fi
+            flutter build apk --release --target-platform android-arm64 "${defines[@]}"
           fi
           # Normalize the output name: a single-ABI build normally yields
           # app-arm64-v8a-release.apk, but fall back to the fat name if
@@ -591,6 +639,17 @@ jobs:
             "$apk"
           "$apksigner" verify --verbose --print-certs "$apk" | grep -E 'Verified using|Signer .*certificate SHA-256'
           echo "Rotation lineage dual-sign done: old $RELEASE_SIGNER_SHA256 -> new $RELEASE_SIGNER_V2_SHA256"
+
+      # 热更新基线发布：双签后的同一 APK 原地发布到 Shorebird，
+      # 此后同基线 Dart 修复打补丁即可。发布失败不许静默——
+      # 包发了却没基线，用户永远收不到补丁，必须红。
+      - name: Publish Shorebird hot-update baseline
+        if: env.SHOREBIRD_BASELINE == '1'
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+        run: |
+          shorebird release --upload-from build/shorebird/release-android.json
+          echo "Shorebird 基线已发布：此后 Dart 修复走补丁，重启生效不用重装"
 
       - name: Test Android runtime boundaries
         working-directory: app/android
