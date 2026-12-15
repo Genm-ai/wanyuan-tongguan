@@ -298,14 +298,51 @@ void main() {
       expect(result.phase, MagnetPlayPhase.cancelled);
     });
 
-    test('已交过（指纹命中）：不重交、直接轮询到完成', () async {
+    test('任务列表已有：不重交、直接轮询到完成', () async {
+      final deps = _PlayDeps()
+        ..wasSubmittedResult = true
+        ..taskExistsResult = true
+        ..driveHitOnCall = 2
+        ..tasksFor = (_) => [_task(percent: 1, done: true)];
+      final result = await deps.build().run(code: 'SIGL-020', url: _magnetA);
+      expect(result.phase, MagnetPlayPhase.ready);
+      expect(deps.submittedUrls, isEmpty);
+    });
+
+    test('只有指纹、任务已不在：重新提交（库里磁力播不了定根）', () async {
       final deps = _PlayDeps()
         ..wasSubmittedResult = true
         ..driveHitOnCall = 2
         ..tasksFor = (_) => [_task(percent: 1, done: true)];
       final result = await deps.build().run(code: 'SIGL-020', url: _magnetA);
       expect(result.phase, MagnetPlayPhase.ready);
-      expect(deps.submittedUrls, isEmpty);
+      expect(deps.submittedUrls, [_magnetA]);
+    });
+
+    test('第一条任务失败：自动换第二条磁力下成', () async {
+      final deps = _PlayDeps()
+        ..driveHitOnCall = 3
+        ..tasksFor = (call) => call <= 1
+            ? [_task(hash: _hashA, failed: true)]
+            : [_task(name: 'SIGL-020.mp4', percent: 1, done: true)];
+      final result = await deps.build().runCandidates(
+        code: 'SIGL-020',
+        urls: const [_magnetA, _magnetB],
+      );
+      expect(result.phase, MagnetPlayPhase.ready);
+      expect(deps.submittedUrls, [_magnetA, _magnetB]);
+    });
+
+    test('第一条下完找不到正片：换第二条，不干等超时', () async {
+      final deps = _PlayDeps()
+        ..driveHitOnCall = 9
+        ..tasksFor = (_) => [_task(percent: 1, done: true)];
+      final result = await deps.build().runCandidates(
+        code: 'SIGL-020',
+        urls: const [_magnetA, _magnetB],
+      );
+      expect(result.phase, MagnetPlayPhase.ready);
+      expect(deps.submittedUrls, [_magnetA, _magnetB]);
     });
 
     test('任务靠番号名匹配（提交没回 infoHash 也认）', () async {

@@ -1729,16 +1729,19 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   /// 这个手动入口。
   Future<void> _startMagnetPlay({String? specificUrl}) async {
     if (_magnetPlayProgress != null || _magnets.isEmpty) return;
-    final url =
-        specificUrl ??
-        pickBestMagnetPlayLink([
-          for (final m in _magnets) (name: m.name, url: m.url),
-        ])?.url;
-    if (url == null) {
+    final ranked = rankedMagnetPlayLinks([
+      for (final m in _magnets) (name: m.name, url: m.url),
+    ]);
+    final urls = [
+      ?specificUrl,
+      for (final link in ranked)
+        if (link.url != specificUrl) link.url,
+    ];
+    if (urls.isEmpty) {
       _snack('没有可用的磁力链接');
       return;
     }
-    await _runMagnetPlayWaiter(url);
+    await _runMagnetPlayWaiter(urls);
   }
 
   /// 库内磁力三态合成：解析器带查盘确认（网盘里真有这部片
@@ -1769,12 +1772,16 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   /// 链（查盘 → 查重闸 → 提交 → 轮询），未登入同走登录引导。
   Future<void> _startDbMagnetPlay(String url) async {
     if (_magnetPlayProgress != null) return;
-    await _runMagnetPlayWaiter(url);
+    await _runMagnetPlayWaiter([
+      url,
+      for (final other in _dbMagnets)
+        if (other != url) other,
+    ]);
   }
 
   /// 磁力播放等待器一轮：等待帧实显、就绪验活起播、未登入
   /// 引导、失败给中文原因。JavDB 磁力与库内磁力共用。
-  Future<void> _runMagnetPlayWaiter(String url) async {
+  Future<void> _runMagnetPlayWaiter(List<String> urls) async {
     final waiter = widget.magnetPlay ?? _prodMagnetPlayer;
     final gen = ++_magnetPlayGen;
     setState(() {
@@ -1783,9 +1790,9 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
         message: '正在准备磁力播放…',
       );
     });
-    final result = await waiter.run(
+    final result = await waiter.runCandidates(
       code: _code,
-      url: url,
+      urls: urls,
       onProgress: (progress) {
         if (!mounted || gen != _magnetPlayGen) return;
         if (progress.isWaiting) {

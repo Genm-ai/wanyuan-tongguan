@@ -762,10 +762,10 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
     if (magnets.isEmpty) return;
     final code = _resolveFillCode();
     if (code.isEmpty) return;
-    final picked = pickBestMagnetPlayLink([
+    final ranked = rankedMagnetPlayLinks([
       for (final url in magnets) (name: code, url: url),
     ]);
-    if (picked == null) return;
+    if (ranked.isEmpty) return;
     _autoOfflineStarted = true;
     // 刮削文件夹路径：离线保存到这个文件夹里，落盘即在原
     // 文件夹马上可播（2026-12-13 用户补令）。
@@ -823,9 +823,9 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
         return client.listTasks();
       },
     );
-    final result = await waiter.run(
+    final result = await waiter.runCandidates(
       code: code,
-      url: picked.url,
+      urls: [for (final link in ranked) link.url],
       onProgress: (progress) {
         if (!mounted || progress.message.isEmpty) return;
         setState(() => _autoOfflineNote = progress.message);

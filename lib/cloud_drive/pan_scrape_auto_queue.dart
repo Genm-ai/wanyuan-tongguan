@@ -56,6 +56,24 @@ String panAutoItemKey(String providerId, String fileId) =>
 String panAutoFingerprint(String providerId, CloudDriveFile file) =>
     '$providerId|${file.id}|${file.name}|${file.sizeBytes}|${file.modifiedMs}';
 
+/// 文件夹里有没有可播正片（2026-12-15 用户令：没有视频
+/// 一个文件夹名就刮太草率）。确定性广告/小短 mp4/疑似广告
+/// 都不算正片；只有图片、字幕、广告片的文件夹不刮成作品。
+bool panFolderHasPlayableVideo(List<CloudDriveFile> files) {
+  for (final file in files) {
+    if (file.isFolder || file.kind != CloudFileKind.video) continue;
+    if (panNameHasAdKeyword(file.name) ||
+        panNameHasAdBrandDomain(file.name) ||
+        panNameIsAdDomainFile(file.name) ||
+        panFileIsSmallOrShortMp4Ad(file) ||
+        isSuspectedAdVideo(file)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 /// 识别代际戳（2026-12-11 女优名文件夹仍未识别批）：
 /// 队列的已办指纹账（_doneFp）只认「指纹没变」，不认「识别逻辑变了」——
 /// 识别／分型／匹配逻辑改了之后，旧账里已被判过的文件夹永远不再入队，
@@ -755,6 +773,24 @@ class PanScrapeAutoQueue {
   final _scrapeDoneCount = <String, int>{};
   final _folderNames = <String, String>{};
   final _folderPaths = <String, String>{};
+
+  /// 待确认文件夹：父目录里露面只登记、不刮；发现轮下钻
+  /// 列完夹内、确认有可播正片才入刮削队，没正片清旧记录。
+  final _folderOffers =
+      <
+        String,
+        ({
+          String providerId,
+          CloudDriveFile file,
+          String parentId,
+          String parentName,
+          String parentPath,
+        })
+      >{};
+
+  /// 已确认有正片的文件夹键：恢复出来的旧文件夹任务没确认
+  /// 前不许跑（旧版按名刮的存量任务同此闸）。
+  final _confirmedFolderKeys = <String>{};
   final _latestOffer =
       <
         String,
@@ -1273,6 +1309,7 @@ class PanScrapeAutoQueue {
       }
       final current = queue.removeAt(0);
       if (!visited.add(current.id)) continue;
+      var folderHasPlayable = false;
       // 广告夹本身不下钻：已移走的别再发现再判。
       if (current.name == panAdFolderName) continue;
       for (var page = 1; page <= maxPagesPerFolder; page++) {
@@ -1309,6 +1346,9 @@ class PanScrapeAutoQueue {
           for (final job in _disposals) job.itemKey,
           ..._disposedKeys,
         };
+        if (panFolderHasPlayableVideo(result.files)) {
+          folderHasPlayable = true;
+        }
         final newScrapeKeys = offerFiles(
           providerId,
           folderId: current.id,
@@ -1342,7 +1382,10 @@ class PanScrapeAutoQueue {
         // 都办完，才许发下一页请求——页与页之间不停顿。
         await _waitPageUnit(newScrapeKeys, pageDisposalKeys);
         if (!_roundAlive(providerId, gen)) return;
-        if (!result.hasMore) break;
+        if (!result.hasMore) {
+          _settleFolderOffer(providerId, current.id, folderHasPlayable);
+          break;
+        }
         if (page == maxPagesPerFolder) {
           _discoveryCapped[providerId] = true;
           _markDiscoveryIncomplete(providerId);
@@ -1396,6 +1439,20 @@ class PanScrapeAutoQueue {
     for (final file in files) {
       final itemKey = panAutoItemKey(providerId, file.id);
       if (_disposedKeys.contains(itemKey)) continue;
+      if (file.isFolder) {
+        // 文件夹不按名直接刮：登记待确认，发现轮列完夹内
+        // 有可播正片才刮（见 _settleFolderOffer）。
+        if (file.name != panAdFolderName) {
+          _folderOffers[itemKey] = (
+            providerId: providerId,
+            file: file,
+            parentId: folderId,
+            parentName: folderName,
+            parentPath: folderPath,
+          );
+        }
+        continue;
+      }
       final fingerprint = panAutoFingerprint(providerId, file);
       if (!file.isFolder &&
           panAutoAdExtensions.contains(fileExtension(file.name))) {
@@ -1460,6 +1517,42 @@ class PanScrapeAutoQueue {
     _emitProgress();
     _pump();
     return enqueued;
+  }
+
+  /// 文件夹确认结算：夹内列完后调用。有正片才入刮削队；
+  /// 没正片清掉旧版按名刮出的记录与待刮任务，海报墙不再
+  /// 挂一个点开没视频的作品卡。
+  void _settleFolderOffer(
+    String providerId,
+    String folderId,
+    bool hasPlayable,
+  ) {
+    final itemKey = panAutoItemKey(providerId, folderId);
+    final offer = _folderOffers.remove(itemKey);
+    if (offer == null) return;
+    if (!hasPlayable) {
+      _confirmedFolderKeys.remove(itemKey);
+      _pending.removeWhere((job) => job.itemKey == itemKey);
+      _doneFp.remove(itemKey);
+      unawaited(_service.cache.remove(itemKey));
+      unawaited(_persist());
+      _emitProgress();
+      return;
+    }
+    _confirmedFolderKeys.add(itemKey);
+    final fingerprint = panAutoFingerprint(providerId, offer.file);
+    if (_doneFp[itemKey] == fingerprint) return;
+    _enqueueScrape(
+      providerId,
+      offer.file,
+      offer.parentId,
+      fingerprint,
+      folderName: offer.parentName,
+      folderPath: offer.parentPath,
+    );
+    unawaited(_persist());
+    _emitProgress();
+    _pump();
   }
 
   /// 入队一条刮削任务；返回该条目是否处于待刮/在途（页
@@ -1569,6 +1662,9 @@ class PanScrapeAutoQueue {
     final now = _nowMs();
     for (var i = 0; i < _pending.length; i++) {
       final job = _pending[i];
+      if (job.isFolder && !_confirmedFolderKeys.contains(job.itemKey)) {
+        continue;
+      }
       if (job.nextAtMs <= now && !_inFlight.containsKey(job.itemKey)) {
         _pending.removeAt(i);
         return job;

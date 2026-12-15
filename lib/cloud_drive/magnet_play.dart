@@ -88,12 +88,34 @@ class MagnetPlayProgress {
 /// 选（直链也能离线落盘后播），再没有回 null。
 OfflineLinkCandidate? pickBestMagnetPlayLink(
   List<OfflineLinkCandidate> links,
+) => rankedMagnetPlayLinks(links).firstOrNull;
+
+/// 全部候选按优选序排好（去重）：详情页自动离线逐条试，
+/// 第一条失败/下完找不到正片就换下一条，不再一条死到底。
+List<OfflineLinkCandidate> rankedMagnetPlayLinks(
+  List<OfflineLinkCandidate> links,
 ) {
   final magnets = [
     for (final link in links)
       if (offlineLinkKindOf(link.url) == OfflineLinkKind.magnet) link,
   ];
-  return pickBestOfflineLink(magnets.isNotEmpty ? magnets : links);
+  final pool = magnets.isNotEmpty ? magnets : links;
+  final seen = <String>{};
+  final indexed = <({int index, OfflineLinkCandidate link})>[];
+  for (var i = 0; i < pool.length; i++) {
+    final link = pool[i];
+    if (!offlineLinkSubmittable(offlineLinkKindOf(link.url))) continue;
+    if (seen.add(offlineLinkFingerprint(link.url))) {
+      indexed.add((index: i, link: link));
+    }
+  }
+  indexed.sort((a, b) {
+    final av = offlineNameLooksLikeVideo(a.link.name) ? 0 : 1;
+    final bv = offlineNameLooksLikeVideo(b.link.name) ? 0 : 1;
+    if (av != bv) return av - bv;
+    return a.index - b.index;
+  });
+  return [for (final e in indexed) e.link];
 }
 
 /// 磁力播放等待器（单实例可复用：每次 [run] 先清取消标；
@@ -164,8 +186,56 @@ class MagnetPlayWaiter {
     required String code,
     required String url,
     void Function(MagnetPlayProgress progress)? onProgress,
+  }) => runCandidates(code: code, urls: [url], onProgress: onProgress);
+
+  /// 逐条候选试（p115 式：查盘→查任务→提交→轮询→定位
+  /// 正片取链；一条失败/完成却找不到正片就换下一条）。
+  Future<MagnetPlayProgress> runCandidates({
+    required String code,
+    required List<String> urls,
+    void Function(MagnetPlayProgress progress)? onProgress,
   }) async {
     _cancelled = false;
+    final seen = <String>{};
+    final candidates = [
+      for (final url in urls)
+        if (url.trim().isNotEmpty && seen.add(offlineLinkFingerprint(url))) url,
+    ];
+    if (candidates.isEmpty) {
+      return const MagnetPlayProgress(
+        MagnetPlayPhase.failed,
+        message: '没有可用的磁力链接',
+      );
+    }
+    MagnetPlayProgress? last;
+    for (var i = 0; i < candidates.length; i++) {
+      last = await _runOne(
+        code: code,
+        url: candidates[i],
+        onProgress: onProgress,
+      );
+      if (last.phase == MagnetPlayPhase.ready ||
+          last.phase == MagnetPlayPhase.cancelled ||
+          last.phase == MagnetPlayPhase.notLoggedIn) {
+        return last;
+      }
+      if (i + 1 < candidates.length) {
+        onProgress?.call(
+          MagnetPlayProgress(
+            MagnetPlayPhase.waiting,
+            message: '这条磁力没下成，换下一条（${i + 2}/${candidates.length}）…',
+          ),
+        );
+      }
+    }
+    return last!;
+  }
+
+  Future<MagnetPlayProgress> _runOne({
+    required String code,
+    required String url,
+    void Function(MagnetPlayProgress progress)? onProgress,
+  }) async {
     void emit(MagnetPlayProgress progress) => onProgress?.call(progress);
 
     bool loggedIn;
@@ -201,15 +271,17 @@ class MagnetPlayWaiter {
       );
     }
 
-    // 查重闸：指纹表/任务列表任一认出交过，就跳过提交
-    // 直接进轮询（自动离线交的那条走的正是这条路）。
+    // 查重只认 115 任务列表实况，不认本地指纹：指纹只说明
+    // 以前交过，任务可能已失败/被删/文件已不在盘里，旧逻辑
+    // 凭指纹跳过提交又等不到任务，库里磁力永远播不了。
+    // 盘里没文件、任务里也没有，就重新提交（115 同 hash
+    // 本身会拦重复）。
     final fingerprint = offlineLinkFingerprint(url);
     var infoHash = pan115InfoHashOf(url);
-    final submittedBefore =
-        await _guardedBool(() => wasSubmitted(fingerprint)) ||
-        await _guardedBool(() => taskExists(code, infoHash));
+    var submitted = await _guardedBool(() => taskExists(code, infoHash));
     if (_cancelled) return _cancelledProgress;
-    if (!submittedBefore) {
+
+    Future<MagnetPlayProgress?> trySubmit() async {
       emit(
         const MagnetPlayProgress(
           MagnetPlayPhase.submitting,
@@ -225,7 +297,9 @@ class MagnetPlayWaiter {
           );
         }
         if (result.infoHash.isNotEmpty) infoHash = result.infoHash;
+        submitted = true;
         await _guarded(() => markSubmitted(fingerprint));
+        return null;
       } catch (e) {
         return MagnetPlayProgress(
           MagnetPlayPhase.failed,
@@ -233,12 +307,19 @@ class MagnetPlayWaiter {
         );
       }
     }
+
+    if (!submitted) {
+      final failure = await trySubmit();
+      if (failure != null) return failure;
+    }
     if (_cancelled) return _cancelledProgress;
 
     // 轮询任务：首轮即完成 = 秒下；任务完成但文件还没被
     // 搜索索引到时继续轮（仍受总上限约束）。
     final deadline = DateTime.now().add(maxWait);
     var polls = 0;
+    var donePolls = 0;
+    var missingPolls = 0;
     while (true) {
       if (_cancelled) return _cancelledProgress;
       List<Pan115OfflineTask> tasks;
@@ -272,7 +353,15 @@ class MagnetPlayWaiter {
             instant: polls == 0,
           );
         }
-        // 下完了但搜索还没索引到：继续等下一轮。
+        // 下完了但一直定位不到正片（只剩广告/文件不在盘里）：
+        // 等几轮索引后判这条失败，换下一条磁力，不干等到超时。
+        donePolls++;
+        if (donePolls >= 6) {
+          return const MagnetPlayProgress(
+            MagnetPlayPhase.failed,
+            message: '离线完成但没找到可播的正片文件',
+          );
+        }
       } else if (task != null) {
         final percent = task.percent;
         emit(
@@ -285,6 +374,14 @@ class MagnetPlayWaiter {
           ),
         );
       } else {
+        missingPolls++;
+        // 任务列表里一直没有这条（旧任务已清/提交没落账）：
+        // 重新提交一次，不对着空列表等到超时。
+        if (missingPolls >= 3) {
+          missingPolls = 0;
+          final failure = await trySubmit();
+          if (failure != null) return failure;
+        }
         emit(
           const MagnetPlayProgress(
             MagnetPlayPhase.waiting,

@@ -612,11 +612,14 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
     _PanEntry entry, {
     required bool force,
   }) async {
+    // 文件夹不按名刮（2026-12-15 用户令：没视频一个文件夹
+    // 名就刮太草率）：夹内正片文件自己刮，文件夹卡只在自动
+    // 队列确认夹内有可播正片后才有刮削记录。
+    if (entry.item.id.startsWith('folder:')) return;
     // 广告类扩展名（2026-12-11：txt/html/apk/exe 刮出来基本是
     // 游戏推广广告）：不发刮削请求、不写缓存记录，与自动队列
-    // 入队筛同一口径。文件夹不拦（夹名可能带点，刮名补封面）。
-    if (!entry.item.id.startsWith('folder:') &&
-        panAutoAdExtensions.contains(fileExtension(entry.item.title))) {
+    // 入队筛同一口径。
+    if (panAutoAdExtensions.contains(fileExtension(entry.item.title))) {
       return;
     }
     final identity = panIdentify(entry.item.title);

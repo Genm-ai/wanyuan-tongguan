@@ -2115,46 +2115,69 @@ class CloudDriveEngine {
     if (provider == null) {
       return DramaDetail(drama, const [], warning: '文件夹请点卡片下钻浏览');
     }
-    CloudFolderPage page;
-    try {
-      page = await provider.listFolder(
-        _httpClient,
-        _credentials(providerId),
-        folder.id,
-        1,
-      );
-    } on CloudDriveException catch (e) {
-      return DramaDetail(drama, const [], warning: '文件夹内容取不到：${e.message}');
-    } on AppFailure catch (e) {
-      return DramaDetail(drama, const [], warning: '文件夹内容取不到：${e.message}');
-    } catch (e) {
-      return DramaDetail(drama, const [], warning: '文件夹内容取不到：$e');
-    }
+    // 离线落盘常是「文件夹套文件夹」且正片不在第一页：旧版
+    // 只看第一页、不下钻子夹，明明有视频也报「文件夹里没有
+    // 视频」。广度下钻 3 层、每夹翻 5 页、最多列 20 个夹。
     final videos = <CloudDriveFile>[];
-    for (final child in page.files) {
-      if (child.isFolder) continue;
-      if (child.kind != CloudFileKind.video) continue;
-      if (!isListableDriveFile(child)) continue;
-      // 确定性广告（2026-12-11 xuu62.com.mp4 / vip1129 报障、
-      // mp4 小于 80MB / 时长 ≤30 秒硬口径）：关键词、品牌域名、
-      // 裸域名文件、小 mp4、短 mp4，不进剧集；不走「疑似广告」
-      // 开关（那是启发式评分的藏显，确定性广告不需要第二信号
-      // 也不用放回）。
-      if (panNameHasAdKeyword(child.name) ||
-          panNameHasAdBrandDomain(child.name) ||
-          panNameIsAdDomainFile(child.name) ||
-          panFileIsSmallOrShortMp4Ad(child)) {
-        continue;
+    final queue = <({CloudDriveFile folder, int depth})>[
+      (folder: folder, depth: 0),
+    ];
+    final visited = <String>{};
+    String? firstError;
+    while (queue.isNotEmpty && visited.length < 20) {
+      final current = queue.removeAt(0);
+      if (!visited.add(current.folder.id)) continue;
+      for (var pageNo = 1; pageNo <= 5; pageNo++) {
+        CloudFolderPage page;
+        try {
+          page = await provider.listFolder(
+            _httpClient,
+            _credentials(providerId),
+            current.folder.id,
+            pageNo,
+          );
+        } on CloudDriveException catch (e) {
+          firstError ??= e.message;
+          break;
+        } on AppFailure catch (e) {
+          firstError ??= e.message;
+          break;
+        } catch (e) {
+          firstError ??= '$e';
+          break;
+        }
+        for (final child in page.files) {
+          if (child.isFolder) {
+            if (current.depth < 3) {
+              queue.add((folder: child, depth: current.depth + 1));
+            }
+            continue;
+          }
+          if (child.kind != CloudFileKind.video) continue;
+          if (!isListableDriveFile(child)) continue;
+          // 确定性广告不进剧集（关键词/品牌域名/裸域名/小短
+          // mp4）；疑似广告按开关藏显。
+          if (panNameHasAdKeyword(child.name) ||
+              panNameHasAdBrandDomain(child.name) ||
+              panNameIsAdDomainFile(child.name) ||
+              panFileIsSmallOrShortMp4Ad(child)) {
+            continue;
+          }
+          if (isSuspectedAdVideo(child) && !_showSuspectedAds()) continue;
+          if (!videos.any((v) => v.id == child.id)) videos.add(child);
+        }
+        if (!page.hasMore) break;
       }
-      if (isSuspectedAdVideo(child) && !_showSuspectedAds()) continue;
-      videos.add(child);
     }
     if (videos.isEmpty) {
-      return DramaDetail(drama, const [], warning: '文件夹里没有视频');
+      return DramaDetail(
+        drama,
+        const [],
+        warning: firstError == null ? '文件夹里没有视频' : '文件夹内容取不到：$firstError',
+      );
     }
-    // 正片抢第一集（2026-12-15 报障：离线夹里广告片排第
-    // 1 集、进页自动播广告）：最大文件体积碾压其余（≥2
-    // 倍）时提到首位；剧集各集大小相近不触发、顺序不动。
+    // 正片抢第一集：最大文件体积碾压其余（≥2 倍）时提到
+    // 首位；剧集各集大小相近不触发、顺序不动。
     if (videos.length > 1) {
       var biggest = videos.first;
       for (final video in videos) {
