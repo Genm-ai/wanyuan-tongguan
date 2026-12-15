@@ -6,7 +6,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:fqapp/hiker/haikuo_store.dart';
 import 'package:fqapp/services/local_file_import.dart';
+import 'package:fqapp/services/site_share_code.dart';
 import 'package:fqapp/services/source_registry.dart';
 import 'package:fqapp/widgets/site_grid_dialog.dart';
 import 'package:fqapp/widgets/site_import_flow.dart';
@@ -147,10 +149,7 @@ void main() {
             for (final e in SourceRegistry.instance.custom)
               if (e.extra['remoteConfigId'] == parent.id) e,
           ];
-          expect(
-            children.map((e) => e.name),
-            containsAll(['接口站', '规则站']),
-          );
+          expect(children.map((e) => e.name), containsAll(['接口站', '规则站']));
           // 拉不到（404）→ 中文原因，不静默。
           await expectLater(
             SourceRegistry.instance.addRemoteJson(
@@ -175,14 +174,22 @@ void main() {
   });
 
   group('分流框与远程框（界面）', () {
-    Widget host(void Function(SiteImportFlowResult) onDone) {
+    Widget host(
+      void Function(SiteImportFlowResult) onDone, {
+      HaikuoStore? storeOverride,
+    }) {
       return MaterialApp(
         home: Scaffold(
           body: Builder(
             builder: (context) => Center(
               child: ElevatedButton(
                 onPressed: () async {
-                  onDone(await runSiteImportFlow(context));
+                  onDone(
+                    await runSiteImportFlow(
+                      context,
+                      haikuoStoreOverride: storeOverride,
+                    ),
+                  );
                 },
                 child: const Text('开始导入流'),
               ),
@@ -211,6 +218,105 @@ void main() {
       expect(result!.hasImported, isFalse);
     });
 
+    // 2026-12-15 用户令「有分享没有导入口」：站点短码导入口必须
+    // 在「导入站点」一级菜单明摆着（不靠海阔二级菜单/剪贴板自动）。
+    testWidgets('粘贴短码导入：一级菜单有入口，空粘贴明说不静默', (tester) async {
+      // 剪贴板预填走平台通道，测试里 mock 成空剪贴板。
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async => null,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+      SiteImportFlowResult? result;
+      await tester.pumpWidget(host((r) => result = r));
+      await tester.tap(find.text('开始导入流'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('site-import-route-code')),
+        findsOneWidget,
+      );
+      expect(find.text('粘贴短码导入'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('site-import-route-code')));
+      await tester.pumpAndSettle();
+      expect(find.text('粘贴短码导入'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('hiker-import-text-ok')));
+      await tester.pumpAndSettle();
+      expect(find.text('没导成'), findsOneWidget);
+      expect(find.text('先把短码粘贴进来再点导入'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('site-import-message-ok')));
+      await tester.pumpAndSettle();
+      expect(result, isNotNull);
+      expect(result!.hasImported, isFalse);
+    });
+
+    testWidgets('粘贴短码导入：站点长口令粘进来真导入落登记表', (tester) async {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async => null,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+      final store = HaikuoStore(rootOverride: temp);
+      SiteImportFlowResult? result;
+      await tester.pumpWidget(host((r) => result = r, storeOverride: store));
+      await tester.tap(find.text('开始导入流'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('site-import-route-code')));
+      await tester.pumpAndSettle();
+      final code = buildSiteShareLongCode(
+        const SiteSharePayload(
+          kind: SourceKind.pyImport,
+          name: '分享导入站',
+          source: _videoPy,
+          contentType: ContentType.video,
+          fileBaseName: 'sharein',
+        ),
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('hiker-import-text-field')),
+        code,
+      );
+      await tester.tap(find.byKey(const ValueKey('hiker-import-text-ok')));
+      // 导入走真文件 IO，在 runAsync 窗口里等完成框出现。
+      for (
+        var i = 0;
+        i < 100 &&
+            find
+                .byKey(const ValueKey('site-import-message-dialog'))
+                .evaluate()
+                .isEmpty;
+        i++
+      ) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump(const Duration(milliseconds: 30));
+      }
+      expect(
+        find.byKey(const ValueKey('site-import-message-dialog')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('已导入 1 个站'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('site-import-message-ok')));
+      await tester.pumpAndSettle();
+      expect(result, isNotNull);
+      expect(result!.importedSiteIds, hasLength(1));
+      final registered = SourceRegistry.instance.customById(
+        result!.importedSiteIds.single,
+      );
+      expect(registered, isNotNull);
+      expect(registered!.name, '分享导入站');
+    });
+
     testWidgets('远程框：三口齐全、空提交给中文错且不关框', (tester) async {
       await tester.pumpWidget(host((_) {}));
       await tester.tap(find.text('开始导入流'));
@@ -224,10 +330,13 @@ void main() {
       expect(find.text('配置名称（选填）'), findsOneWidget);
       expect(find.text('接口地址'), findsOneWidget);
       expect(find.text('选择本地文件'), findsOneWidget);
-      expect(find.text(
+      expect(
+        find.text(
           '在线可填 TVBox 配置（config.json）、猫源 js 地址（index.js）、'
           '校验地址（index.js.md5）或整包 .zip；也能选本地 JSON、js 文件。',
-        ), findsOneWidget);
+        ),
+        findsOneWidget,
+      );
       await tester.tap(find.byKey(const ValueKey('site-import-remote-submit')));
       await tester.pumpAndSettle();
       expect(
@@ -241,9 +350,7 @@ void main() {
       expect(find.text('填一个配置地址，或选一个本地配置文件'), findsOneWidget);
     });
 
-    testWidgets('远程框：提交失败给中文原因且不关框（不露英文原文）', (
-      tester,
-    ) async {
+    testWidgets('远程框：提交失败给中文原因且不关框（不露英文原文）', (tester) async {
       await tester.pumpWidget(host((_) {}));
       // 先把登记表 load 预热（addRemoteJson 开头会 await load，
       // 其中的真实文件 IO 在 widget 测试的假时钟里完不成，先在

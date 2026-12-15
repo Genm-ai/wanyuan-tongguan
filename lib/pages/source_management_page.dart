@@ -13,6 +13,7 @@ import '../services/site_library.dart';
 import '../services/js_interface_install.dart';
 import '../services/source_registry.dart';
 import '../widgets/series_detail/moyi_detail_theme.dart';
+import '../widgets/site_import_flow.dart';
 import 'builtin_site_modules_page.dart';
 import 'local_html_viewer_page.dart';
 import 'site_browse_page.dart';
@@ -840,8 +841,28 @@ class _SourceManagementPageState extends State<SourceManagementPage> {
                     ),
                   ]),
                   const SizedBox(height: 24),
+                  // 站点分享的导入口（2026-12-15 用户令「有分享没有
+                  // 导入口」）：长按分享出云6短码，站源管理也要有
+                  // 明摆着的粘贴导入钮，与切站弹窗一级菜单同入口。
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: OutlinedButton(
+                      key: const ValueKey('source-management-paste-code'),
+                      onPressed: () async {
+                        final result = await runSiteShareCodeImportFlow(
+                          context,
+                        );
+                        if (result.hasImported && mounted) await _refresh();
+                      },
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: moyiGold,
+                        side: BorderSide(color: moyiDarkCardBorder),
+                      ),
+                      child: const Text('粘贴短码导入（站点分享 / 海阔口令）'),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
                     child: OutlinedButton(
                       onPressed: _addDialog,
                       style: OutlinedButton.styleFrom(

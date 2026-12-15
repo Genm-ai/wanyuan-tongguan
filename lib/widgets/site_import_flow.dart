@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../hiker/haikuo_backup_import.dart';
 import '../hiker/haikuo_clipboard.dart';
@@ -66,57 +67,76 @@ Future<SiteImportFlowResult> runSiteImportFlow(
         '导入站点',
         style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
       ),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          ListTile(
-            key: const ValueKey('site-import-route-local'),
-            leading: Icon(Icons.folder_open, color: XpPalette.iconAccent),
-            title: const Text('导入本地文件', style: TextStyle(fontSize: 15)),
-            subtitle: const Text(
-              '从手机里选 .py/.json/.html 文件，可多选批量导入',
-              style: TextStyle(fontSize: 12),
-            ),
-            onTap: () => Navigator.pop(dialogContext, 'local'),
-          ),
-          ListTile(
-            key: const ValueKey('site-import-route-pyfolder'),
-            leading: Icon(
-              Icons.folder_copy_outlined,
-              color: XpPalette.iconAccent,
-            ),
-            title: const Text('绑定文件夹批量导入', style: TextStyle(fontSize: 15)),
-            subtitle: const Text(
-              '扫描绑定文件夹里的 .py 批量注册站点，同名替换（默认 $kDefaultPyFolderPath）',
-              style: TextStyle(fontSize: 12),
-            ),
-            onTap: () => Navigator.pop(dialogContext, 'pyfolder'),
-          ),
-          if (includeHikerRoute)
+      // 入口行数变多后小屏会溢出，内容区可滚动。
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            // 站点分享的导入口（2026-12-15 用户令「有分享没有导入口」）：
+            // 长按分享出云6短码，导入口必须在一级菜单明摆着，不能只
+            // 藏在「导入海阔规则 → 粘贴口令」二级里靠剪贴板自动检测。
             ListTile(
-              key: const ValueKey('site-import-route-hiker'),
-              leading: Icon(Icons.waves_outlined, color: XpPalette.iconAccent),
-              title: const Text('导入海阔规则', style: TextStyle(fontSize: 15)),
+              key: const ValueKey('site-import-route-code'),
+              leading: Icon(Icons.content_paste, color: XpPalette.iconAccent),
+              title: const Text('粘贴短码导入', style: TextStyle(fontSize: 15)),
               subtitle: const Text(
-                '海阔小程序规则：选文件、粘贴口令或填链接，导入后进站点列表「扩展区」',
+                '朋友分享的站点云6短码/长口令粘贴进来就能导，海阔口令也能导',
                 style: TextStyle(fontSize: 12),
               ),
-              onTap: () => Navigator.pop(dialogContext, 'hiker'),
+              onTap: () => Navigator.pop(dialogContext, 'code'),
             ),
-          ListTile(
-            key: const ValueKey('site-import-route-remote'),
-            leading: Icon(
-              Icons.cloud_download_outlined,
-              color: XpPalette.iconAccent,
+            ListTile(
+              key: const ValueKey('site-import-route-local'),
+              leading: Icon(Icons.folder_open, color: XpPalette.iconAccent),
+              title: const Text('导入本地文件', style: TextStyle(fontSize: 15)),
+              subtitle: const Text(
+                '从手机里选 .py/.json/.html 文件，可多选批量导入',
+                style: TextStyle(fontSize: 12),
+              ),
+              onTap: () => Navigator.pop(dialogContext, 'local'),
             ),
-            title: const Text('添加远程配置', style: TextStyle(fontSize: 15)),
-            subtitle: const Text(
-              '填 TVBox 配置或猫源 js 地址，也能选本地文件',
-              style: TextStyle(fontSize: 12),
+            ListTile(
+              key: const ValueKey('site-import-route-pyfolder'),
+              leading: Icon(
+                Icons.folder_copy_outlined,
+                color: XpPalette.iconAccent,
+              ),
+              title: const Text('绑定文件夹批量导入', style: TextStyle(fontSize: 15)),
+              subtitle: const Text(
+                '扫描绑定文件夹里的 .py 批量注册站点，同名替换（默认 $kDefaultPyFolderPath）',
+                style: TextStyle(fontSize: 12),
+              ),
+              onTap: () => Navigator.pop(dialogContext, 'pyfolder'),
             ),
-            onTap: () => Navigator.pop(dialogContext, 'remote'),
-          ),
-        ],
+            if (includeHikerRoute)
+              ListTile(
+                key: const ValueKey('site-import-route-hiker'),
+                leading: Icon(
+                  Icons.waves_outlined,
+                  color: XpPalette.iconAccent,
+                ),
+                title: const Text('导入海阔规则', style: TextStyle(fontSize: 15)),
+                subtitle: const Text(
+                  '海阔小程序规则：选文件、粘贴口令或填链接，导入后进站点列表「扩展区」',
+                  style: TextStyle(fontSize: 12),
+                ),
+                onTap: () => Navigator.pop(dialogContext, 'hiker'),
+              ),
+            ListTile(
+              key: const ValueKey('site-import-route-remote'),
+              leading: Icon(
+                Icons.cloud_download_outlined,
+                color: XpPalette.iconAccent,
+              ),
+              title: const Text('添加远程配置', style: TextStyle(fontSize: 15)),
+              subtitle: const Text(
+                '填 TVBox 配置或猫源 js 地址，也能选本地文件',
+                style: TextStyle(fontSize: 12),
+              ),
+              onTap: () => Navigator.pop(dialogContext, 'remote'),
+            ),
+          ],
+        ),
       ),
       actions: [
         TextButton(
@@ -130,12 +150,129 @@ Future<SiteImportFlowResult> runSiteImportFlow(
   if (route == null || !context.mounted) {
     return const SiteImportFlowResult([]);
   }
+  if (route == 'code') {
+    return runSiteShareCodeImportFlow(
+      context,
+      haikuoStoreOverride: haikuoStoreOverride,
+    );
+  }
   if (route == 'local') return _importLocalFilesFlow(context);
   if (route == 'pyfolder') return _importPyFolderFlow(context);
   if (route == 'hiker') {
     return _importHikerFlow(context, storeOverride: haikuoStoreOverride);
   }
   return _importRemoteConfigFlow(context);
+}
+
+/// 一次粘贴导入的结果汇总（站点短码/长口令与海阔口令共用一条链）。
+class _PastedCodeOutcome {
+  final importedIds = <String>[];
+  final failures = <String>[];
+  final replacedNames = <String>[];
+  final batchSummaries = <String>[];
+  var importedCount = 0;
+}
+
+/// 把粘贴文本导进仓库：成段多条走批量（逐条同名替换、一条失败
+/// 不挡其余），单条走整段导入。站点云6短码取回后判站点载荷落
+/// 导入区、海阔口令落扩展区，分流在 [importHaikuoCandidates] 里。
+Future<_PastedCodeOutcome> _importPastedCode(
+  HaikuoStore store,
+  String text,
+) async {
+  final outcome = _PastedCodeOutcome();
+  final candidates = HaikuoClipboardScan.extract(text);
+  if (candidates.isNotEmpty) {
+    final report = await importHaikuoCandidates(
+      store,
+      candidates,
+      origin: '口令',
+    );
+    outcome.importedCount += report.importedTotal;
+    for (final program in report.importedPrograms) {
+      outcome.importedIds.add(hikerSiteIdOf(program));
+    }
+    outcome.importedIds.addAll(report.importedSiteIds);
+    outcome.replacedNames.addAll(report.replacedNames);
+    outcome.batchSummaries.add(report.summaryText);
+  } else {
+    final result = await store.importText(text, origin: '口令');
+    outcome.importedCount += result.total;
+    for (final program in [...result.added, ...result.updated]) {
+      outcome.importedIds.add(hikerSiteIdOf(program));
+    }
+    outcome.replacedNames.addAll(result.replacedNames);
+    outcome.failures.addAll(result.notes);
+  }
+  return outcome;
+}
+
+/// 粘贴短码导入（2026-12-15 用户令「有分享没有导入口」）：站点
+/// 长按分享出云6短码，接收方要有明摆着的导入口——切站弹窗
+/// 「导入站点」一级菜单与站源管理页都挂这个入口。剪贴板里已经
+/// 有短码/口令时自动预填，点导入即可；空粘贴明说不静默。
+Future<SiteImportFlowResult> runSiteShareCodeImportFlow(
+  BuildContext context, {
+  HaikuoStore? haikuoStoreOverride,
+}) async {
+  final store = haikuoStoreOverride ?? haikuoStore;
+  var prefill = '';
+  try {
+    final data = await Clipboard.getData(
+      Clipboard.kTextPlain,
+    ).timeout(const Duration(seconds: 2));
+    final clip = data?.text?.trim() ?? '';
+    if (clip.isNotEmpty && HaikuoClipboardScan.extract(clip).isNotEmpty) {
+      prefill = clip;
+    }
+  } catch (_) {
+    // 剪贴板读不到就手粘，不挡导入。
+  }
+  if (!context.mounted) return const SiteImportFlowResult([]);
+  final text = await _promptHikerText(
+    context,
+    title: '粘贴短码导入',
+    hint: '把朋友分享的云6短码粘贴到这里（连同「站点：站名」那行一起），长口令、海阔口令也能导',
+    actionLabel: '导入',
+    initialText: prefill,
+  );
+  if (text == null || !context.mounted) {
+    return const SiteImportFlowResult([]);
+  }
+  if (text.trim().isEmpty) {
+    await _showImportMessageDialog(context, '没导成', '先把短码粘贴进来再点导入');
+    return const SiteImportFlowResult([]);
+  }
+  _PastedCodeOutcome outcome;
+  try {
+    outcome = await _importPastedCode(store, text);
+  } on HaikuoFormatException catch (e) {
+    outcome = _PastedCodeOutcome()..failures.add(e.message);
+  } catch (_) {
+    outcome = _PastedCodeOutcome()..failures.add('导入失败，请确认短码复制完整再试');
+  }
+  if (!context.mounted) return SiteImportFlowResult(outcome.importedIds);
+  if (outcome.importedCount > 0) {
+    await _showImportMessageDialog(
+      context,
+      '导入完成',
+      '已导入 ${outcome.importedCount} 个站，在站点列表里'
+          '${outcome.replacedNames.isEmpty || outcome.batchSummaries.isNotEmpty ? '' : '\n已替换同名规则 ${outcome.replacedNames.join('、')}'}'
+          '${outcome.batchSummaries.isEmpty ? '' : '\n${outcome.batchSummaries.join('\n')}'}'
+          '${outcome.failures.isEmpty ? '' : '\n另有 ${outcome.failures.length} 条没导成：${outcome.failures.first}'}',
+    );
+  } else if (outcome.batchSummaries.isNotEmpty) {
+    await _showImportMessageDialog(
+      context,
+      '没导成',
+      outcome.batchSummaries.join('\n'),
+    );
+  } else if (outcome.failures.isNotEmpty) {
+    await _showImportMessageDialog(context, '没导成', outcome.failures.first);
+  } else {
+    await _showImportMessageDialog(context, '没导成', '没认出短码或口令，请确认复制完整再试');
+  }
+  return SiteImportFlowResult(outcome.importedIds);
 }
 
 /// 海阔规则支路：子选（选文件 / 粘贴口令 / 填链接）→ 海阔仓库
@@ -317,20 +454,16 @@ Future<SiteImportFlowResult> _importHikerFlow(
         final text = await _promptHikerText(
           context,
           title: '粘贴口令',
-          hint: '把 ￥ 口令、rule:// 或规则 JSON 粘贴到这里',
+          hint: '把云6短码、￥ 口令、rule:// 或规则 JSON 粘贴到这里',
           actionLabel: '导入',
         );
         if (text != null && text.trim().isNotEmpty) {
-          // 粘贴里有多条口令（成段格式）时走批量：逐条同名替换、
-          // 一条失败不挡其余、完事中文汇总；单条仍走老路整段导入。
-          final candidates = HaikuoClipboardScan.extract(text);
-          if (candidates.isNotEmpty) {
-            collectBatch(
-              await importHaikuoCandidates(store, candidates, origin: '口令'),
-            );
-          } else {
-            collect(await store.importText(text, origin: '口令'));
-          }
+          final outcome = await _importPastedCode(store, text);
+          importedCount += outcome.importedCount;
+          importedIds.addAll(outcome.importedIds);
+          replacedNames.addAll(outcome.replacedNames);
+          batchSummaries.addAll(outcome.batchSummaries);
+          failures.addAll(outcome.failures);
         }
       case 'url':
         final url = await _promptHikerText(
@@ -372,24 +505,66 @@ Future<String?> _promptHikerText(
   required String title,
   required String hint,
   required String actionLabel,
-}) async {
-  final controller = TextEditingController();
-  final result = await showDialog<String>(
+  String initialText = '',
+}) {
+  return showDialog<String>(
     context: context,
-    builder: (dialogContext) => XpAlertDialog(
+    builder: (_) => _HikerTextPromptDialog(
+      title: title,
+      hint: hint,
+      actionLabel: actionLabel,
+      initialText: initialText,
+    ),
+  );
+}
+
+/// 输入框弹窗本体：controller 归 State 管、随弹窗真正销毁才
+/// dispose。旧写法 showDialog 一返回就 dispose，退场动画还在
+/// build TextField 时撞「used after being disposed」。
+class _HikerTextPromptDialog extends StatefulWidget {
+  const _HikerTextPromptDialog({
+    required this.title,
+    required this.hint,
+    required this.actionLabel,
+    required this.initialText,
+  });
+
+  final String title;
+  final String hint;
+  final String actionLabel;
+  final String initialText;
+
+  @override
+  State<_HikerTextPromptDialog> createState() => _HikerTextPromptDialogState();
+}
+
+class _HikerTextPromptDialogState extends State<_HikerTextPromptDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.initialText,
+  );
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return XpAlertDialog(
       key: const ValueKey('hiker-import-text-dialog'),
       title: Text(
-        title,
+        widget.title,
         style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
       ),
       content: TextField(
         key: const ValueKey('hiker-import-text-field'),
-        controller: controller,
+        controller: _controller,
         maxLines: 5,
         minLines: 1,
         style: const TextStyle(fontSize: 14),
         decoration: InputDecoration(
-          hintText: hint,
+          hintText: widget.hint,
           hintStyle: const TextStyle(fontSize: 13),
           border: const OutlineInputBorder(),
         ),
@@ -397,19 +572,17 @@ Future<String?> _promptHikerText(
       actions: [
         TextButton(
           key: const ValueKey('hiker-import-text-cancel'),
-          onPressed: () => Navigator.pop(dialogContext),
+          onPressed: () => Navigator.pop(context),
           child: const Text('取消'),
         ),
         TextButton(
           key: const ValueKey('hiker-import-text-ok'),
-          onPressed: () => Navigator.pop(dialogContext, controller.text),
-          child: Text(actionLabel),
+          onPressed: () => Navigator.pop(context, _controller.text),
+          child: Text(widget.actionLabel),
         ),
       ],
-    ),
-  );
-  controller.dispose();
-  return result;
+    );
+  }
 }
 
 /// 进度文案节流（12.95 导入加速）：901 个文件逐个刷进度框会把
