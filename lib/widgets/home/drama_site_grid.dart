@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 
 import '../../hiker/haikuo_site_client.dart';
@@ -9,6 +10,9 @@ import '../../services/content_filter.dart';
 import '../../services/drama_site_content.dart';
 import '../../services/drama_site_play.dart';
 import '../../services/drama_sites.dart';
+import '../../services/local_media_proxy.dart';
+import '../../services/poster_cache.dart';
+import '../../services/shell_proxy_url.dart';
 import '../../services/m3u_export.dart';
 import '../../services/mixed_layout.dart';
 import '../../services/m3u_export_db.dart';
@@ -908,7 +912,11 @@ class _MixedBannerCard extends StatelessWidget {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              _MixedCover(cover: item.cover, title: item.title),
+              _MixedCover(
+                cover: item.cover,
+                headers: item.picHeaders,
+                title: item.title,
+              ),
               const DecoratedBox(
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
@@ -988,6 +996,7 @@ class _MixedRowCard extends StatelessWidget {
                   borderRadius: BorderRadius.circular(8),
                   child: _MixedCover(
                     cover: item.cover,
+                    headers: item.picHeaders,
                     title: item.title,
                     decodeWidth: 74,
                   ),
@@ -1058,6 +1067,7 @@ class _MixedTextRow extends StatelessWidget {
                   height: 34,
                   child: _MixedCover(
                     cover: item.cover,
+                    headers: item.picHeaders,
                     title: item.title,
                     decodeWidth: 34,
                   ),
@@ -1093,9 +1103,15 @@ class _MixedTextRow extends StatelessWidget {
 /// 混排段的封面:有地址就加载,没有/加载失败退成名字首字占位
 /// （照演员库头像口径）,卡片形状不塌、不留空白块。
 class _MixedCover extends StatelessWidget {
-  const _MixedCover({required this.cover, this.title = '', this.decodeWidth});
+  const _MixedCover({
+    required this.cover,
+    this.headers = const {},
+    this.title = '',
+    this.decodeWidth,
+  });
 
   final String cover;
+  final Map<String, String> headers;
   final String title;
 
   /// 显示宽（dp）：按格宽解码，旧实现裸 Image.network 全尺寸
@@ -1123,15 +1139,29 @@ class _MixedCover extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (cover.isEmpty) return _placeholder();
+    // 与网格卡同口径换地址+带头：裸 Image.network 取 proxy://、
+    // http 明文、防盗链封面必失败（混排段整段没封面）。
+    final resolved = cover.isEmpty
+        ? (url: '', headers: null)
+        : resolveCoverUrl(
+            cover,
+            proxyBase: LocalMediaProxy.instance.baseUrl,
+            extraHeaders: headers,
+          );
+    if (resolved.url.isEmpty) return _placeholder();
     final width = decodeWidth;
-    return Image.network(
-      cover,
+    return CachedNetworkImage(
+      cacheManager: PosterCache.instance,
+      imageUrl: resolved.url,
+      httpHeaders: resolved.headers,
       fit: BoxFit.cover,
-      cacheWidth: width == null
+      memCacheWidth: width == null
           ? 720
           : (width * MediaQuery.devicePixelRatioOf(context)).ceil(),
-      errorBuilder: (context, error, stack) => _placeholder(),
+      fadeInDuration: Duration.zero,
+      fadeOutDuration: Duration.zero,
+      placeholder: (_, _) => _placeholder(),
+      errorWidget: (context, error, stack) => _placeholder(),
     );
   }
 }

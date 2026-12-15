@@ -517,6 +517,39 @@ class LegadoContentClient
     ..._headers,
   };
 
+  /// 封面请求头：抓页/取流都带书源头，封面旧口径裸取，防盗链
+  /// 图床（听书源尤其多）直接 403 整卡没封面。与取流同口径：
+  /// 书源头 + Referer 指回站点。
+  Map<String, String> get _coverHeaders => {
+    ..._defaultHeaders,
+    if (source.url.trim().isNotEmpty) 'Referer': source.url.trim(),
+  };
+
+  /// 封面地址归一：Legado 规则结果常带 `,{"headers":{…}}` 尾巴
+  /// （地址后拼请求头 JSON），裸当 URL 请求必失败——拆进头表；
+  /// 相对地址按页面补全。回 (地址, 头表)。
+  ({String url, Map<String, String> headers}) _coverOf(
+    String pageUrl,
+    String raw,
+  ) {
+    var text = raw.trim();
+    final headers = {..._coverHeaders};
+    final cut = text.indexOf(',{');
+    if (cut > 0) {
+      try {
+        final suffix = jsonDecode(text.substring(cut + 1));
+        if (suffix is Map && suffix['headers'] is Map) {
+          for (final entry in (suffix['headers'] as Map).entries) {
+            headers['${entry.key}'] = '${entry.value}';
+          }
+          text = text.substring(0, cut).trim();
+        }
+      } catch (_) {}
+    }
+    if (text.startsWith('//')) text = 'https:$text';
+    return (url: _resolve(pageUrl, text), headers: headers);
+  }
+
   Future<String> _fetch(String url, {String? postBody}) async {
     final uri = Uri.parse(url);
     final response = postBody == null
@@ -754,11 +787,13 @@ class LegadoContentClient
         node,
         url,
       );
+      final pic = _coverOf(url, cover);
       items.add(
         DramaSiteItem(
           id: _resolve(url, bookUrl),
           title: name,
-          cover: _resolve(url, cover),
+          cover: pic.url,
+          picHeaders: pic.headers,
           remark: author,
         ),
       );
@@ -825,11 +860,13 @@ class LegadoContentClient
         node,
         url,
       );
+      final pic = _coverOf(url, cover);
       items.add(
         DramaSiteItem(
           id: _resolve(url, bookUrl),
           title: name,
-          cover: _resolve(url, cover),
+          cover: pic.url,
+          picHeaders: pic.headers,
           remark: author,
         ),
       );
@@ -864,10 +901,11 @@ class LegadoContentClient
         r'''<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']''',
         caseSensitive: false,
       ).firstMatch(bookBody);
-      if (coverMatch != null) cover = _resolve(seriesId, coverMatch.group(1)!);
-    } else {
-      cover = _resolve(seriesId, cover);
+      if (coverMatch != null) cover = coverMatch.group(1)!;
     }
+    // 不在这里先 _resolve：规则结果可能带 ,{"headers":…} 尾巴，
+    // Uri.resolve 会把花括号编码掉，尾巴就拆不出来了；归一统一
+    // 在 return 前的 _coverOf 做。
     var tocUrl = await _evalField(
       source.ruleBookInfo['tocUrl'] ?? '',
       bookDoc,
@@ -918,10 +956,12 @@ class LegadoContentClient
     if (episodes.isEmpty) {
       throw StateError('该书目录为空或目录规则不匹配');
     }
+    final pic = _coverOf(seriesId, cover);
     return DramaSiteDetail(
       id: seriesId,
       title: title,
-      cover: cover,
+      cover: pic.url,
+      picHeaders: pic.headers,
       episodes: episodes,
     );
   }

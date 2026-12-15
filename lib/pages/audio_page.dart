@@ -71,6 +71,9 @@ class AudioPage extends StatefulWidget {
   final String bookId;
   final String title;
   final String cover;
+
+  /// 封面要带的请求头（防盗链图床，外部听书源）。
+  final Map<String, String> coverHeaders;
   final List<Chapter> chapters;
   final int startIndex;
 
@@ -147,6 +150,7 @@ class AudioPage extends StatefulWidget {
     this.autoplay = true,
     this.resumeSession = true,
     this.cover = '',
+    this.coverHeaders = const {},
     this.historyStore,
     this.playerFactory,
     this.sourceLoader,
@@ -296,7 +300,10 @@ class _AudioPageState extends State<AudioPage> {
       return;
     }
     unawaited(() async {
-      final dominant = await fetchCoverDominant(cover);
+      final dominant = await fetchCoverDominant(
+        cover,
+        headers: session._coverHeaders,
+      );
       if (!mounted || cover != _themeSource) return;
       setState(() {
         _theme = dominant == null
@@ -779,6 +786,7 @@ class _AudioPageState extends State<AudioPage> {
                         children: [
                           AudioBookCard(
                             cover: c._cover,
+                            coverHeaders: c._coverHeaders,
                             bookTitle: c._title,
                             chapterTitle: chapter.title,
                             onSwitch: _showVoices,

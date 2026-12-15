@@ -149,6 +149,33 @@ class InstalledPlugin {
   }
 }
 
+/// 插件回包封面提取：别名键按序取第一个非空，协议相对补 https。
+/// 与 dramaCoverOf 同口径（此处不引 drama_site_content 免环）。
+String _pluginCoverUrl(Map<String, dynamic> j) {
+  for (final key in const [
+    'coverUrl',
+    'cover',
+    'cover_url',
+    'pic',
+    'pic_url',
+    'thumb_url',
+    'thumb',
+    'poster',
+    'image',
+    'image_url',
+    'img',
+  ]) {
+    final value = j[key];
+    var text = value is Map
+        ? '${value['url'] ?? value['src'] ?? ''}'.trim()
+        : '${value ?? ''}'.trim();
+    if (text.isEmpty || text == 'null') continue;
+    if (text.startsWith('//')) text = 'https:$text';
+    return text;
+  }
+  return '';
+}
+
 class PluginDiscoverItem {
   const PluginDiscoverItem({
     required this.pluginId,
@@ -194,7 +221,9 @@ class PluginDiscoverItem {
         intro: (j['intro'] ?? '').toString(),
         latestChapter: (j['latestChapter'] ?? '').toString(),
         status: (j['status'] ?? 'unknown').toString(),
-        coverUrl: (j['coverUrl'] ?? '').toString(),
+        // 封面别名键全认（插件回 cover/pic/thumb_url 时旧口径
+        // 只认 coverUrl，整卡没封面）；协议相对补 https。
+        coverUrl: _pluginCoverUrl(j),
         tags: (j['tags'] is List)
             ? (j['tags'] as List)
                   .map((e) => e.toString())

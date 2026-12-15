@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
@@ -10,6 +11,9 @@ import '../services/audio_floating_routes.dart';
 import '../services/audio_preferences.dart';
 import '../services/episode_source_cache.dart';
 import '../services/library_store.dart';
+import '../services/local_media_proxy.dart';
+import '../services/poster_cache.dart';
+import '../services/shell_proxy_url.dart';
 import '../services/media_history_store.dart';
 import '../services/native_player.dart';
 import '../services/player_preferences.dart';
@@ -452,11 +456,27 @@ class _ListenModePageState extends State<ListenModePage>
                     child: SizedBox(
                       width: 220,
                       height: 308,
-                      child: Image.network(
-                        ApiClient.instance.absoluteUrl(widget.coverUrl),
-                        key: const ValueKey('listen-cover'),
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, _, _) => const SizedBox.expand(),
+                      child: Builder(
+                        builder: (context) {
+                          final resolved = resolveCoverUrl(
+                            ApiClient.instance.absoluteUrl(widget.coverUrl),
+                            proxyBase: LocalMediaProxy.instance.baseUrl,
+                          );
+                          if (resolved.url.isEmpty) {
+                            return const SizedBox.expand();
+                          }
+                          return CachedNetworkImage(
+                            cacheManager: PosterCache.instance,
+                            imageUrl: resolved.url,
+                            httpHeaders: resolved.headers,
+                            key: const ValueKey('listen-cover'),
+                            fit: BoxFit.cover,
+                            fadeInDuration: Duration.zero,
+                            fadeOutDuration: Duration.zero,
+                            placeholder: (_, _) => const SizedBox.expand(),
+                            errorWidget: (_, _, _) => const SizedBox.expand(),
+                          );
+                        },
                       ),
                     ),
                   ),

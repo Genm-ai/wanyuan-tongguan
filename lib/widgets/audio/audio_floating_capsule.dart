@@ -291,6 +291,7 @@ extension _AudioCapsule on _AudioPlaybackScopeState {
             monochrome: monochrome,
             title: session._title,
             cover: session._cover,
+            coverHeaders: session._coverHeaders,
             progress: session._position,
             readProgress: () {
               final duration = session._duration.inMilliseconds;

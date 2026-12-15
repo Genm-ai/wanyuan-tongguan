@@ -5,7 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../../services/audio_page_theme.dart';
+import '../../services/local_media_proxy.dart';
 import '../../services/poster_cache.dart';
+import '../../services/shell_proxy_url.dart';
 import '../home/home_design.dart';
 
 double audioCoverEdge(BuildContext context) {
@@ -143,6 +145,7 @@ class AudioCoverFooter extends StatelessWidget {
 
 class AudioFlipCover extends StatefulWidget {
   final String cover;
+  final Map<String, String> coverHeaders;
   final String chapterTitle;
   final String subtitle;
   final Widget? back;
@@ -152,6 +155,7 @@ class AudioFlipCover extends StatefulWidget {
   const AudioFlipCover({
     super.key,
     required this.cover,
+    this.coverHeaders = const {},
     required this.chapterTitle,
     this.subtitle = '',
     this.back,
@@ -188,7 +192,7 @@ class _AudioFlipCoverState extends State<AudioFlipCover> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          AudioCoverImage(url: widget.cover),
+          AudioCoverImage(url: widget.cover, headers: widget.coverHeaders),
           Positioned(
             left: 0,
             right: 0,
@@ -244,7 +248,6 @@ class _AudioFlipCoverState extends State<AudioFlipCover> {
   }
 }
 
-
 class _IntroSide extends StatelessWidget {
   final VoidCallback onBack;
   final Widget child;
@@ -290,7 +293,6 @@ class _IntroSide extends StatelessWidget {
   }
 }
 
-
 class AudioCoverSwitchButton extends StatelessWidget {
   final VoidCallback? onTap;
 
@@ -311,26 +313,35 @@ class AudioCoverSwitchButton extends StatelessWidget {
           color: Colors.black.withValues(alpha: 0.28),
           shape: BoxShape.circle,
         ),
-        child: const Icon(
-          LucideIcons.repeat,
-          size: 13,
-          color: Colors.white,
-        ),
+        child: const Icon(LucideIcons.repeat, size: 13, color: Colors.white),
       ),
     );
   }
 }
 
-
 class AudioCoverImage extends StatelessWidget {
   final String url;
+  final Map<String, String> headers;
 
-  const AudioCoverImage({super.key, required this.url});
+  const AudioCoverImage({
+    super.key,
+    required this.url,
+    this.headers = const {},
+  });
 
   @override
   Widget build(BuildContext context) {
     final theme = AudioPageThemeScope.of(context);
-    if (url.isEmpty) {
+    // 与网格卡同口径换地址：外部听书源封面常是 proxy://、http
+    // 明文、@Referer 后缀或防盗链图床，裸取必失败（听书没封面）。
+    final resolved = url.isEmpty
+        ? (url: '', headers: null)
+        : resolveCoverUrl(
+            url,
+            proxyBase: LocalMediaProxy.instance.baseUrl,
+            extraHeaders: headers,
+          );
+    if (resolved.url.isEmpty) {
       return ColoredBox(
         color: theme.card,
         child: Icon(LucideIcons.book_open, color: theme.muted, size: 36),
@@ -338,7 +349,8 @@ class AudioCoverImage extends StatelessWidget {
     }
     return CachedNetworkImage(
       cacheManager: PosterCache.instance,
-      imageUrl: url,
+      imageUrl: resolved.url,
+      httpHeaders: resolved.headers,
       fit: BoxFit.cover,
       memCacheWidth: 640,
       fadeInDuration: Duration.zero,

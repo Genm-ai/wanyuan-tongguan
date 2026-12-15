@@ -342,9 +342,30 @@ class MediaItem {
             'thumb_url',
             'cover',
             'cover_url',
+            'coverUrl',
             'poster',
+            'pic',
+            'pic_url',
+            'image',
+            'image_url',
+            'img',
+            'album_cover',
+            'audio_cover',
           ]) ??
-          _firstString(bd, ['thumb_url', 'cover', 'cover_url', 'poster']) ??
+          _firstString(bd, [
+            'thumb_url',
+            'cover',
+            'cover_url',
+            'coverUrl',
+            'poster',
+            'pic',
+            'pic_url',
+            'image',
+            'image_url',
+            'img',
+            'album_cover',
+            'audio_cover',
+          ]) ??
           '',
       author:
           _firstString(item, ['author', 'author_name']) ??
@@ -1172,7 +1193,11 @@ const _searchMediaContentKeys = <String>[
   'thumb_url',
   'cover',
   'cover_url',
+  'coverUrl',
   'poster',
+  'pic',
+  'pic_url',
+  'image',
   'author',
   'author_name',
 ];
@@ -1587,6 +1612,9 @@ extension MediaItemJson on MediaItem {
     if (recTags.isNotEmpty) 'recTags': [for (final t in recTags) t.toJson()],
     if (episodeListText.isNotEmpty) 'episodeListText': episodeListText,
     if (aiGenerated) 'aiGenerated': true,
+    // 封面头随条目落盘：不存则书架/历史/流缓存恢复后防盗链封面
+    // 又 403（听书源大面积没封面的一环）。
+    if (coverHeaders.isNotEmpty) 'coverHeaders': coverHeaders,
     // The promotional badge must survive a round-trip; the keys reuse
     // [MediaTag.fromRaw]'s payload shape so both paths stay lossless.
     if (tag != null)
@@ -1637,6 +1665,12 @@ extension MediaItemJson on MediaItem {
       ],
       episodeListText: field('episodeListText'),
       aiGenerated: map['aiGenerated'] == true,
+      coverHeaders: map['coverHeaders'] is Map
+          ? {
+              for (final entry in (map['coverHeaders'] as Map).entries)
+                '${entry.key}': '${entry.value}',
+            }
+          : const {},
     );
   }
 }

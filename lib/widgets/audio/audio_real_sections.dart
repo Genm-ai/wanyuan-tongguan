@@ -21,6 +21,7 @@ class AudioRealBookRow extends StatelessWidget {
 
   /// 封面 URL；空串时渲染占位图标。
   final String cover;
+  final Map<String, String> coverHeaders;
 
   /// 当前集标题，16sp w600。
   final String chapterTitle;
@@ -35,6 +36,7 @@ class AudioRealBookRow extends StatelessWidget {
   const AudioRealBookRow({
     super.key,
     this.cover = '',
+    this.coverHeaders = const {},
     required this.chapterTitle,
     this.bookTitle = '',
     this.onSwap,
@@ -57,7 +59,7 @@ class AudioRealBookRow extends StatelessWidget {
                 key: const Key('audio_real_book_cover'),
                 width: coverWidth,
                 height: coverHeight,
-                child: AudioCoverImage(url: cover),
+                child: AudioCoverImage(url: cover, headers: coverHeaders),
               ),
             ),
             const SizedBox(width: 12),

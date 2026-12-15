@@ -8,8 +8,10 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../../models/audio_extra.dart';
 import '../../services/audio_page_theme.dart';
+import '../../services/local_media_proxy.dart';
 import '../../services/playback_format.dart';
 import '../../services/poster_cache.dart';
+import '../../services/shell_proxy_url.dart';
 import '../home/home_design.dart';
 import 'audio_subtitle_scroller.dart';
 import 'audio_tone_chip.dart';
@@ -173,6 +175,7 @@ class _HeaderIconButton extends StatelessWidget {
 /// single-sided card.
 class AudioBookCard extends StatefulWidget {
   final String cover;
+  final Map<String, String> coverHeaders;
   final String bookTitle;
   final String chapterTitle;
   final VoidCallback? onSwitch;
@@ -191,6 +194,7 @@ class AudioBookCard extends StatefulWidget {
   const AudioBookCard({
     super.key,
     this.cover = '',
+    this.coverHeaders = const {},
     required this.bookTitle,
     required this.chapterTitle,
     this.onSwitch,
@@ -270,6 +274,7 @@ class _AudioBookCardState extends State<AudioBookCard> {
             children: [
               _CoverImage(
                 url: widget.cover,
+                headers: widget.coverHeaders,
                 placeholder: palette.soft,
                 iconColor: palette.muted,
               ),
@@ -516,6 +521,7 @@ class _IntroSide extends StatelessWidget {
 
 class _CoverImage extends StatelessWidget {
   final String url;
+  final Map<String, String> headers;
 
   /// 占位底色与图标色由调用方给：旧卡片用 HomePalette，简介卡用取色主题。
   final Color placeholder;
@@ -523,13 +529,23 @@ class _CoverImage extends StatelessWidget {
 
   const _CoverImage({
     required this.url,
+    this.headers = const {},
     required this.placeholder,
     required this.iconColor,
   });
 
   @override
   Widget build(BuildContext context) {
-    if (url.isEmpty) {
+    // 与网格卡同口径换地址（proxy://、http 明文、@Referer 后缀、
+    // 防盗链头），裸取外部听书源封面必失败。
+    final resolved = url.isEmpty
+        ? (url: '', headers: null)
+        : resolveCoverUrl(
+            url,
+            proxyBase: LocalMediaProxy.instance.baseUrl,
+            extraHeaders: headers,
+          );
+    if (resolved.url.isEmpty) {
       return Container(
         color: placeholder,
         alignment: Alignment.center,
@@ -538,7 +554,8 @@ class _CoverImage extends StatelessWidget {
     }
     return CachedNetworkImage(
       cacheManager: PosterCache.instance,
-      imageUrl: url,
+      imageUrl: resolved.url,
+      httpHeaders: resolved.headers,
       fit: BoxFit.cover,
       // The big cover renders at ~293 logical px; decode at 2× instead of the
       // original resolution (typically 600-1000px wide).
@@ -651,12 +668,24 @@ class AudioRelatedRow extends StatelessWidget {
                                 color: theme.muted,
                               ),
                             )
-                          : Image.network(
-                              work.cover,
+                          : CachedNetworkImage(
+                              cacheManager: PosterCache.instance,
+                              imageUrl: resolveCoverUrl(
+                                work.cover,
+                                proxyBase: LocalMediaProxy.instance.baseUrl,
+                              ).url,
+                              httpHeaders: resolveCoverUrl(
+                                work.cover,
+                                proxyBase: LocalMediaProxy.instance.baseUrl,
+                              ).headers,
                               fit: BoxFit.cover,
                               // 44x58 logical thumbnail; decode at 2×.
-                              cacheWidth: 96,
-                              errorBuilder: (context, _, _) => ColoredBox(
+                              memCacheWidth: 96,
+                              fadeInDuration: Duration.zero,
+                              fadeOutDuration: Duration.zero,
+                              placeholder: (_, _) =>
+                                  ColoredBox(color: theme.card),
+                              errorWidget: (context, _, _) => ColoredBox(
                                 color: theme.card,
                                 child: Icon(
                                   LucideIcons.book,
@@ -1623,11 +1652,23 @@ class _AudioIntroCardState extends State<AudioIntroCard> {
                                   color: theme.muted,
                                 ),
                               )
-                            : Image.network(
-                                related.cover,
+                            : CachedNetworkImage(
+                                cacheManager: PosterCache.instance,
+                                imageUrl: resolveCoverUrl(
+                                  related.cover,
+                                  proxyBase: LocalMediaProxy.instance.baseUrl,
+                                ).url,
+                                httpHeaders: resolveCoverUrl(
+                                  related.cover,
+                                  proxyBase: LocalMediaProxy.instance.baseUrl,
+                                ).headers,
                                 fit: BoxFit.cover,
-                                cacheWidth: 64,
-                                errorBuilder: (context, _, _) => ColoredBox(
+                                memCacheWidth: 64,
+                                fadeInDuration: Duration.zero,
+                                fadeOutDuration: Duration.zero,
+                                placeholder: (_, _) =>
+                                    ColoredBox(color: theme.card),
+                                errorWidget: (context, _, _) => ColoredBox(
                                   color: theme.card,
                                   child: Icon(
                                     LucideIcons.book,

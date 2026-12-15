@@ -306,6 +306,9 @@ MediaItem adultRecommendItem(DramaSiteItem item, SourceEntry entry) =>
       id: item.id,
       title: item.title,
       cover: item.cover,
+      // 封面头别丢：防盗链图床没 Referer 直接 403（听书源大面积
+      // 没封面的一环），网格卡靠 coverHeaders 带头取图。
+      coverHeaders: item.picHeaders,
       author: '',
       badge: '',
       ep: item.remark,
@@ -330,6 +333,9 @@ MediaItem coreReadingRecommendItem(
       id: item.id,
       title: item.title,
       cover: item.cover,
+      // 封面头别丢：防盗链图床没 Referer 直接 403（听书源大面积
+      // 没封面的一环），网格卡靠 coverHeaders 带头取图。
+      coverHeaders: item.picHeaders,
       author: '',
       badge: '',
       ep: item.remark,

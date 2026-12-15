@@ -24,6 +24,7 @@ import 'hgtv_content.dart';
 import 'hongguo_route_sync.dart';
 import 'huangju_content.dart';
 import 'original_site_content.dart';
+import 'shell_proxy_url.dart';
 import 'yeguo_content.dart';
 
 class DramaSiteItem {
@@ -106,6 +107,11 @@ class DramaSiteDetail {
   final String id;
   final String title;
   final String cover;
+
+  /// 封面要带的请求头（与 [DramaSiteItem.picHeaders] 同口径）：
+  /// 列表封面为空时详情页靠详情封面回填，头丢了防盗链图床照样
+  /// 403，等于没回填。
+  final Map<String, String> picHeaders;
   final String synopsis;
 
   /// 详情页原字段扩展：通用列之外的站原字段（演员、年份、地区、
@@ -130,12 +136,91 @@ class DramaSiteDetail {
     required this.id,
     required this.title,
     required this.cover,
+    this.picHeaders = const {},
     this.synopsis = '',
     this.extra = const {},
     this.stills = const [],
     required this.episodes,
     this.works = const [],
   });
+}
+
+/// 各来源封面字段的统一提取（2026-12-16 用户报听书获取不到封面）：
+/// 同一张封面在不同来源叫法全不一样——py/TVBox `vod_pic`、Hope
+/// `cover`、WASM `coverUrl`、核心阅读 `cover`，还有一批站只给
+/// `pic`/`thumb_url`/`poster`/`image`。旧映射各认一两个键，认不到
+/// 就整卡没封面（听书源尤其多：搜索/目录常只给 `pic` 或相对地址）。
+/// 这里一处认全：别名键按序取第一个非空，海阔 `@Referer=` 后缀拆
+/// 进头表，协议相对补 https，相对地址按 [baseUrl]（站点域名）补全，
+/// `proxy://` 本地代理形态原样保留交给显示层换地址。封面头表认
+/// `pic_headers`/`coverHeaders` 等专用键与裸 `referer` 字段。
+({String url, Map<String, String> headers}) dramaCoverOf(
+  Map<String, dynamic> row, {
+  String baseUrl = '',
+}) {
+  const keys = [
+    'vod_pic',
+    'cover',
+    'coverUrl',
+    'cover_url',
+    'pic',
+    'pic_url',
+    'picUrl',
+    'thumb_url',
+    'thumb',
+    'poster',
+    'image',
+    'image_url',
+    'img',
+    'album_cover',
+    'audio_cover',
+  ];
+  var raw = '';
+  for (final key in keys) {
+    final value = row[key];
+    if (value is Map) {
+      raw = '${value['url'] ?? value['src'] ?? ''}'.trim();
+    } else if (value != null) {
+      raw = '$value'.trim();
+    }
+    if (raw.isNotEmpty && raw != 'null') break;
+    raw = '';
+  }
+  final headers = <String, String>{};
+  for (final key in const [
+    'pic_headers',
+    'picHeaders',
+    'cover_headers',
+    'coverHeaders',
+  ]) {
+    final value = row[key];
+    if (value is Map) {
+      for (final entry in value.entries) {
+        final text = '${entry.value}'.trim();
+        if (text.isNotEmpty) headers['${entry.key}'] = text;
+      }
+    }
+  }
+  final referer = '${row['referer'] ?? row['referer_url'] ?? ''}'.trim();
+  if (referer.isNotEmpty) headers.putIfAbsent('Referer', () => referer);
+  if (raw.isEmpty) return (url: '', headers: headers);
+  final split = splitHikerPicSuffix(raw);
+  headers.addAll(split.headers);
+  var url = split.url.trim();
+  if (url.startsWith('//')) url = 'https:$url';
+  final isAbsolute =
+      url.startsWith('http://') ||
+      url.startsWith('https://') ||
+      url.startsWith('proxy://');
+  if (!isAbsolute && baseUrl.trim().isNotEmpty) {
+    try {
+      url = Uri.parse(baseUrl.trim()).resolve(url).toString();
+    } catch (_) {
+      // 基准地址本身坏了就不猜，相对地址原样回（显示层占位）。
+    }
+  }
+  if (url.startsWith('data:')) url = '';
+  return (url: url, headers: headers);
 }
 
 /// 详情剧照解析（核心 / TVBox 两路共用）：列表原样取；字符串按
@@ -732,9 +817,9 @@ class HgtvMirrorContentClient implements DramaSiteContentClient {
 
     Future<DramaSiteDetail?> fullFuture() async {
       try {
-        return await HgtvContentClient(_client)
-            .detail(seriesId)
-            .timeout(const Duration(seconds: 45));
+        return await HgtvContentClient(
+          _client,
+        ).detail(seriesId).timeout(const Duration(seconds: 45));
       } catch (_) {
         return null;
       }
@@ -1430,9 +1515,9 @@ class HongguoContentClient implements DramaSiteContentClient {
 
     Future<DramaSiteDetail?> fullFuture() async {
       try {
-        return await HgtvContentClient(_client)
-            .detail(seriesId)
-            .timeout(const Duration(seconds: 45));
+        return await HgtvContentClient(
+          _client,
+        ).detail(seriesId).timeout(const Duration(seconds: 45));
       } catch (_) {
         return null;
       }
@@ -3553,10 +3638,7 @@ class MaccmsContentClient implements DramaSiteContentClient {
       final items = parseCatalog(await _effectiveWebFetch!(url), baseUrl);
       return DramaSiteCatalogPage(items: items, hasMore: items.isNotEmpty);
     }
-    final response = await _client.get(
-      Uri.parse(url),
-      headers: _headers,
-    );
+    final response = await _client.get(Uri.parse(url), headers: _headers);
     if (response.statusCode != 200) {
       throw StateError('目录 HTTP ${response.statusCode}');
     }
@@ -3579,10 +3661,7 @@ class MaccmsContentClient implements DramaSiteContentClient {
       } else {
         http.Response response;
         try {
-          response = await _client.get(
-            Uri.parse(url),
-            headers: _headers,
-          );
+          response = await _client.get(Uri.parse(url), headers: _headers);
         } catch (e) {
           // 单个候选地址网络中断（如连接被服务端掐断）不能断掉整个详情查找，
           // 记下错误继续试下一个候选地址。
@@ -3677,10 +3756,7 @@ class MaccmsContentClient implements DramaSiteContentClient {
     if (_useWebFetch) {
       return parseCatalog(await _effectiveWebFetch!(url), baseUrl);
     }
-    final response = await _client.get(
-      Uri.parse(url),
-      headers: _headers,
-    );
+    final response = await _client.get(Uri.parse(url), headers: _headers);
     if (response.statusCode != 200) {
       throw StateError('搜索 HTTP ${response.statusCode}');
     }
@@ -4474,12 +4550,17 @@ class CoreDramaContentClient implements DramaSiteContentClient {
     if (rows is! List) throw StateError('核心目录格式错误');
     return [
       for (final entry in rows)
-        DramaSiteItem(
-          id: _stringOf(_asMap(entry)['id']),
-          title: _stringOf(_asMap(entry)['title']),
-          cover: _stringOf(_asMap(entry)['cover']),
-          remark: _stringOf(_asMap(entry)['remark']),
-        ),
+        () {
+          final row = _asMap(entry);
+          final cover = dramaCoverOf(row);
+          return DramaSiteItem(
+            id: _stringOf(row['id']),
+            title: _stringOf(row['title']),
+            cover: cover.url,
+            picHeaders: cover.headers,
+            remark: _stringOf(row['remark']),
+          );
+        }(),
     ];
   }
 
@@ -4569,10 +4650,12 @@ class CoreDramaContentClient implements DramaSiteContentClient {
         _asMap(payload['extra'])['stills'] ?? payload['stills'],
       );
       extra.remove('stills');
+      final cover = dramaCoverOf(payload);
       return DramaSiteDetail(
         id: _stringOf(payload['id']),
         title: _stringOf(payload['title']),
-        cover: _stringOf(payload['cover']),
+        cover: cover.url,
+        picHeaders: cover.headers,
         synopsis: _stringOf(payload['synopsis']),
         extra: extra,
         stills: stills,
@@ -4644,12 +4727,17 @@ class CoreReadingContentClient implements DramaSiteContentClient {
     if (rows is! List) throw StateError('核心阅读目录格式错误');
     return [
       for (final entry in rows)
-        DramaSiteItem(
-          id: _stringOf(_asMap(entry)['id']),
-          title: _stringOf(_asMap(entry)['title']),
-          cover: _stringOf(_asMap(entry)['cover']),
-          remark: _stringOf(_asMap(entry)['remark']),
-        ),
+        () {
+          final row = _asMap(entry);
+          final cover = dramaCoverOf(row);
+          return DramaSiteItem(
+            id: _stringOf(row['id']),
+            title: _stringOf(row['title']),
+            cover: cover.url,
+            picHeaders: cover.headers,
+            remark: _stringOf(row['remark']),
+          );
+        }(),
     ];
   }
 
@@ -4693,10 +4781,12 @@ class CoreReadingContentClient implements DramaSiteContentClient {
     for (final entry in _asMap(payload['extra']).entries) {
       extra[entry.key.toString()] = _stringOf(entry.value);
     }
+    final cover = dramaCoverOf(payload);
     return DramaSiteDetail(
       id: _stringOf(payload['id']),
       title: _stringOf(payload['title']),
-      cover: _stringOf(payload['cover']),
+      cover: cover.url,
+      picHeaders: cover.headers,
       synopsis: _stringOf(payload['synopsis']),
       extra: extra,
       episodes: [

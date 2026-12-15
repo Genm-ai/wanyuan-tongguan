@@ -1,10 +1,14 @@
 import 'dart:async';
 
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 
 import '../models/media_item.dart';
 import '../services/drama_site_content.dart';
 import '../services/engine_reading_store.dart';
+import '../services/local_media_proxy.dart';
+import '../services/poster_cache.dart';
+import '../services/shell_proxy_url.dart';
 import '../services/shelf_store.dart';
 import '../widgets/xp/xp_dialog.dart';
 
@@ -26,10 +30,12 @@ class EngineReadingDetailPage extends StatefulWidget {
     required this.seriesId,
     required this.title,
     required this.cover,
+    this.coverHeaders = const {},
     this.synopsis = '',
     this.initialEpisodes = const [],
     this.loadEpisodes,
     this.loadSynopsis,
+    this.loadCover,
     this.onPlay,
     this.onSwitchSource,
   });
@@ -41,12 +47,20 @@ class EngineReadingDetailPage extends StatefulWidget {
   final String seriesId;
   final String title;
   final String cover;
+
+  /// 列表封面要带的请求头（防盗链图床）。
+  final Map<String, String> coverHeaders;
   final String synopsis;
   final List<DramaSiteEpisode> initialEpisodes;
   final Future<List<DramaSiteEpisode>> Function()? loadEpisodes;
 
   /// 简介加载器：进来时可能还没拉过详情，页面自己补一次。
   final Future<String> Function()? loadSynopsis;
+
+  /// 封面加载器：列表/搜索没给封面时从详情回填（与简介共用同一份
+  /// 缓存详情，不多请求）。回 (地址, 头表)，取不到回空地址。
+  final Future<({String url, Map<String, String> headers})> Function()?
+  loadCover;
 
   /// 点章 / 点底部主按钮：把整份目录和起始位置交回调用方开阅读。
   final Future<void> Function(List<Chapter> chapters, int startIndex)? onPlay;
@@ -76,11 +90,18 @@ class _EngineReadingDetailPageState extends State<EngineReadingDetailPage> {
   String _synopsis = '';
   int _lastIndex = 0;
 
+  /// 当前封面（进来时的列表封面，空时详情回填后更新）。
+  late String _cover;
+  late Map<String, String> _coverHeaders;
+
   @override
   void initState() {
     super.initState();
     _synopsis = widget.synopsis;
+    _cover = widget.cover;
+    _coverHeaders = widget.coverHeaders;
     unawaited(_loadSynopsis());
+    unawaited(_loadCover());
     _seedFromInitial();
     unawaited(_loadCatalog());
     unawaited(_loadProgress());
@@ -117,6 +138,22 @@ class _EngineReadingDetailPageState extends State<EngineReadingDetailPage> {
       setState(() => _synopsis = text);
     } catch (_) {
       // 简介取不到就不显示，不影响目录和阅读。
+    }
+  }
+
+  Future<void> _loadCover() async {
+    final loader = widget.loadCover;
+    if (loader == null) return;
+    if (_cover.isNotEmpty && _coverHeaders.isNotEmpty) return;
+    try {
+      final pic = await loader();
+      if (!mounted || pic.url.isEmpty) return;
+      setState(() {
+        if (_cover.isEmpty) _cover = pic.url;
+        if (_coverHeaders.isEmpty) _coverHeaders = pic.headers;
+      });
+    } catch (_) {
+      // 封面回填失败就留占位，不影响目录和阅读。
     }
   }
 
@@ -176,7 +213,8 @@ class _EngineReadingDetailPageState extends State<EngineReadingDetailPage> {
           id: 'engine:${widget.siteId}:${widget.seriesId}',
           kind: widget.kind,
           title: widget.title,
-          cover: widget.cover,
+          cover: _cover,
+          coverHeaders: _coverHeaders,
           author: '',
           badge: '',
           ep: '',
@@ -305,41 +343,44 @@ class _EngineReadingDetailPageState extends State<EngineReadingDetailPage> {
     );
   }
 
+  Widget _coverImage() {
+    Widget placeholder() => Container(
+      color: const Color(0xFFE8E8EF),
+      child: Icon(
+        _isManga ? Icons.photo_library_rounded : Icons.menu_book_rounded,
+        color: _dim,
+        size: 28,
+      ),
+    );
+    if (_cover.isEmpty) return placeholder();
+    // 与网格卡同口径换地址：proxy://、http 明文、@Referer 后缀
+    // 裸给 Image.network 必失败。
+    final resolved = resolveCoverUrl(
+      _cover,
+      proxyBase: LocalMediaProxy.instance.baseUrl,
+      extraHeaders: _coverHeaders,
+    );
+    if (resolved.url.isEmpty) return placeholder();
+    return CachedNetworkImage(
+      cacheManager: PosterCache.instance,
+      imageUrl: resolved.url,
+      httpHeaders: resolved.headers,
+      fit: BoxFit.cover,
+      memCacheWidth: 300,
+      fadeInDuration: Duration.zero,
+      fadeOutDuration: Duration.zero,
+      placeholder: (_, _) => placeholder(),
+      errorWidget: (_, _, _) => placeholder(),
+    );
+  }
+
   Widget _header() {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         ClipRRect(
           borderRadius: BorderRadius.circular(8),
-          child: SizedBox(
-            width: 96,
-            height: 128,
-            child: widget.cover.isEmpty
-                ? Container(
-                    color: const Color(0xFFE8E8EF),
-                    child: Icon(
-                      _isManga
-                          ? Icons.photo_library_rounded
-                          : Icons.menu_book_rounded,
-                      color: _dim,
-                      size: 28,
-                    ),
-                  )
-                : Image.network(
-                    widget.cover,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, _, _) => Container(
-                      color: const Color(0xFFE8E8EF),
-                      child: Icon(
-                        _isManga
-                            ? Icons.photo_library_rounded
-                            : Icons.menu_book_rounded,
-                        color: _dim,
-                        size: 28,
-                      ),
-                    ),
-                  ),
-          ),
+          child: SizedBox(width: 96, height: 128, child: _coverImage()),
         ),
         const SizedBox(width: 14),
         Expanded(
@@ -369,10 +410,7 @@ class _EngineReadingDetailPageState extends State<EngineReadingDetailPage> {
               Wrap(
                 spacing: 6,
                 runSpacing: 6,
-                children: [
-                  _tag(_isManga ? '漫画' : '小说'),
-                  _tag('连载中'),
-                ],
+                children: [_tag(_isManga ? '漫画' : '小说'), _tag('连载中')],
               ),
             ],
           ),
@@ -388,10 +426,7 @@ class _EngineReadingDetailPageState extends State<EngineReadingDetailPage> {
         color: _accent.withValues(alpha: 0.10),
         borderRadius: BorderRadius.circular(4),
       ),
-      child: Text(
-        text,
-        style: TextStyle(color: _accent, fontSize: 11),
-      ),
+      child: Text(text, style: TextStyle(color: _accent, fontSize: 11)),
     );
   }
 
@@ -426,7 +461,11 @@ class _EngineReadingDetailPageState extends State<EngineReadingDetailPage> {
             text,
             maxLines: _synopsisOpen ? null : 3,
             overflow: _synopsisOpen ? null : TextOverflow.ellipsis,
-            style: const TextStyle(color: Color(0xFF4A4A55), fontSize: 13, height: 1.6),
+            style: const TextStyle(
+              color: Color(0xFF4A4A55),
+              fontSize: 13,
+              height: 1.6,
+            ),
           ),
         ),
         const SizedBox(height: 4),
@@ -471,7 +510,10 @@ class _EngineReadingDetailPageState extends State<EngineReadingDetailPage> {
               child: SizedBox(
                 width: 22,
                 height: 22,
-                child: CircularProgressIndicator(strokeWidth: 2, color: _accent),
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: _accent,
+                ),
               ),
             ),
           )
@@ -492,9 +534,7 @@ class _EngineReadingDetailPageState extends State<EngineReadingDetailPage> {
   List<Widget> _visibleRows() {
     final start = _lastIndex.clamp(0, _chapters.length - 1);
     final end = (start + 3).clamp(0, _chapters.length);
-    return [
-      for (var index = start; index < end; index++) _chapterRow(index),
-    ];
+    return [for (var index = start; index < end; index++) _chapterRow(index)];
   }
 
   Widget _chapterRow(int index) {
@@ -523,10 +563,7 @@ class _EngineReadingDetailPageState extends State<EngineReadingDetailPage> {
               ),
             ),
             if (current)
-              Text(
-                '读到这里',
-                style: TextStyle(color: _accent, fontSize: 11),
-              ),
+              Text('读到这里', style: TextStyle(color: _accent, fontSize: 11)),
           ],
         ),
       ),
@@ -560,8 +597,9 @@ class _EngineReadingDetailPageState extends State<EngineReadingDetailPage> {
           SizedBox(
             height: 46,
             child: FilledButton(
-              onPressed:
-                  _chapters.isEmpty ? null : () => unawaited(_play(_lastIndex)),
+              onPressed: _chapters.isEmpty
+                  ? null
+                  : () => unawaited(_play(_lastIndex)),
               style: FilledButton.styleFrom(
                 backgroundColor: _accent,
                 foregroundColor: Colors.white,

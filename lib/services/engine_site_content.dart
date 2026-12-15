@@ -12,7 +12,6 @@ import 'js_catvod_runtime.dart';
 import 'js_spider_package.dart';
 import 'js_xptv_runtime.dart';
 import 'py_bridge.dart';
-import 'shell_proxy_url.dart';
 import 'web_sniff.dart';
 
 String _text(Object? value) => '${value ?? ''}'.trim();
@@ -56,7 +55,9 @@ List<DramaSiteItem> parseTvboxItems(Map<String, dynamic> json) {
   for (final row in _rows(json['list'])) {
     final id = _text(row['vod_id']);
     if (id.isEmpty) continue;
-    final pic = splitHikerPicSuffix(_text(row['vod_pic']));
+    // 封面别名键全认（听书蜘蛛常只给 pic/thumb_url，旧口径只认
+    // vod_pic 整卡没封面）；后缀头拆分在 dramaCoverOf 内。
+    final pic = dramaCoverOf(row);
     final rawKind = _text(row['kind']).isNotEmpty
         ? _text(row['kind'])
         : _text(row['vod_tag']);
@@ -175,7 +176,7 @@ DramaSiteDetail parseTvboxDetail(Map<String, dynamic> json) {
   final row = rows.first;
   final vodId = _text(row['vod_id']);
   final title = _text(row['vod_name']);
-  final cover = _text(row['vod_pic']);
+  final pic = dramaCoverOf(row);
   final flags = _text(row['vod_play_from']).split('\$\$\$');
   final groups = _text(row['vod_play_url']).split('\$\$\$');
   final episodes = <DramaSiteEpisode>[];
@@ -220,7 +221,8 @@ DramaSiteDetail parseTvboxDetail(Map<String, dynamic> json) {
   return DramaSiteDetail(
     id: vodId,
     title: title,
-    cover: cover,
+    cover: pic.url,
+    picHeaders: pic.headers,
     synopsis: _text(row['vod_content']),
     extra: normalizeTvboxDetailExtra(extra),
     stills: parseDetailStills(
@@ -725,15 +727,21 @@ class JsSiteContentClient extends DramaSiteContentClient
     return {
       'list': [
         for (final row in rows)
-          {
-            ...row,
-            'vod_id': _xptvEncode({
-              'vod_id': _text(row['vod_id']),
-              'vod_name': _text(row['vod_name']),
-              'vod_pic': _text(row['vod_pic']),
-              'ext': row['ext'],
-            }),
-          },
+          () {
+            // 别名键封面也带上（只带 vod_pic 时 pic/thumb_url
+            // 形态的卡进详情就没封面）；头表随编码走详情回填。
+            final pic = dramaCoverOf(row);
+            return {
+              ...row,
+              'vod_id': _xptvEncode({
+                'vod_id': _text(row['vod_id']),
+                'vod_name': _text(row['vod_name']),
+                'vod_pic': pic.url,
+                if (pic.headers.isNotEmpty) 'pic_headers': pic.headers,
+                'ext': row['ext'],
+              }),
+            };
+          }(),
       ],
     };
   }
@@ -840,12 +848,14 @@ class JsSiteContentClient extends DramaSiteContentClient
       if (groups.isEmpty) {
         throw StateError('XPTV 蜘蛛详情没有线路（getTracks 回空）');
       }
+      final pic = dramaCoverOf(card);
       return parseTvboxDetail({
         'list': [
           {
             'vod_id': seriesId,
             'vod_name': _text(card['vod_name']),
-            'vod_pic': _text(card['vod_pic']),
+            'vod_pic': pic.url,
+            if (pic.headers.isNotEmpty) 'pic_headers': pic.headers,
             'vod_play_from': flags.join('\$\$\$'),
             'vod_play_url': groups.join('\$\$\$'),
           },

@@ -6,7 +6,9 @@ import 'package:flutter/material.dart';
 
 import 'app_theme.dart';
 import 'cover_palette.dart';
+import 'local_media_proxy.dart';
 import 'poster_cache.dart';
+import 'shell_proxy_url.dart';
 
 /// 听书页的整页配色，由当前书籍封面推出来。
 ///
@@ -243,21 +245,41 @@ Future<Uint8List?> _decodeCoverRgba(Uint8List bytes) async {
 }
 
 /// 取封面主色：优先读 [PosterCache]，网络失败时返回 null。
-Future<Color?> fetchCoverDominant(String url) async {
-  final bytes = await _coverBytes(url);
+Future<Color?> fetchCoverDominant(
+  String url, {
+  Map<String, String> headers = const {},
+}) async {
+  final bytes = await _coverBytes(url, headers: headers);
   return bytes == null ? null : coverDominantColor(bytes);
 }
 
 /// 取封面 Palette 色相（0..360）：优先读 [PosterCache]，失败时返回 null。
-Future<double?> fetchCoverPaletteHue(String url) async {
-  final bytes = await _coverBytes(url);
+Future<double?> fetchCoverPaletteHue(
+  String url, {
+  Map<String, String> headers = const {},
+}) async {
+  final bytes = await _coverBytes(url, headers: headers);
   return bytes == null ? null : coverPaletteHue(bytes);
 }
 
-Future<Uint8List?> _coverBytes(String url) async {
+Future<Uint8List?> _coverBytes(
+  String url, {
+  Map<String, String> headers = const {},
+}) async {
   if (url.isEmpty) return null;
+  // 与封面组件同口径换地址+带头：不换则 proxy://、http 明文、
+  // 防盗链封面取色永远失败，且缓存键与组件对不上。
+  final resolved = resolveCoverUrl(
+    url,
+    proxyBase: LocalMediaProxy.instance.baseUrl,
+    extraHeaders: headers,
+  );
+  if (resolved.url.isEmpty) return null;
   try {
-    final file = await PosterCache.instance.getSingleFile(url);
+    final file = await PosterCache.instance.getSingleFile(
+      resolved.url,
+      headers: resolved.headers,
+    );
     if (!await file.exists()) return null;
     return await file.readAsBytes();
   } catch (_) {

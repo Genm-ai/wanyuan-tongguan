@@ -651,6 +651,7 @@ Future<void> openDramaSitePlayback(
   required String seriesId,
   required String title,
   required String cover,
+  Map<String, String> coverHeaders = const {},
   List<Chapter>? episodes,
   int startIndex = 0,
   SeriesDetail? initialDetail,
@@ -672,6 +673,7 @@ Future<void> openDramaSitePlayback(
     seriesId: seriesId,
     title: title,
     cover: cover,
+    coverHeaders: coverHeaders,
     episodes: episodes,
     startIndex: startIndex,
     initialDetail: initialDetail,
@@ -689,6 +691,7 @@ Future<void> _openDramaSitePlayback(
   required String seriesId,
   required String title,
   required String cover,
+  Map<String, String> coverHeaders = const {},
   List<Chapter>? episodes,
   int startIndex = 0,
   SeriesDetail? initialDetail,
@@ -825,6 +828,19 @@ Future<void> _openDramaSitePlayback(
   final safeIndex = startIndex.clamp(0, resolvedEpisodes.length - 1);
   final chapters = resolvedEpisodes;
 
+  // 封面回填：进来时没封面（搜索/书架老条目）而详情已经为目录
+  // 拉过时，用详情封面+头，不再整页占位；没拉过详情不为封面
+  // 单独等一次上游（详情页进来那条路已回填）。
+  var effectiveCover = cover;
+  var effectiveCoverHeaders = coverHeaders;
+  final detailForCover = cachedDetail;
+  if (detailForCover != null) {
+    if (effectiveCover.isEmpty) effectiveCover = detailForCover.cover;
+    if (effectiveCoverHeaders.isEmpty) {
+      effectiveCoverHeaders = detailForCover.picHeaders;
+    }
+  }
+
   Future<DramaPlaySource> resolveSource(Chapter chapter) async {
     final episode = DramaSiteEpisode(
       videoId: chapter.itemId,
@@ -877,7 +893,8 @@ Future<void> _openDramaSitePlayback(
     final item = MediaItem(
       id: 'engine:$siteId:$seriesId',
       title: title,
-      cover: cover,
+      cover: effectiveCover,
+      coverHeaders: effectiveCoverHeaders,
       author: '',
       badge: siteId.startsWith('localdb:') ? '本地库' : '',
       ep: '',
@@ -1053,7 +1070,7 @@ Future<void> _openDramaSitePlayback(
           builder: (_) => ReaderPage(
             bookId: engineBookId,
             title: title,
-            cover: cover,
+            cover: effectiveCover,
             chapters: chapters,
             startIndex: readerStart,
             localOnly: true,
@@ -1065,7 +1082,8 @@ Future<void> _openDramaSitePlayback(
             shelfItem: MediaItem(
               id: engineBookId,
               title: title,
-              cover: cover,
+              cover: effectiveCover,
+              coverHeaders: effectiveCoverHeaders,
               author: '',
               badge: '',
               ep: '',
@@ -1118,7 +1136,7 @@ Future<void> _openDramaSitePlayback(
           builder: (_) => ComicReaderPage(
             bookId: comicBookId,
             title: title,
-            cover: cover,
+            cover: effectiveCover,
             chapters: chapters,
             startIndex: safeIndex,
             onSwitchSource: (index) => showEngineSourceSwitch(
@@ -1140,7 +1158,8 @@ Future<void> _openDramaSitePlayback(
             shelfItem: MediaItem(
               id: comicBookId,
               title: title,
-              cover: cover,
+              cover: effectiveCover,
+              coverHeaders: effectiveCoverHeaders,
               author: '',
               badge: siteId.startsWith('localdb:') ? '本地库' : '',
               ep: '',
@@ -1173,7 +1192,8 @@ Future<void> _openDramaSitePlayback(
         siteId: siteId,
         seriesId: seriesId,
         title: title,
-        cover: cover,
+        cover: effectiveCover,
+        coverHeaders: effectiveCoverHeaders,
         chapters: chapters,
         resolveSource: (chapter) =>
             engineAudioSourceOf(client, siteId, seriesId, chapter),
@@ -1203,7 +1223,7 @@ Future<void> _openDramaSitePlayback(
             // 历史自动入架才不会把影视作品扫进短剧区。
             kind: shelfKind('video'),
             title: title,
-            cover: cover,
+            cover: effectiveCover,
             eps: chapters,
             startIndex: resumeIndex,
             // 起播点直接进内核（prepare 前应用）：不先播一下再 seek。
@@ -1492,6 +1512,19 @@ Future<void> _openDramaSiteItem(
     Future<List<DramaSiteEpisode>> readEpisodes() async =>
         (await loadSiteDetail()).episodes;
     Future<String> readSynopsis() async => (await loadSiteDetail()).synopsis;
+    // 封面回填与目录/简介共用同一份缓存详情，不多请求；回填到
+    // 的封面记进 latestCover，开播/阅读时用它而不是列表空封面。
+    var latestCover = item.cover;
+    var latestCoverHeaders = item.picHeaders;
+    Future<({String url, Map<String, String> headers})> readCover() async {
+      final detail = await loadSiteDetail();
+      if (latestCover.isEmpty) latestCover = detail.cover;
+      if (latestCoverHeaders.isEmpty) {
+        latestCoverHeaders = detail.picHeaders;
+      }
+      return (url: detail.cover, headers: detail.picHeaders);
+    }
+
     if (readingKind == 'audio') {
       await Navigator.push(
         context,
@@ -1502,8 +1535,10 @@ Future<void> _openDramaSiteItem(
             seriesId: item.id,
             title: item.title,
             cover: item.cover,
+            coverHeaders: item.picHeaders,
             loadEpisodes: readEpisodes,
             loadSynopsis: readSynopsis,
+            loadCover: readCover,
             resolveSource: (chapter) =>
                 engineAudioSourceOf(client, siteId, item.id, chapter),
             onSwitchSource: () => showEngineSourceSwitch(
@@ -1532,14 +1567,17 @@ Future<void> _openDramaSiteItem(
           seriesId: item.id,
           title: item.title,
           cover: item.cover,
+          coverHeaders: item.picHeaders,
           loadEpisodes: readEpisodes,
           loadSynopsis: readSynopsis,
+          loadCover: readCover,
           onPlay: (chapters, index) => openDramaSitePlayback(
             context,
             siteId: siteId,
             seriesId: item.id,
             title: item.title,
-            cover: item.cover,
+            cover: latestCover,
+            coverHeaders: latestCoverHeaders,
             episodes: chapters,
             startIndex: index,
             preferKind: readingKind == 'comic'

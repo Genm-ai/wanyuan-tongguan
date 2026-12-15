@@ -66,10 +66,12 @@ class PluginContentClient extends DramaSiteContentClient
 
   DramaSiteItem _itemOf(Map<String, dynamic> raw) {
     final item = PluginDiscoverItem.fromJson(raw, pluginId: plugin.id);
+    final pic = dramaCoverOf(raw);
     return DramaSiteItem(
       id: item.namespacedBookId,
       title: item.title,
-      cover: item.coverUrl,
+      cover: pic.url.isNotEmpty ? pic.url : item.coverUrl,
+      picHeaders: pic.headers,
       remark: [
         if (item.author.isNotEmpty) item.author,
         if (item.latestChapter.isNotEmpty) item.latestChapter,
@@ -191,10 +193,12 @@ class PluginContentClient extends DramaSiteContentClient
       throw StateError('该插件书籍目录为空');
     }
     final tags = (detail['tags'] as List?) ?? const [];
+    final pic = dramaCoverOf(detail);
     return DramaSiteDetail(
       id: _bookKey(bookId),
       title: (detail['title'] ?? '').toString(),
-      cover: (detail['coverUrl'] ?? '').toString(),
+      cover: pic.url,
+      picHeaders: pic.headers,
       synopsis: (detail['intro'] ?? '').toString(),
       extra: {
         if ((detail['author'] ?? '').toString().isNotEmpty)

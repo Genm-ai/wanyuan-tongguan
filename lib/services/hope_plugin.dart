@@ -487,13 +487,16 @@ class HopeContentClient extends DramaSiteContentClient {
 
   DramaSiteItem _item(Map<String, dynamic> map) {
     final sourceId = _str(map['sourceId'] ?? map['id']);
-    final cover = _str(map['cover'] ?? map['coverUrl'] ?? map['pic']);
+    // 封面别名键/协议相对/相对地址全认（旧口径只认 http 开头，
+    // `//图床/…` 与相对路径整张丢弃，听书/小说插件大面积没封面）。
+    final pic = dramaCoverOf(map, baseUrl: _bundle?.manifest.baseUrl ?? '');
     final episodeCount = map['episodeCount'] ?? map['totalEpisode'];
     final remark = _str(map['remark'] ?? map['channelName']);
     return DramaSiteItem(
       id: sourceId,
       title: _str(map['title'] ?? map['name']),
-      cover: cover.startsWith('http') ? cover : '',
+      cover: pic.url,
+      picHeaders: pic.headers,
       remark: episodeCount is num && episodeCount > 1
           ? [if (remark.isNotEmpty) remark, '共${episodeCount.toInt()}集'].join(' · ')
           : remark,
@@ -600,7 +603,7 @@ class HopeContentClient extends DramaSiteContentClient {
         ),
       );
     }
-    final cover = _str(drama['cover'] ?? drama['coverUrl'] ?? drama['pic']);
+    final pic = dramaCoverOf(drama, baseUrl: _bundle?.manifest.baseUrl ?? '');
     final tags = [
       for (final tag in _list(drama['tags']))
         if (_str(tag).isNotEmpty) _str(tag),
@@ -608,7 +611,8 @@ class HopeContentClient extends DramaSiteContentClient {
     return DramaSiteDetail(
       id: seriesId,
       title: _str(drama['title'] ?? drama['name']),
-      cover: cover.startsWith('http') ? cover : '',
+      cover: pic.url,
+      picHeaders: pic.headers,
       synopsis: _str(drama['intro'] ?? drama['desc'] ?? drama['description']),
       extra: {
         if (_str(drama['categoryName']).isNotEmpty)

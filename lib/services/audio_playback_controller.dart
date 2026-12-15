@@ -36,6 +36,7 @@ class _AudioPlaybackController extends ChangeNotifier
   late String _bookId;
   late String _title;
   late String _cover;
+  Map<String, String> _coverHeaders = const {};
   late List<Chapter> _chapters;
   late int _index;
   late final AudioHistory _history;
@@ -229,6 +230,7 @@ class _AudioPlaybackController extends ChangeNotifier
     _bookId = request.bookId;
     _title = request.title;
     _cover = request.cover;
+    _coverHeaders = request.coverHeaders;
     _chapters = request.chapters;
     _index = _chapters.isEmpty
         ? 0

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 
 import '../models/audio_extra.dart';
@@ -10,6 +11,9 @@ import '../services/audio_history.dart';
 import '../services/drama_playback.dart';
 import '../services/drama_site_content.dart';
 import '../services/library_store.dart';
+import '../services/local_media_proxy.dart';
+import '../services/poster_cache.dart';
+import '../services/shell_proxy_url.dart';
 import '../services/shelf_store.dart';
 import '../widgets/xp/xp_dialog.dart';
 import 'audio_page.dart';
@@ -24,9 +28,8 @@ import 'audio_page.dart';
 ///
 /// 约定：bookId 统一 `engine:<siteId>:<seriesId>`，与引擎书架、历史
 /// 同一套身份，收藏和续听位置都对得上。
-typedef EngineAudioSourceResolver = Future<DramaPlaySource> Function(
-  Chapter chapter,
-);
+typedef EngineAudioSourceResolver =
+    Future<DramaPlaySource> Function(Chapter chapter);
 
 /// 内置听书源的书架身份。
 String engineAudioBookId(String siteId, String seriesId) =>
@@ -39,6 +42,7 @@ Future<void> openEngineAudioPlayback(
   required String seriesId,
   required String title,
   required String cover,
+  Map<String, String> coverHeaders = const {},
   required List<Chapter> chapters,
   required EngineAudioSourceResolver resolveSource,
   int startIndex = 0,
@@ -52,6 +56,7 @@ Future<void> openEngineAudioPlayback(
         bookId: engineAudioBookId(siteId, seriesId),
         title: title,
         cover: cover,
+        coverHeaders: coverHeaders,
         chapters: chapters,
         startIndex: index,
         autoplay: autoplay,
@@ -99,10 +104,12 @@ class EngineAudioDetailPage extends StatefulWidget {
     required this.seriesId,
     required this.title,
     required this.cover,
+    this.coverHeaders = const {},
     this.synopsis = '',
     this.initialEpisodes = const [],
     this.loadEpisodes,
     this.loadSynopsis,
+    this.loadCover,
     this.resolveSource,
     this.onSwitchSource,
   });
@@ -112,6 +119,9 @@ class EngineAudioDetailPage extends StatefulWidget {
   final String seriesId;
   final String title;
   final String cover;
+
+  /// 列表封面要带的请求头（防盗链图床）。
+  final Map<String, String> coverHeaders;
   final String synopsis;
 
   /// 进来时已知的目录（书城列表页可能已经拿到一部分）。
@@ -122,6 +132,11 @@ class EngineAudioDetailPage extends StatefulWidget {
 
   /// 简介加载器：进来时可能还没拉过详情，页面自己补一次。
   final Future<String> Function()? loadSynopsis;
+
+  /// 封面加载器：列表/搜索没给封面时从详情回填（与简介共用同一份
+  /// 缓存详情，不多请求）。回 (地址, 头表)，取不到回空地址。
+  final Future<({String url, Map<String, String> headers})> Function()?
+  loadCover;
 
   /// 取流：把一集解析成可播地址。为 null 时点集给一句提示。
   final EngineAudioSourceResolver? resolveSource;
@@ -147,6 +162,10 @@ class _EngineAudioDetailPageState extends State<EngineAudioDetailPage> {
   String _synopsis = '';
   int _resumeIndex = 0;
 
+  /// 当前封面（进来时的列表封面，空时详情回填后更新）。
+  late String _cover;
+  late Map<String, String> _coverHeaders;
+
   /// 已读到的听书历史条目：目录后到时靠它重算续听集号。
   Map<String, dynamic>? _resumeEntry;
 
@@ -156,7 +175,10 @@ class _EngineAudioDetailPageState extends State<EngineAudioDetailPage> {
   void initState() {
     super.initState();
     _synopsis = widget.synopsis;
+    _cover = widget.cover;
+    _coverHeaders = widget.coverHeaders;
     unawaited(_loadSynopsis());
+    unawaited(_loadCover());
     _seedFromInitial();
     unawaited(_loadCatalog());
     unawaited(_loadResume());
@@ -210,6 +232,22 @@ class _EngineAudioDetailPageState extends State<EngineAudioDetailPage> {
     }
   }
 
+  Future<void> _loadCover() async {
+    final loader = widget.loadCover;
+    if (loader == null) return;
+    if (_cover.isNotEmpty && _coverHeaders.isNotEmpty) return;
+    try {
+      final pic = await loader();
+      if (!mounted || pic.url.isEmpty) return;
+      setState(() {
+        if (_cover.isEmpty) _cover = pic.url;
+        if (_coverHeaders.isEmpty) _coverHeaders = pic.headers;
+      });
+    } catch (_) {
+      // 封面回填失败就留占位，不影响目录和播放。
+    }
+  }
+
   Future<void> _loadCatalog() async {
     final loader = widget.loadEpisodes;
     if (loader == null) {
@@ -257,7 +295,8 @@ class _EngineAudioDetailPageState extends State<EngineAudioDetailPage> {
       siteId: widget.siteId,
       seriesId: widget.seriesId,
       title: widget.title,
-      cover: widget.cover,
+      cover: _cover,
+      coverHeaders: _coverHeaders,
       chapters: _chapters,
       resolveSource: resolve,
       startIndex: index,
@@ -398,7 +437,8 @@ class _EngineAudioDetailPageState extends State<EngineAudioDetailPage> {
           id: _bookId,
           kind: 'audio',
           title: widget.title,
-          cover: widget.cover,
+          cover: _cover,
+          coverHeaders: _coverHeaders,
           author: '',
           badge: '',
           ep: '',
@@ -418,25 +458,7 @@ class _EngineAudioDetailPageState extends State<EngineAudioDetailPage> {
       children: [
         ClipRRect(
           borderRadius: BorderRadius.circular(10),
-          child: SizedBox(
-            width: 104,
-            height: 138,
-            child: widget.cover.isEmpty
-                ? Container(
-                    color: _card,
-                    child: const Icon(Icons.headphones_rounded,
-                        color: _dim, size: 30),
-                  )
-                : Image.network(
-                    widget.cover,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, _, _) => Container(
-                      color: _card,
-                      child: const Icon(Icons.headphones_rounded,
-                          color: _dim, size: 30),
-                    ),
-                  ),
-          ),
+          child: SizedBox(width: 104, height: 138, child: _coverImage()),
         ),
         const SizedBox(width: 14),
         Expanded(
@@ -475,6 +497,33 @@ class _EngineAudioDetailPageState extends State<EngineAudioDetailPage> {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _coverImage() {
+    Widget placeholder() => Container(
+      color: _card,
+      child: const Icon(Icons.headphones_rounded, color: _dim, size: 30),
+    );
+    if (_cover.isEmpty) return placeholder();
+    // 与网格卡同口径换地址：proxy://、http 明文、@Referer 后缀
+    // 裸给 Image.network 必失败（听书详情没封面的一环）。
+    final resolved = resolveCoverUrl(
+      _cover,
+      proxyBase: LocalMediaProxy.instance.baseUrl,
+      extraHeaders: _coverHeaders,
+    );
+    if (resolved.url.isEmpty) return placeholder();
+    return CachedNetworkImage(
+      cacheManager: PosterCache.instance,
+      imageUrl: resolved.url,
+      httpHeaders: resolved.headers,
+      fit: BoxFit.cover,
+      memCacheWidth: 320,
+      fadeInDuration: Duration.zero,
+      fadeOutDuration: Duration.zero,
+      placeholder: (_, _) => placeholder(),
+      errorWidget: (_, _, _) => placeholder(),
     );
   }
 
@@ -570,8 +619,10 @@ class _EngineAudioDetailPageState extends State<EngineAudioDetailPage> {
               child: SizedBox(
                 width: 22,
                 height: 22,
-                child:
-                    CircularProgressIndicator(strokeWidth: 2, color: _accent),
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: _accent,
+                ),
               ),
             ),
           )
@@ -592,16 +643,15 @@ class _EngineAudioDetailPageState extends State<EngineAudioDetailPage> {
   List<Widget> _visibleRows() {
     final start = _resumeIndex.clamp(0, _chapters.length - 1);
     final end = (start + 3).clamp(0, _chapters.length);
-    return [
-      for (var index = start; index < end; index++) _chapterRow(index),
-    ];
+    return [for (var index = start; index < end; index++) _chapterRow(index)];
   }
 
   Widget _chapterRow(int index) {
     final chapter = _chapters[index];
     final playing = index == _resumeIndex;
-    final label =
-        chapter.title.trim().isEmpty ? '第 ${index + 1} 集' : chapter.title.trim();
+    final label = chapter.title.trim().isEmpty
+        ? '第 ${index + 1} 集'
+        : chapter.title.trim();
     return InkWell(
       onTap: () => unawaited(_play(index)),
       borderRadius: BorderRadius.circular(8),
@@ -615,16 +665,19 @@ class _EngineAudioDetailPageState extends State<EngineAudioDetailPage> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  color:
-                      playing ? _accent : Colors.white.withValues(alpha: 0.9),
+                  color: playing
+                      ? _accent
+                      : Colors.white.withValues(alpha: 0.9),
                   fontSize: 14,
                   fontWeight: playing ? FontWeight.w600 : FontWeight.w400,
                 ),
               ),
             ),
             if (playing)
-              const Text('读到这里',
-                  style: TextStyle(color: _accent, fontSize: 11)),
+              const Text(
+                '读到这里',
+                style: TextStyle(color: _accent, fontSize: 11),
+              ),
           ],
         ),
       ),

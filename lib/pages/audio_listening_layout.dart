@@ -88,6 +88,7 @@ extension _AudioListeningLayout on _AudioPageState {
                                   if (realAudio)
                                     AudioRealBookRow(
                                       cover: c._cover,
+                                      coverHeaders: c._coverHeaders,
                                       chapterTitle: chapter.title,
                                       bookTitle: detail?.title ?? '',
                                       onSwap: () => _showIntroSheet(
@@ -376,6 +377,7 @@ extension _AudioListeningLayout on _AudioPageState {
           children: [
             AudioRealBookRow(
               cover: c._cover,
+              coverHeaders: c._coverHeaders,
               chapterTitle: chapter.title,
               bookTitle: detail?.title ?? '',
             ),
@@ -525,6 +527,7 @@ extension _AudioListeningLayout on _AudioPageState {
           height: edge,
           child: AudioFlipCover(
             cover: c._cover,
+            coverHeaders: c._coverHeaders,
             chapterTitle: chapter.title,
             subtitle: c._excerpt,
             back: intro,

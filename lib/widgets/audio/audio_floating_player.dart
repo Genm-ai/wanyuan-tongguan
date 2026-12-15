@@ -6,7 +6,9 @@ import 'package:flutter/material.dart';
 
 import '../../services/app_theme.dart';
 import '../../services/audio_page_theme.dart';
+import '../../services/local_media_proxy.dart';
 import '../../services/poster_cache.dart';
+import '../../services/shell_proxy_url.dart';
 import 'audio_floating_glyphs.dart';
 
 /// The expanded dk5/hm.xml player; experimental edge folding stays disabled.
@@ -15,6 +17,7 @@ class AudioFloatingPlayer extends StatefulWidget {
     super.key,
     required this.title,
     required this.cover,
+    this.coverHeaders = const {},
     required this.progress,
     required this.readProgress,
     required this.playing,
@@ -33,6 +36,7 @@ class AudioFloatingPlayer extends StatefulWidget {
 
   final String title;
   final String cover;
+  final Map<String, String> coverHeaders;
 
   /// Notifies when [readProgress] changes, without rebuilding the capsule.
   final Listenable progress;
@@ -229,15 +233,23 @@ class _AudioFloatingPlayerState extends State<AudioFloatingPlayer>
     final placeholder = ColoredBox(
       color: dark ? const Color(0xFF3A3A3A) : const Color(0xFFE8E8E8),
     );
+    final resolvedCover = widget.cover.isEmpty
+        ? (url: '', headers: null)
+        : resolveCoverUrl(
+            widget.cover,
+            proxyBase: LocalMediaProxy.instance.baseUrl,
+            extraHeaders: widget.coverHeaders,
+          );
     final cover = ClipOval(
       child: SizedBox.square(
         dimension: 42,
         child: RotationTransition(
           turns: _rotation,
-          child: widget.cover.isEmpty
+          child: resolvedCover.url.isEmpty
               ? placeholder
               : CachedNetworkImage(
-                  imageUrl: widget.cover,
+                  imageUrl: resolvedCover.url,
+                  httpHeaders: resolvedCover.headers,
                   cacheManager: PosterCache.instance,
                   fit: BoxFit.cover,
                   memCacheWidth: (42 * MediaQuery.devicePixelRatioOf(context))
