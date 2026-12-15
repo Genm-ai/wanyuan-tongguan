@@ -216,6 +216,18 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
               ? _store.tasks
               : _store.tasks
                   .where((t) => t.status.label == _category).toList();
+          // 已入库/已订阅不置顶排最后（用户令），其余保原序。
+          bool discoverDone(MpDiscoverItem m) =>
+              _store.taskStatusForCode(m.code) ==
+                  MpTaskStatus.ingested ||
+              _store.isSubscribed(
+                  'code:${canonicalAvCodeKey(m.code)}');
+          final discoverOrdered = [
+            for (final m in _discover)
+              if (!discoverDone(m)) m,
+            for (final m in _discover)
+              if (discoverDone(m)) m,
+          ];
           return Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -284,9 +296,9 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                             mainAxisSpacing: 8,
                             childAspectRatio: 0.62,
                           ),
-                          itemCount: _discover.length,
+                          itemCount: discoverOrdered.length,
                           itemBuilder: (context, i) {
-                            final m = _discover[i];
+                            final m = discoverOrdered[i];
                             final subscribed = _store.isSubscribed(
                                 'code:${canonicalAvCodeKey(m.code)}');
                             // 已订阅离线成功标记（用户令）：任务
