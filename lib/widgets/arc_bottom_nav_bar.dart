@@ -10,7 +10,10 @@ import 'editable_bottom_nav_bar.dart';
 /// 长按中间播放圆钮弹出半圆弧形导航，其余全部页签沿弧排布，
 /// 弧从手机左边缘拉到右边缘（横向半径=屏宽一半）；不松手
 /// 滑动转动，滑到哪个页签页面就实时显示哪个页签，松手半圆
-/// 导航消失、停在滑到的页签（2026-12-15 用户令）。鉴权版
+/// 导航消失、停在滑到的页签（2026-12-15 用户令）。支持
+/// 360 度来回滑动旋转：转过头尾自动绕回、一直转一直换页签，
+/// 反向滑即反向转回（2026-12-15 用户令）。图标上方不显
+/// 页签大字（2026-12-15 用户令）。鉴权版
 /// 不用此栏（仍分组底栏），
 /// 测试版其余整树与鉴权版同版覆盖，只差导航。
 ///
@@ -66,6 +69,19 @@ const double kArcNavVerticalScale = 0.62;
 /// 弧的横向半径：屏宽一半，弧线两端正好落在手机左、右边缘
 /// （2026-12-15 用户令：弧度至少从手机边缘左边到右边边缘）。
 double arcNavRadiusForWidth(double width) => width / 2;
+
+/// 360 度循环：页签下标与旋转量的环形差，折到半圈内
+/// （-页签数/2, 页签数/2]。旋转量无界累积（来回滑多少圈
+/// 都行），页签位置只看环形差，转过头尾自动从另一侧绕回。
+double arcNavWrappedDelta(double index, double rotation) {
+  final n = kArcNavTabIds.length.toDouble();
+  var d = (index - rotation) % n;
+  if (d > n / 2) d -= n;
+  return d;
+}
+
+/// 旋转量对应的顶心页签下标（360 度取模，负向转也绕回）。
+int arcNavApexIndex(double rotation) => rotation.round() % kArcNavTabIds.length;
 
 class ArcBottomNavBar extends StatefulWidget {
   const ArcBottomNavBar({
@@ -295,9 +311,8 @@ class _ArcBottomNavBarState extends State<ArcBottomNavBar> {
 /// 半圆弧形转盘：圆心在底栏中间圆钮处，弧横向半径=屏宽一半，
 /// 两端落在手机左、右边缘；纵向按 kArcNavVerticalScale 压扁
 /// 成浅弧（弧度太高用户令降低），页签沿上半弧排布，弧顶心
-/// （正上方）为当前页签，头顶大字显当前页签名（照相机
-/// 「广角 13mm」式）。滑动转动、页面实时跟着顶心页签变，
-/// 松手转盘消失。
+/// （正上方）为当前页签。360 度来回滑动旋转、转过头尾绕回，
+/// 页面实时跟着顶心页签变，松手转盘消失。图标上方不显大字。
 class _ArcDial extends StatefulWidget {
   const _ArcDial({
     super.key,
@@ -328,7 +343,8 @@ class _ArcDialState extends State<_ArcDial> {
   /// 相邻页签在弧上的角度间隔（弧度）。
   static const double _step = 0.42; // ≈24°
 
-  /// 旋转量（页签下标单位，连续值）：整数位即顶心页签。
+  /// 旋转量（页签下标单位，连续值，无界累积）：整数位即顶心
+  /// 页签，360 度循环取模，来回滑多少圈都不顶头。
   late double _rotation;
   int _apexIndex = 0;
   double _longPressBase = 0;
@@ -344,14 +360,15 @@ class _ArcDialState extends State<_ArcDial> {
     final idx = kArcNavTabIds.indexOf(widget.selectedId);
     _rotation = (idx < 0 ? 0 : idx).toDouble();
     _longPressBase = _rotation;
-    _apexIndex = _rotation.round();
+    _apexIndex = arcNavApexIndex(_rotation);
   }
 
   void _setRotation(double value) {
-    final clamped = value.clamp(0.0, (kArcNavTabIds.length - 1).toDouble());
-    if (clamped == _rotation) return;
-    setState(() => _rotation = clamped);
-    final apex = clamped.round();
+    // 360 度来回转：不钳制旋转量，转过头尾取模绕回，
+    // 反向滑动即反向转回，永不顶头卡住。
+    if (value == _rotation) return;
+    setState(() => _rotation = value);
+    final apex = arcNavApexIndex(value);
     if (apex != _apexIndex) {
       _apexIndex = apex;
       widget.onRotateSelect(kArcNavTabIds[apex]);
@@ -413,7 +430,6 @@ class _ArcDialState extends State<_ArcDial> {
     // 弧拉满左右边缘：半径=屏宽一半，两端落在 x=0 与 x=屏宽。
     final radius = arcNavRadiusForWidth(size.width);
     final vRadius = radius * kArcNavVerticalScale;
-    final apexId = kArcNavTabIds[_apexIndex];
 
     return Material(
       type: MaterialType.transparency,
@@ -449,70 +465,8 @@ class _ArcDialState extends State<_ArcDial> {
               ),
             ),
           ),
-          // 顶心页签大字（照相机「广角」式）。
-          Positioned(
-            left: 0,
-            right: 0,
-            top: center.dy - vRadius - 94,
-            child: IgnorePointer(
-              child: Column(
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 40,
-                        height: 40,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: arcNavTabColor(apexId).withValues(alpha: 0.28),
-                          border: Border.all(
-                            color: arcNavTabColor(apexId),
-                            width: 1.4,
-                          ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: arcNavTabColor(
-                                apexId,
-                              ).withValues(alpha: 0.55),
-                              blurRadius: 16,
-                            ),
-                          ],
-                        ),
-                        child: Icon(
-                          bottomNavTabDef(apexId).icon,
-                          size: 22,
-                          color: Colors.white,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Text(
-                        arcNavLabel(apexId),
-                        key: const Key('arc_dial_apex_label'),
-                        style: const TextStyle(
-                          fontSize: 30,
-                          fontWeight: FontWeight.w700,
-                          color: Colors.white,
-                          shadows: [
-                            Shadow(blurRadius: 12, color: Colors.black),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    '滑动到页签显示页面 · 松手消失',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: Colors.white.withValues(alpha: 0.75),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
+          // 图标上方不显页签大字（用户令）：只留弧上图标
+          // 与图标下方小字，顶心靠放大+光晕认当前页签。
           // 沿弧排布的页签。
           for (var i = 0; i < kArcNavTabIds.length; i++)
             _arcItem(i, center, radius, vRadius),
@@ -524,9 +478,11 @@ class _ArcDialState extends State<_ArcDial> {
   Widget _arcItem(int i, Offset center, double radius, double vRadius) {
     final id = kArcNavTabIds[i];
     final def = bottomNavTabDef(id);
-    // 顶心为 -90°，下标差乘间隔沿弧展开。
-    final angle = -math.pi / 2 + (i - _rotation) * _step;
-    final dist = (i - _rotation).abs();
+    // 顶心为 -90°，环形下标差乘间隔沿弧展开（360 度循环，
+    // 转出可见区的页签从另一侧绕回来）。
+    final delta = arcNavWrappedDelta(i.toDouble(), _rotation);
+    final angle = -math.pi / 2 + delta * _step;
+    final dist = delta.abs();
     // 超出半圆可见范围（约 ±80°）不画。
     if (dist * _step > 1.42) return const SizedBox.shrink();
     final pos = Offset(
@@ -658,9 +614,11 @@ class _ArcTicksPainter extends CustomPainter {
     final tickPaint = Paint()
       ..strokeWidth = 1.2
       ..color = Colors.white.withValues(alpha: 0.55);
-    final totalTicks = (kArcNavTabIds.length - 1) * 4;
-    for (var t = 0; t <= totalTicks; t++) {
-      final angle = -math.pi / 2 + (t / 4 - rotation) * step;
+    // 刻度同 360 度循环：一整圈页签位刻度，环形差定位，
+    // 转多少圈刻度都跟着绕。
+    final totalTicks = kArcNavTabIds.length * 4;
+    for (var t = 0; t < totalTicks; t++) {
+      final angle = -math.pi / 2 + arcNavWrappedDelta(t / 4, rotation) * step;
       if ((angle + math.pi / 2).abs() > 1.5) continue;
       final major = t % 4 == 0;
       final tickLen = major ? 12.0 : 7.0;

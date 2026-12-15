@@ -80,6 +80,22 @@ void main() {
     expect(390 / 2 + arcNavRadiusForWidth(390), 390);
   });
 
+  test('360度来回旋转取模绕回（用户令）', () {
+    // 顶心下标取模：转过尾绕回头、反向转过头绕回尾。
+    expect(arcNavApexIndex(0), 0);
+    expect(arcNavApexIndex(8), 8);
+    expect(arcNavApexIndex(9), 0);
+    expect(arcNavApexIndex(18), 0);
+    expect(arcNavApexIndex(-1), 8);
+    expect(arcNavApexIndex(-9), 0);
+    // 环形差折到半圈内：转一整圈位置不变。
+    expect(arcNavWrappedDelta(0, 0), 0);
+    expect(arcNavWrappedDelta(0, 9), 0);
+    expect(arcNavWrappedDelta(8, 0), -1);
+    expect(arcNavWrappedDelta(0, -1), 1);
+    expect(arcNavWrappedDelta(4, 0), 4);
+  });
+
   testWidgets('长按弹出贴左右边缘的弧形导航，滑动切页松手消失', (tester) async {
     // 手机尺寸面：弧半径=195 贴左右边，纵向压扁后顶心仍低。
     tester.view.physicalSize = const Size(390, 844);
@@ -92,8 +108,9 @@ void main() {
       host(onPicked: (id) => picked = id, onDrama: (f) => dramaFullscreen = f),
     );
     final gesture = await holdArc(tester);
-    // 弧顶心大字 + 弧上页签都在。
-    expect(find.byKey(const Key('arc_dial_apex_label')), findsOneWidget);
+    // 图标上方不显页签大字（用户令），弧上页签在。
+    expect(find.byKey(const Key('arc_dial_apex_label')), findsNothing);
+    expect(find.byKey(const Key('arc_dial_drama')), findsOneWidget);
     // 全部透明不模糊（用户令）：转盘背景无毛玻璃模糊层，
     // 底下页面原样清晰透出。
     expect(find.byType(BackdropFilter), findsNothing);
@@ -117,10 +134,10 @@ void main() {
     await tester.pump();
     expect(picked, 'cloud');
     expect(find.text('page:cloud'), findsOneWidget);
-    expect(find.byKey(const Key('arc_dial_apex_label')), findsOneWidget);
+    expect(find.byKey(const Key('arc_dial_cloud')), findsOneWidget);
     await gesture.up();
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('arc_dial_apex_label')), findsNothing);
+    expect(find.byKey(const Key('arc_dial_cloud')), findsNothing);
     expect(find.text('page:cloud'), findsOneWidget);
     expect(dramaFullscreen, isNull);
   });
@@ -129,28 +146,22 @@ void main() {
     final pickedLog = <String>[];
     await tester.pumpWidget(host(initial: 'film', onPicked: pickedLog.add));
     final gesture = await holdArc(tester);
-    // 当前页点播在顶心。
-    expect(
-      tester.widget<Text>(find.byKey(const Key('arc_dial_apex_label'))).data,
-      '点播',
-    );
+    // 当前页点播在顶心，图标上方无大字。
+    expect(find.byKey(const Key('arc_dial_apex_label')), findsNothing);
     expect(find.text('page:film'), findsOneWidget);
 
     // 不松手向左滑：顶心换页签，页面实时跟着显示，弧还在。
     await gesture.moveBy(const Offset(-90, 0));
     await tester.pump();
     expect(pickedLog, isNotEmpty);
-    expect(
-      tester.widget<Text>(find.byKey(const Key('arc_dial_apex_label'))).data,
-      isNot('点播'),
-    );
+    expect(pickedLog.last, isNot('film'));
     expect(find.text('page:film'), findsNothing);
-    expect(find.byKey(const Key('arc_dial_apex_label')), findsOneWidget);
+    expect(find.byKey(Key('arc_dial_${pickedLog.last}')), findsOneWidget);
 
     // 松手半圆导航消失，页面停在滑到的页签。
     await gesture.up();
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('arc_dial_apex_label')), findsNothing);
+    expect(find.byKey(Key('arc_dial_${pickedLog.last}')), findsNothing);
     expect(find.text('page:${pickedLog.last}'), findsOneWidget);
   });
 
@@ -165,7 +176,7 @@ void main() {
       ),
     );
     final gesture = await holdArc(tester);
-    expect(find.byKey(const Key('arc_dial_apex_label')), findsOneWidget);
+    expect(find.byKey(const Key('arc_dial_novel')), findsOneWidget);
     // 向左滑：顶心从小说往后转，页面跟着切。
     await gesture.moveBy(const Offset(-120, 0));
     await tester.pump();
@@ -173,9 +184,41 @@ void main() {
     await gesture.up();
     await tester.pumpAndSettle();
     // 松手弧消失、停在滑到的页签，不误触全屏流。
-    expect(find.byKey(const Key('arc_dial_apex_label')), findsNothing);
+    expect(find.byKey(Key('arc_dial_${pickedLog.last}')), findsNothing);
     expect(find.text('page:${pickedLog.last}'), findsOneWidget);
     expect(dramaFullscreen, isNull);
+  });
+  testWidgets('360度来回滑动旋转：转过头尾绕回、反向滑转回', (tester) async {
+    final pickedLog = <String>[];
+    await tester.pumpWidget(host(initial: 'drama', onPicked: pickedLog.add));
+    final gesture = await holdArc(tester);
+    // 默认面宽 800，约 66.7 像素一位。向右滑一位：从头
+    // （短剧）反向转过头，绕回尾（书架），不顶头卡住。
+    await gesture.moveBy(const Offset(70, 0));
+    await tester.pump();
+    expect(pickedLog.last, 'library');
+    expect(find.text('page:library'), findsOneWidget);
+    // 来回：向左滑回原点，顶心转回短剧。
+    await gesture.moveBy(const Offset(-70, 0));
+    await tester.pump();
+    expect(find.text('page:drama'), findsOneWidget);
+    // 一直向左滑一整圈（9 位，分步滑模拟真手）：绕回短剧，
+    // 途中页签逐个过。
+    for (var i = 0; i < 9; i++) {
+      await gesture.moveBy(const Offset(-67, 0));
+      await tester.pump();
+    }
+    expect(find.text('page:drama'), findsOneWidget);
+    expect(pickedLog, containsAll(['film', 'cloud', 'library']));
+    // 再向右滑两位反向转：顶心退到听书。
+    await gesture.moveBy(const Offset(140, 0));
+    await tester.pump();
+    expect(pickedLog.last, 'listen');
+    expect(find.text('page:listen'), findsOneWidget);
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('arc_dial_listen')), findsNothing);
+    expect(find.text('page:listen'), findsOneWidget);
   });
 }
 
