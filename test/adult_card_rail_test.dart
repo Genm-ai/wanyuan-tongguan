@@ -70,6 +70,38 @@ void main() {
     expect(find.text('轨道漫画2'), findsOneWidget);
   });
 
+  testWidgets('漫画轨道两排显示（2026-12-15 用户令）：第二张在第一张正下方，'
+      '第三张回上排；小说轨道仍一排', (tester) async {
+    await pumpRail(
+      tester,
+      AdultCardRailSliver(
+        type: ContentType.comic,
+        loader: () async => railItems('漫画', 'manga'),
+      ),
+    );
+    final first = tester.getTopLeft(find.text('轨道漫画1'));
+    final second = tester.getTopLeft(find.text('轨道漫画2'));
+    final third = tester.getTopLeft(find.text('轨道漫画3'));
+    // 两排：1、2 同列上下排，3 在上排第二列。
+    expect(second.dx, first.dx);
+    expect(second.dy, greaterThan(first.dy));
+    expect(third.dy, first.dy);
+    expect(third.dx, greaterThan(first.dx));
+
+    await pumpRail(
+      tester,
+      AdultCardRailSliver(
+        // 换 key 强制重建 State，否则同类型轨道复用漫画那份数据。
+        key: const ValueKey('novel-rail'),
+        loader: () async => railItems('小说', 'book'),
+      ),
+    );
+    final novelFirst = tester.getTopLeft(find.text('轨道小说1'));
+    final novelSecond = tester.getTopLeft(find.text('轨道小说2'));
+    expect(novelSecond.dy, novelFirst.dy);
+    expect(novelSecond.dx, greaterThan(novelFirst.dx));
+  });
+
   testWidgets('听书轨道：标题是成人听书', (tester) async {
     await pumpRail(
       tester,

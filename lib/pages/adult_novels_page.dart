@@ -278,6 +278,8 @@ class AdultNovelsEntrySliver extends StatelessWidget {
 ///
 /// 取数与聚合页同一份（loadAdultReadingItems），轨道只取前 12 张；
 /// 加载中只占轨道高度、不画空骨架，取空时留一行提示、入口（更多）仍在。
+/// 漫画区成人漫画推荐两排显示（2026-12-15 用户令）：漫画轨道横滑
+/// 两行、卡宽不变，一屏多露一倍卡；小说 / 听书轨道仍一排。
 class AdultCardRailSliver extends StatefulWidget {
   const AdultCardRailSliver({
     super.key,
@@ -384,6 +386,10 @@ class _AdultCardRailSliverState extends State<AdultCardRailSliver> {
     final scaler = MediaQuery.textScalerOf(context);
     final railHeight =
         140 + 8 + scaler.scale(13) * 1.35 * 2 + 4 + scaler.scale(11) * 1.3;
+    // 漫画两排（2026-12-15 用户令）：总高 = 两排卡高 + 排间距，
+    // 加载占位同高，出卡时不跳版；小说 / 听书仍一排。
+    final rows = widget.type == ContentType.comic ? 2 : 1;
+    final totalHeight = railHeight * rows + (rows - 1) * 12;
     return SliverToBoxAdapter(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -394,7 +400,7 @@ class _AdultCardRailSliverState extends State<AdultCardRailSliver> {
           ),
           if (_loading)
             SizedBox(
-              height: railHeight,
+              height: totalHeight,
               child: const Center(
                 child: SizedBox(
                   width: 20,
@@ -410,25 +416,50 @@ class _AdultCardRailSliverState extends State<AdultCardRailSliver> {
             )
           else
             SizedBox(
-              height: railHeight,
-              child: ListView.separated(
-                key: Key('adult-rail-${widget.type.name}'),
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                itemCount: _items.length,
-                separatorBuilder: (_, _) => const SizedBox(width: 12),
-                itemBuilder: (context, index) {
-                  final item = _items[index];
-                  return SizedBox(
-                    width: 100,
-                    child: _AdultRankCard(
-                      item: item,
-                      rank: index + 1,
-                      onTap: () => openAdultReadingItem(context, item),
+              height: totalHeight,
+              // 两排走横滑网格（漫画）：crossAxisCount=2 即上下两排，
+              // mainAxisExtent 锁卡宽 100 与一排时一致，每格高正好
+              // 一排卡高；一排（小说 / 听书）照旧横滑列表。
+              child: rows == 2
+                  ? GridView.builder(
+                      key: Key('adult-rail-${widget.type.name}'),
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      gridDelegate:
+                          const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 2,
+                            mainAxisSpacing: 12,
+                            crossAxisSpacing: 12,
+                            mainAxisExtent: 100,
+                          ),
+                      itemCount: _items.length,
+                      itemBuilder: (context, index) {
+                        final item = _items[index];
+                        return _AdultRankCard(
+                          item: item,
+                          rank: index + 1,
+                          onTap: () => openAdultReadingItem(context, item),
+                        );
+                      },
+                    )
+                  : ListView.separated(
+                      key: Key('adult-rail-${widget.type.name}'),
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      itemCount: _items.length,
+                      separatorBuilder: (_, _) => const SizedBox(width: 12),
+                      itemBuilder: (context, index) {
+                        final item = _items[index];
+                        return SizedBox(
+                          width: 100,
+                          child: _AdultRankCard(
+                            item: item,
+                            rank: index + 1,
+                            onTap: () => openAdultReadingItem(context, item),
+                          ),
+                        );
+                      },
                     ),
-                  );
-                },
-              ),
             ),
         ],
       ),
