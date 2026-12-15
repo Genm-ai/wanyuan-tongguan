@@ -44,6 +44,60 @@ void main() {
     expect(HistoryShelfSync.itemFromHistory({'id': 'a', 'title': ''}), isNull);
   });
 
+  test('听书历史作用域 id 入架用真实 bookId（飞卢听书实报）', () async {
+    // 历史落盘 id 是作用域键 audio:engine:…，contentId 才是 bookId。
+    final m = HistoryShelfSync.itemFromHistory({
+      'id': 'audio:engine:jar:zakatv:go_tingshu:https://ts.faloo.com/listen/2',
+      'contentId': 'engine:jar:zakatv:go_tingshu:https://ts.faloo.com/listen/2',
+      'kind': 'audio',
+      'title': '1949，我率桂军南征东南亚',
+      'time': 1000,
+    })!;
+    expect(m.id, 'engine:jar:zakatv:go_tingshu:https://ts.faloo.com/listen/2');
+    // 老历史没 contentId 时剥作用域前缀兜底。
+    final legacy = HistoryShelfSync.itemFromHistory({
+      'id': 'manga:engine:site-a:book1',
+      'kind': 'manga',
+      'title': '漫画',
+      'time': 1000,
+    })!;
+    expect(legacy.id, 'engine:site-a:book1');
+  });
+
+  test('书架老坏记录读时归一、与新记录不双卡、能删掉', () async {
+    final store = ShelfStore.instance;
+    // 老坏自动记录：id 带 audio: 前缀、按作用域键落盘。
+    final bad = MediaItem(
+      id: 'audio:engine:jar:zakatv:go_tingshu:book9',
+      title: '飞卢听书某书',
+      cover: '',
+      author: '',
+      badge: '',
+      ep: '',
+      kind: 'audio',
+      source: 'fanqie',
+    );
+    await store.upsertAutoHistory([(bad, 1000)]);
+    var records = store.records();
+    expect(records, hasLength(1));
+    expect(records.single.item.id, 'engine:jar:zakatv:go_tingshu:book9');
+    // 归一后的新历史同步进来：只留一张卡。
+    final good = HistoryShelfSync.itemFromHistory({
+      'id': 'audio:engine:jar:zakatv:go_tingshu:book9',
+      'contentId': 'engine:jar:zakatv:go_tingshu:book9',
+      'kind': 'audio',
+      'title': '飞卢听书某书',
+      'time': 2000,
+    })!;
+    await store.upsertAutoHistory([(good, 2000)]);
+    records = store.records();
+    expect(records, hasLength(1));
+    expect(records.single.item.id, 'engine:jar:zakatv:go_tingshu:book9');
+    // 按归一键删除，老键一并清掉不复活。
+    await store.removeKeys([ShelfStore.keyOf(records.single.item)]);
+    expect(store.records(), isEmpty);
+  });
+
   test('自动入架去重更新时间，手动收藏不降级', () async {
     final store = ShelfStore.instance;
     expect(await store.upsertAutoHistory([(item('1', 'video'), 1000)]), 1);

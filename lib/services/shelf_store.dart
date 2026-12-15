@@ -61,7 +61,17 @@ class ShelfStore {
   static String keyFor(String kind, String id) => '$_keyPrefix$kind:$id';
 
   static String keyOf(MediaItem item) =>
-      keyFor(item.kind, item.seriesId ?? item.id);
+      keyFor(item.kind, unscopedEngineId(item.seriesId ?? item.id));
+
+  /// 老坏记录的落键：id 带历史作用域前缀时键是
+  /// `shelf_v1:audio:audio:engine:…`，与归一后的键不同。
+  /// 查在架/删除/自动入架都要连这把旧键一起认，不然存量条目
+  /// 删不掉、还会与新记录双卡（2026-12-16 飞卢听书实报）。
+  static String? _legacyScopedKey(MediaItem item) {
+    final idPart = unscopedEngineId(item.seriesId ?? item.id);
+    if (!idPart.startsWith('engine:')) return null;
+    return keyFor(item.kind, '${item.kind}:$idPart');
+  }
 
   /// 本会话是否处于降级态：真加密箱打不开时以临时空箱兜底
   /// （见 [init]），口径与 LibraryStore 一致。
@@ -124,6 +134,8 @@ class ShelfStore {
     final box = _openBox;
     if (box == null) return false;
     if (box.containsKey(keyOf(item))) return true;
+    final legacy = _legacyScopedKey(item);
+    if (legacy != null && box.containsKey(legacy)) return true;
     return _alternateVideoKeys(item).any(box.containsKey);
   }
 
@@ -168,7 +180,15 @@ class ShelfStore {
       );
     }
     records.sort((a, b) => b.addedAt.compareTo(a.addedAt));
-    return records;
+    // 同一部新旧两份（老坏记录作用域 id + 归一后新记录）只出一张卡：
+    // 手动收藏优先，其次新近的。
+    final seen = <String, ShelfRecord>{};
+    for (final record in records) {
+      final key = keyOf(record.item);
+      final old = seen[key];
+      if (old == null || (old.auto && !record.auto)) seen[key] = record;
+    }
+    return seen.values.toList()..sort((a, b) => b.addedAt.compareTo(a.addedAt));
   }
 
   /// Adds the item, or removes it when it is already on the shelf.
@@ -202,6 +222,19 @@ class ShelfStore {
     final box = _openBox;
     if (box == null) return;
     final known = keys.toSet();
+    // 连老坏记录的作用域旧键一起删（见 _legacyScopedKey）。
+    for (final key in keys) {
+      final rest = key.startsWith(_keyPrefix)
+          ? key.substring(_keyPrefix.length)
+          : '';
+      final sep = rest.indexOf(':');
+      if (sep <= 0) continue;
+      final kind = rest.substring(0, sep);
+      final idPart = rest.substring(sep + 1);
+      if (idPart.startsWith('engine:')) {
+        known.add(keyFor(kind, '$kind:$idPart'));
+      }
+    }
     if (known.isEmpty) return;
     // 自动入架条目删除记墓碑（键→删除时的 addedAt）：历史同步不复活，
     // 再次观看时间变新才重新入架。
@@ -238,6 +271,15 @@ class ShelfStore {
     var changed = 0;
     for (final (item, timeMs) in items) {
       final key = keyOf(item);
+      // 老坏自动记录（作用域 id 落键）清掉，只留归一后的这一份。
+      final legacyKey = _legacyScopedKey(item);
+      if (legacyKey != null && legacyKey != key) {
+        final legacy = box.get(legacyKey);
+        if (legacy is Map && legacy['auto'] == true) {
+          await box.delete(legacyKey);
+          changed++;
+        }
+      }
       final old = box.get(key);
       if (old is Map && old['auto'] != true) continue; // 手动收藏不碰
       // 同一部已以异 kind 手动收藏（video↔film 修正前后）：自动条目
@@ -456,7 +498,9 @@ class ShelfStore {
   /// A broken record must not take the whole shelf down with it: unknown shapes
   /// are skipped, which is the same rule the history list follows.
   static MediaItem? _itemFrom(Map<dynamic, dynamic> raw) {
-    final id = raw['id']?.toString() ?? '';
+    // 老坏记录 id/seriesId 带历史作用域前缀（audio:engine:…）：
+    // 读时归一，存量条目点开直接回站内听书，不掉番茄详情页。
+    final id = unscopedEngineId(raw['id']?.toString() ?? '');
     final title = raw['title']?.toString() ?? '';
     if (id.isEmpty && title.isEmpty) return null;
     return MediaItem(
@@ -473,7 +517,9 @@ class ShelfStore {
       playRouteOrigin: raw['playRouteOrigin']?.toString() ?? '',
       playRouteId: raw['playRouteId']?.toString() ?? '',
       playRouteLabel: raw['playRouteLabel']?.toString() ?? '',
-      seriesId: raw['seriesId']?.toString(),
+      seriesId: raw['seriesId'] == null
+          ? null
+          : unscopedEngineId(raw['seriesId'].toString()),
       episodeId: raw['episodeId']?.toString(),
     );
   }

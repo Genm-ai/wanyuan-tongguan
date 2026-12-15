@@ -527,8 +527,10 @@ class EngineItemRef {
 /// 返回 null 表示这条不是站内条目，或者拆不出书目——交给原来的番茄详情页
 /// 逻辑处理，不在这里乱开。
 EngineItemRef? engineItemRef(MediaItem item) {
-  var source = item.source.trim();
-  final id = item.id.trim();
+  var source = unscopedEngineId(item.source);
+  // 书架老坏记录 id 带历史作用域前缀（audio:engine:…）：剥掉再认站，
+  // 存量条目不用删了重加也能点开（2026-12-16 飞卢听书实报）。
+  final id = unscopedEngineId(item.id);
   if (!source.startsWith('engine:')) {
     if (!id.startsWith('engine:')) return null;
     source = id;
@@ -540,7 +542,7 @@ EngineItemRef? engineItemRef(MediaItem item) {
   // 不许按冒号截断（2026-12-15 全区检查：飞卢听书收藏/续听
   // 解析成 siteId='jar' 重开必坏，插件区行同坏）。
   if (id.startsWith('$source:')) {
-    final seriesId = (item.seriesId ?? '').trim().isNotEmpty
+    final seriesId = unscopedEngineId(item.seriesId ?? '').isNotEmpty
         ? item.seriesId!.trim()
         : id.substring(source.length + 1).trim();
     if (seriesId.isEmpty || seriesId.startsWith('engine:')) return null;
@@ -572,7 +574,7 @@ EngineItemRef? engineItemRef(MediaItem item) {
   final segments = siteSegments();
   final siteId = parts.take(segments).map((part) => part.trim()).join(':');
   if (siteId.isEmpty) return null;
-  var seriesId = (item.seriesId ?? '').trim();
+  var seriesId = unscopedEngineId(item.seriesId ?? '');
   final restParts = parts.sublist(segments);
   if (seriesId.isEmpty && restParts.isNotEmpty) {
     seriesId = restParts.join(':').trim();

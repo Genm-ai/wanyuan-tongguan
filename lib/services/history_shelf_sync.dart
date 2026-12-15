@@ -25,14 +25,20 @@ class HistoryShelfSync {
     if (id.isEmpty || title.isEmpty) return null;
     final kind = entry['kind']?.toString() ?? 'book';
     return MediaItem(
-      id: entry['id']?.toString() ?? id,
+      // 条目 id 必须用 contentId（真实 bookId）：entry['id'] 是历史
+      // 作用域键 `audio:engine:…`/`manga:engine:…`，拿它当 id 入架，
+      // 书架点开认不出站内条目，掉进番茄详情页报「该书不存在」
+      // （2026-12-16 飞卢听书实报）。老历史没 contentId 时剥前缀兜底。
+      id: unscopedEngineId(id),
       title: title,
       cover: entry['cover']?.toString() ?? '',
       author: entry['author']?.toString() ?? '',
       badge: entry['badge']?.toString() ?? '',
       ep: entry['ep']?.toString() ?? '',
       kind: kind,
-      seriesId: entry['seriesId']?.toString(),
+      seriesId: entry['seriesId'] == null
+          ? null
+          : unscopedEngineId(entry['seriesId'].toString()),
       episodeId: entry['episodeId']?.toString(),
       source: entry['source']?.toString() ?? 'fanqie',
       // 历史里保存的播放线路随自动入架进书架，书架打开按
@@ -50,10 +56,10 @@ class HistoryShelfSync {
   static Future<int> sync() async {
     if (_running) return 0;
     final history = LibraryStore.instance.historySnapshot();
-    // v2：分区判据与 source 落盘修正后强制重同步一轮，老自动条目
+    // v4：作用域 id 入架修正后强制重同步一轮，老自动条目
     // 按新口径归位（异 kind 旧记录在 upsert 里清掉）。
     final signature =
-        'v3:${history.length}:${history.isEmpty ? 0 : timeOf(history.first)}';
+        'v4:${history.length}:${history.isEmpty ? 0 : timeOf(history.first)}';
     if (signature == _lastSignature) return 0;
     _running = true;
     try {

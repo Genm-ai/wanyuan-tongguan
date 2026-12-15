@@ -78,7 +78,10 @@ void main() {
 
     test('plugin 区行 id 不截断（plugin:seed / plugin:jar）', () {
       final seed = engineItemRef(
-        item(id: 'engine:plugin:seed_abc:book1', source: 'engine:plugin:seed_abc'),
+        item(
+          id: 'engine:plugin:seed_abc:book1',
+          source: 'engine:plugin:seed_abc',
+        ),
       );
       expect(seed?.siteId, 'plugin:seed_abc');
       expect(seed?.seriesId, 'book1');
@@ -90,6 +93,18 @@ void main() {
       );
       expect(jar?.siteId, 'plugin:jar:zakatv:go_tingshu');
       expect(jar?.seriesId, 'book2');
+    });
+
+    test('书架老坏记录 id 带 audio: 作用域前缀照样认站（飞卢听书实报）', () {
+      final ref = engineItemRef(
+        item(
+          id: 'audio:engine:jar:zakatv:go_tingshu:https://ts.faloo.com/listen/2',
+          source: 'fanqie',
+          kind: 'audio',
+        ),
+      );
+      expect(ref?.siteId, 'jar:zakatv:go_tingshu');
+      expect(ref?.seriesId, 'https://ts.faloo.com/listen/2');
     });
 
     test('普通站 id 不受影响', () {

@@ -10,6 +10,28 @@ import 'dart:isolate';
 bool isVideoKind(String kind) =>
     kind == 'video' || kind == 'manju' || kind == 'film';
 
+/// 剥掉历史作用域前缀：听书/漫画历史落盘 id 是 `<kind>:<bookId>`
+/// （见 media_history_store 的作用域键），bookId 本身是站内条目
+/// `engine:<站>:<书>` 时整串成 `audio:engine:…`。这串被当条目 id
+/// 存进书架后，站内解析认不出 `engine:` 开头，点开掉进番茄详情页
+/// 报「该书不存在或已停止合作」（2026-12-16 飞卢听书实报）。
+/// 只剥「kind 前缀 + engine:」这一种确切形态，其余原样返回。
+String unscopedEngineId(String value) {
+  final v = value.trim();
+  for (final kind in const [
+    'audio',
+    'manga',
+    'book',
+    'video',
+    'film',
+    'manju',
+  ]) {
+    final prefix = '$kind:engine:';
+    if (v.startsWith(prefix)) return v.substring(kind.length + 1);
+  }
+  return v;
+}
+
 /// Runs [parseMediaItems] on a background isolate so deep recursive payload
 /// traversal never janks the UI thread.
 Future<List<MediaItem>> parseMediaItemsAsync(Map<String, dynamic> payload) =>

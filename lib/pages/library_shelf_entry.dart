@@ -8,14 +8,10 @@ enum ShelfSection { novel, comic, audio, music, drama, film }
 
 /// 站内条目（`engine:<站>:<书>`）里的站 id；不是站内条目返回 null。
 String? _shelfEngineSiteId(MediaItem item) {
-  for (final raw in [item.source.trim(), item.id.trim()]) {
-    if (!raw.startsWith('engine:')) continue;
-    final rest = raw.substring('engine:'.length);
-    final sep = rest.indexOf(':');
-    final siteId = sep < 0 ? rest : rest.substring(0, sep);
-    if (siteId.trim().isNotEmpty) return siteId.trim();
-  }
-  return null;
+  // 站 id 带冒号（jar:zakatv:go_tingshu）不许按首个冒号截断成 'jar'，
+  // 老坏记录 id 还带 audio: 作用域前缀——统一走 engineItemRef 解析，
+  // 分区与点开用同一份判据（2026-12-16 飞卢听书实报）。
+  return engineItemRef(item)?.siteId;
 }
 
 /// 是否演员库收藏：新条目带 `actress:` 前缀；旧条目只剩 `code:<番号>` /
