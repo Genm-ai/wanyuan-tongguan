@@ -537,4 +537,70 @@ void main() {
     expect(detail.extra.containsKey('vid_list'), isFalse);
     expect(detail.extra.containsKey('series_title'), isFalse);
   });
+
+  test('红果详情：网页只给前几集时签名全集表定选集，网页补简介', () async {
+    final client = HongguoContentClient(
+      MockClient((request) async {
+        if (request.url.path.contains('video_detail')) {
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'code': '0',
+                'data': {
+                  'video_data': {
+                    'series_id_str': '123',
+                    'series_title': '测试剧',
+                    'series_cover': 'https://example.test/c.jpg',
+                    'episode_cnt': 6,
+                    'video_list': [
+                      for (var i = 1; i <= 6; i++)
+                        {
+                          'vid': '${1000 + i}',
+                          'vid_index': i,
+                          'series_id': '123',
+                        },
+                    ],
+                  },
+                },
+              }),
+            ),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        return http.Response.bytes(
+          utf8.encode(
+            '<html><script>window._ROUTER_DATA = {"loaderData":{"detail_page":{"seriesDetail":{"series_id":"123","series_name":"测试剧","series_intro":"简介文字","episode_cnt":6,"accessible_episode_cnt":2,"vid_list":["v1_aaa111bbb222","v1_ccc333ddd444"]}}}};</script></html>',
+          ),
+          200,
+          headers: {'content-type': 'text/html; charset=utf-8'},
+        );
+      }),
+    );
+    final detail = await client.detail('123');
+    expect(detail.episodes.length, 6);
+    expect(detail.episodes.last.videoId, '1006');
+    expect(detail.episodes.last.title, '第6集');
+    expect(detail.synopsis, '简介文字');
+  });
+
+  test('红果分类：recommendList 空时卡片 HTML 兜底出列表', () async {
+    final client = HongguoContentClient(
+      MockClient(
+        (_) async => http.Response.bytes(
+          utf8.encode(
+            '<a href="/detail?series_id=789"><p class="pc-title-x">兜底剧</p>'
+            '<img src="https://example.test/c.jpg" alt="兜底剧封面">'
+            '<p class="pc-episode-x">全50集</p></a>',
+          ),
+          200,
+          headers: {'content-type': 'text/html; charset=utf-8'},
+        ),
+      ),
+    );
+    final page = await client.catalog('real-drama', 1);
+    expect(page.items.length, 1);
+    expect(page.items.first.id, '789');
+    expect(page.items.first.title, '兜底剧');
+  });
 }

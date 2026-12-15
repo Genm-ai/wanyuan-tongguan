@@ -629,6 +629,7 @@ class HgtvMirrorContentClient implements DramaSiteContentClient {
         'img',
         'vid_list',
         'series_desc',
+        'series_intro',
         'desc',
         'introduction',
         'synopsis',
@@ -648,6 +649,7 @@ class HgtvMirrorContentClient implements DramaSiteContentClient {
       cover: cover,
       synopsis: _stringOf(
         series['series_desc'] ??
+            series['series_intro'] ??
             series['desc'] ??
             series['introduction'] ??
             series['synopsis'] ??
@@ -1220,7 +1222,10 @@ class HongguoContentClient implements DramaSiteContentClient {
     if (response.statusCode != 200) {
       throw StateError('红果列表 HTTP ${response.statusCode}');
     }
-    final items = parseCatalog(response.body);
+    var items = parseCatalog(response.body);
+    if (items.isEmpty) {
+      items = HgtvMirrorContentClient.parseCards(response.body);
+    }
     return DramaSiteCatalogPage(
       items: items,
       hasMore: items.length >= 24,
@@ -1243,7 +1248,10 @@ class HongguoContentClient implements DramaSiteContentClient {
     if (response.statusCode != 200) {
       throw StateError('红果列表 HTTP ${response.statusCode}');
     }
-    final items = parseCatalog(response.body);
+    var items = parseCatalog(response.body);
+    if (items.isEmpty) {
+      items = HgtvMirrorContentClient.parseCards(response.body);
+    }
     return DramaSiteCatalogPage(
       items: items,
       hasMore: items.length >= 24,
@@ -1279,7 +1287,10 @@ class HongguoContentClient implements DramaSiteContentClient {
     if (response.statusCode != 200) {
       throw StateError('红果列表 HTTP ${response.statusCode}');
     }
-    final items = parseCatalog(response.body);
+    var items = parseCatalog(response.body);
+    if (items.isEmpty) {
+      items = HgtvMirrorContentClient.parseCards(response.body);
+    }
     return DramaSiteCatalogPage(
       items: items,
       hasMore: items.length >= 24,
@@ -1334,17 +1345,60 @@ class HongguoContentClient implements DramaSiteContentClient {
 
   @override
   Future<DramaSiteDetail> detail(String seriesId) async {
-    final response = await _client.get(
-      Uri.parse('$baseUrl/detail?series_id=${Uri.encodeComponent(seriesId)}'),
-      headers: {
-        'Referer': '$baseUrl/',
-        'User-Agent': HgtvMirrorContentClient.userAgent,
-      },
-    );
-    if (response.statusCode != 200) {
-      throw StateError('红果详情 HTTP ${response.statusCode}');
+    // 网页详情只下发前 accessible_episode_cnt 集（实测 5 集，
+    // episode_cnt 却有几十上百）——只走网页路详情永远只有前
+    // 5 集、第 6 集起无集可选。签名 App 详情一次回全集数字
+    // vid 表（HGTV 同路已验），两路并行：全集表定选集，网页
+    // 路补简介/扩展字段；任一路挂另一路顶上，都挂才报错。
+    Future<DramaSiteDetail?> webFuture() async {
+      try {
+        final response = await _client
+            .get(
+              Uri.parse(
+                '$baseUrl/detail?series_id=${Uri.encodeComponent(seriesId)}',
+              ),
+              headers: {
+                'Referer': '$baseUrl/',
+                'User-Agent': HgtvMirrorContentClient.userAgent,
+              },
+            )
+            .timeout(const Duration(seconds: 20));
+        if (response.statusCode != 200) return null;
+        return HgtvMirrorContentClient.parseDetail(response.body, seriesId);
+      } catch (_) {
+        return null;
+      }
     }
-    return HgtvMirrorContentClient.parseDetail(response.body, seriesId);
+
+    Future<DramaSiteDetail?> fullFuture() async {
+      try {
+        return await HgtvContentClient(_client)
+            .detail(seriesId)
+            .timeout(const Duration(seconds: 45));
+      } catch (_) {
+        return null;
+      }
+    }
+
+    final results = await Future.wait([webFuture(), fullFuture()]);
+    final web = results[0];
+    final full = results[1];
+    if (full != null &&
+        (web == null || full.episodes.length > web.episodes.length)) {
+      return DramaSiteDetail(
+        id: seriesId,
+        title: full.title.isNotEmpty ? full.title : (web?.title ?? ''),
+        cover: full.cover.isNotEmpty ? full.cover : (web?.cover ?? ''),
+        synopsis: web?.synopsis ?? full.synopsis,
+        extra: {...full.extra, ...?web?.extra},
+        stills: web?.stills ?? full.stills,
+        episodes: full.episodes,
+        works: web?.works ?? full.works,
+      );
+    }
+    if (web != null) return web;
+    if (full != null) return full;
+    throw StateError('红果详情未返回剧集数据');
   }
 
   @override
