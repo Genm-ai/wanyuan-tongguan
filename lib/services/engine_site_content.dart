@@ -125,6 +125,48 @@ Map<String, String> normalizeTvboxDetailExtra(Map<String, String> extra) {
   return result;
 }
 
+/// 详情扩展字段文本归一：蜘蛛把数组字段原样塞进字符串字段时
+/// （香蕉 actor_tags 是 JSONArray，optString 后成 "[]" 或
+/// "[{tagname:…}]"），详情页会显「主演：[]」「【 】」。
+/// 这里把 JSON 数组串/真数组解开：对象取 tagname/name/title，
+/// 字符串直接取，join 成人话；空数组/空对象/null 串一律丢弃。
+String _detailExtraText(Object? value) {
+  Object? decoded = value;
+  if (value is String) {
+    final trimmed = value.trim();
+    if (trimmed == '[]' || trimmed == '{}' || trimmed == 'null') return '';
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try {
+        decoded = jsonDecode(trimmed);
+      } catch (_) {
+        return trimmed;
+      }
+    } else {
+      return trimmed;
+    }
+  }
+  if (decoded is List) {
+    final names = <String>[];
+    for (final item in decoded) {
+      if (item is Map) {
+        final name = _text(
+          item['tagname'] ?? item['name'] ?? item['title'] ?? item['actor'],
+        );
+        if (name.isNotEmpty && !names.contains(name)) names.add(name);
+      } else {
+        final name = _text(item);
+        if (name.isNotEmpty && name != 'null' && !names.contains(name)) {
+          names.add(name);
+        }
+      }
+    }
+    return names.join('、');
+  }
+  if (decoded is Map) return '';
+  final text = _text(decoded);
+  return text == 'null' ? '' : text;
+}
+
 DramaSiteDetail parseTvboxDetail(Map<String, dynamic> json) {
   final rows = _rows(json['list']);
   if (rows.isEmpty) {
@@ -174,7 +216,7 @@ DramaSiteDetail parseTvboxDetail(Map<String, dynamic> json) {
     }.contains(key)) {
       continue;
     }
-    final value = _text(entry.value);
+    final value = _detailExtraText(entry.value);
     if (value.isNotEmpty) extra[key] = value;
   }
   return DramaSiteDetail(
@@ -279,10 +321,22 @@ DramaPlaySource parseTvboxPlay(Map<String, dynamic> json) {
     throw StateError('该集需要壳解析，当前播放合同只支持直链');
   }
   final headers = <String, String>{};
-  final headerRaw = json['header'];
+  // header 三形态都认：dict（协议标准）、JSON 字符串（香蕉 H5 等
+  // jar 蜘蛛把头拼成 "{\"User-Agent\":…}" 串回，旧解析整批丢掉，
+  // 播放不带 Referer/UA 被 CDN 拒、MPV 播放失败）、单元素列表包 dict。
+  var headerRaw = json['header'] ?? json['headers'];
+  if (headerRaw is List && headerRaw.isNotEmpty) headerRaw = headerRaw.first;
+  if (headerRaw is String && headerRaw.trim().startsWith('{')) {
+    try {
+      headerRaw = jsonDecode(headerRaw);
+    } catch (_) {
+      headerRaw = null;
+    }
+  }
   if (headerRaw is Map) {
     for (final entry in headerRaw.entries) {
-      headers[entry.key.toString()] = entry.value.toString();
+      final value = _text(entry.value);
+      if (value.isNotEmpty) headers[entry.key.toString()] = value;
     }
   }
   final rawUrl = json['url'];

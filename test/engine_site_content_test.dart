@@ -110,6 +110,43 @@ void main() {
     expect(() => parseTvboxPlay({}), throwsStateError);
   });
 
+  test('TVBox 取流：header 是 JSON 字符串也认（香蕉 H5 形态）', () {
+    final source = parseTvboxPlay({
+      'url': 'https://x/play.m3u8',
+      'header':
+          '{"User-Agent":"Mozilla/5.0","Referer":"https://site.example/"}',
+    });
+    expect(source.headers['User-Agent'], 'Mozilla/5.0');
+    expect(source.headers['Referer'], 'https://site.example/');
+    final listed = parseTvboxPlay({
+      'url': 'https://x/play.m3u8',
+      'header': [
+        {'Referer': 'https://site.example/'},
+      ],
+    });
+    expect(listed.headers['Referer'], 'https://site.example/');
+  });
+
+  test('TVBox 详情：actor_tags 数组串归一，空数组不显 []', () {
+    final detail = parseTvboxDetail({
+      'list': [
+        {
+          'vod_id': '87330',
+          'vod_name': '香蕉片',
+          'vod_pic': 'https://x/p.jpg',
+          'vod_actor': '[]',
+          'vod_tag': '[{"tagname":"百合"},{"tagname":"制服"}]',
+          'vod_play_from': '香蕉视频',
+          'vod_play_url': '正片\$87330',
+        },
+      ],
+    });
+    expect(detail.extra.containsKey('vod_actor'), isFalse);
+    expect(detail.extra.containsKey('actor'), isFalse);
+    expect(detail.extra['vod_tag'], '百合、制服');
+    expect(detail.episodes.single.videoId, '香蕉视频\u000187330');
+  });
+
   test('JS 客户端实现本地代理：壳代理地址转接不再报未实现', () {
     expect(JsSiteContentClient(''), isA<LocalProxyCapable>());
   });
