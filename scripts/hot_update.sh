@@ -42,7 +42,8 @@ flutter_version="$("$flutter_bin" --version --machine 2>/dev/null \
 echo "基线 versionCode=$base_code 补丁$patch flavor=$flavor Flutter $flutter_version"
 
 # 与整包同口径构建（arm64 单架构、同 define），只取 libapp.so。
-"$flutter_bin" build apk --release --target-platform android-arm64 "${defines[@]}"
+# --no-pub：依赖已解析时别再 pub get（本机出口代理会让 pub 挂死）。
+"$flutter_bin" build apk --release --no-pub --target-platform android-arm64 "${defines[@]}"
 apk="build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
 [ -f "$apk" ] || apk="build/app/outputs/flutter-apk/app-release.apk"
 [ -f "$apk" ] || { echo "没找到构建产物 APK" >&2; exit 1; }
