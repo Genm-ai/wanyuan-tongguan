@@ -2262,6 +2262,10 @@ class SourceRegistry {
   Future<List<SourceEntry>> addLegadoImport(
     String jsonText, {
     ContentType contentType = ContentType.mixed,
+
+    /// 批量导入（书源仓库第一页约 100 条）传 false：不逐条触发
+    /// 分类提取，100 路齐发会拖死导入；分类打开该源时现场提取。
+    bool extractCategories = true,
   }) async {
     await load();
     final decoded = jsonDecode(jsonText.trim());
@@ -2309,8 +2313,10 @@ class SourceRegistry {
     _custom = [..._custom, ...entries];
     _registerCustomSites();
     await _persist();
-    for (final entry in entries) {
-      _triggerCategoryExtraction(entry.id);
+    if (extractCategories) {
+      for (final entry in entries) {
+        _triggerCategoryExtraction(entry.id);
+      }
     }
     return entries;
   }

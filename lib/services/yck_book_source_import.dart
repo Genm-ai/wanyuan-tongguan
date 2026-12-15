@@ -1,0 +1,259 @@
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import 'source_registry.dart';
+
+/// 书源仓库（YCK 源仓库）第一页一键导入（用户 2026-12-15 令：
+/// 「去书源仓库导入第一页所有书源导入进来」）。
+///
+/// 仓库的阅读书源列表第一页（/yuedu/shuyuan/index.html，每页约
+/// 100 条）逐条对应一个单源 JSON（/yuedu/shuyuan/json/id/编号.json）。
+/// 本服务拉第一页、按页内顺序取全部条目 id、逐条拉 JSON，校验后
+/// 一次性走注册表 [SourceRegistry.addLegadoImport] 导入；已导入的
+/// （同名同址）与批内重复自动跳过，重复点不会越导越多。单条拉取
+/// 失败只跳过该条并计数，不拖死整批。
+///
+/// 域名常换（发布页 yckceo.vip），候选按现行域名 → 旧域名顺序试，
+/// 列表页哪家先给出像样的第一页（条目数足够）就用哪家拉 JSON，
+/// 单条失败再换其余候选补拉。
+
+const List<String> kYckBookSourceBases = <String>[
+  'https://www.yck2026.fun',
+  'https://www.yckceo.com',
+  'http://www.yckceo.com',
+];
+
+const String _kUserAgent =
+    'Mozilla/5.0 (Linux; Android 12; Pixel 6) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
+
+class YckFirstPageImportResult {
+  const YckFirstPageImportResult({
+    required this.baseUrl,
+    required this.listed,
+    required this.imported,
+    required this.skippedExisting,
+    required this.skippedInvalid,
+    required this.failed,
+  });
+
+  /// 实际命中的仓库基址。
+  final String baseUrl;
+
+  /// 第一页列出的条目数。
+  final int listed;
+
+  /// 本次新导入的书源数。
+  final int imported;
+
+  /// 已导入过（同名同址）跳过的条数。
+  final int skippedExisting;
+
+  /// JSON 无效/缺名缺址/明确未成年指向跳过的条数。
+  final int skippedInvalid;
+
+  /// 拉取失败（网络/HTTP）的条数。
+  final int failed;
+
+  String get summary =>
+      '书源仓库第一页 $listed 条：新导入 $imported 个'
+      '${skippedExisting > 0 ? '，已导入跳过 $skippedExisting 个' : ''}'
+      '${skippedInvalid > 0 ? '，无效跳过 $skippedInvalid 个' : ''}'
+      '${failed > 0 ? '，拉取失败 $failed 个（可再点一次补）' : ''}';
+}
+
+class YckBookSourceImporter {
+  YckBookSourceImporter({http.Client? client, List<String>? bases})
+    : _client = client ?? http.Client(),
+      _bases = bases ?? kYckBookSourceBases;
+
+  final http.Client _client;
+  final List<String> _bases;
+
+  /// 从第一页 HTML 里按出现顺序提取条目 id（去重保序）。
+  /// 列表页条目链接形如 /yuedu/shuyuan/content/id/8138.html，
+  /// 个别版式直接给 /yuedu/shuyuan/json/id/8138.json，两形都认。
+  static List<String> parseFirstPageIds(String html) {
+    final ids = <String>[];
+    final seen = <String>{};
+    final pattern = RegExp(
+      r'shuyuan/(?:content|json)/id/(\d+)(?:\.html|\.json)?',
+    );
+    for (final match in pattern.allMatches(html)) {
+      final id = match.group(1)!;
+      if (seen.add(id)) ids.add(id);
+    }
+    // 第一页约 100 条；封顶防版式异常时把整站链接都吞进来。
+    return ids.length > 200 ? ids.sublist(0, 200) : ids;
+  }
+
+  /// 明确未成年指向的源不导入（与短剧区整站摘除同口径）。
+  static bool isBlockedSource(Map<String, dynamic> raw) {
+    final text =
+        '${raw['bookSourceName'] ?? ''} ${raw['bookSourceGroup'] ?? ''} '
+                '${raw['bookSourceUrl'] ?? ''}'
+            .toLowerCase();
+    const blocked = <String>[
+      '未成年',
+      '幼女',
+      '幼童',
+      '萝莉',
+      'loli',
+      'childporn',
+      'child porn',
+    ];
+    return blocked.any(text.contains);
+  }
+
+  static String _dedupeKey(String name, String url) =>
+      '${name.trim()}|${url.trim().replaceFirst(RegExp(r'/+$'), '')}';
+
+  Future<YckFirstPageImportResult> importFirstPage({
+    required SourceRegistry registry,
+    void Function(int done, int total)? onProgress,
+  }) async {
+    final (base, ids) = await _fetchFirstPageIds();
+    if (ids.isEmpty) {
+      throw StateError('书源仓库第一页没解析到书源条目，稍后再试');
+    }
+
+    await registry.load();
+    final existing = <String>{
+      for (final entry in registry.custom)
+        if (entry.kind == SourceKind.legadoImport)
+          _dedupeKey(entry.name, entry.address),
+    };
+
+    final raws = <Map<String, dynamic>>[];
+    var skippedExisting = 0;
+    var skippedInvalid = 0;
+    var failed = 0;
+    var done = 0;
+
+    // 限并发拉 JSON（6 路），结果按第一页顺序收，进度逐条报。
+    const concurrency = 6;
+    for (var start = 0; start < ids.length; start += concurrency) {
+      final chunk = ids.sublist(
+        start,
+        start + concurrency > ids.length ? ids.length : start + concurrency,
+      );
+      final results = await Future.wait([
+        for (final id in chunk) _fetchSourceJson(base, id),
+      ]);
+      for (final result in results) {
+        done++;
+        onProgress?.call(done, ids.length);
+        if (result == null) {
+          failed++;
+          continue;
+        }
+        for (final raw in result) {
+          final name = '${raw['bookSourceName'] ?? ''}'.trim();
+          final url = '${raw['bookSourceUrl'] ?? ''}'.trim();
+          if (name.isEmpty || url.isEmpty || isBlockedSource(raw)) {
+            skippedInvalid++;
+            continue;
+          }
+          if (!existing.add(_dedupeKey(name, url))) {
+            skippedExisting++;
+            continue;
+          }
+          raws.add(raw);
+        }
+      }
+    }
+
+    var imported = 0;
+    if (raws.isNotEmpty) {
+      // 批量导入不逐条触发分类提取（100 路齐发会拖死导入），
+      // 分类在打开该源时现场提取，与现有懒提取口径一致。
+      final entries = await registry.addLegadoImport(
+        jsonEncode(raws),
+        extractCategories: false,
+      );
+      imported = entries.length;
+    }
+
+    return YckFirstPageImportResult(
+      baseUrl: base,
+      listed: ids.length,
+      imported: imported,
+      skippedExisting: skippedExisting,
+      skippedInvalid: skippedInvalid,
+      failed: failed,
+    );
+  }
+
+  /// 逐个候选域名拉第一页：条目数够（>=20）即命中；都不够时
+  /// 取条目最多的一家（可能仓库改版每页变少），全失败才抛错。
+  Future<(String, List<String>)> _fetchFirstPageIds() async {
+    Object? lastError;
+    (String, List<String>)? best;
+    for (final base in _bases) {
+      try {
+        final resp = await _client
+            .get(
+              Uri.parse('$base/yuedu/shuyuan/index.html'),
+              headers: const {'User-Agent': _kUserAgent},
+            )
+            .timeout(const Duration(seconds: 15));
+        if (resp.statusCode != 200) {
+          lastError = StateError('HTTP ${resp.statusCode}');
+          continue;
+        }
+        final ids = parseFirstPageIds(
+          utf8.decode(resp.bodyBytes, allowMalformed: true),
+        );
+        if (ids.length >= 20) return (base, ids);
+        if (ids.isNotEmpty && (best == null || ids.length > best.$2.length)) {
+          best = (base, ids);
+        }
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    if (best != null) return best;
+    throw StateError('拉取书源仓库第一页失败：${lastError ?? '无可用域名'}');
+  }
+
+  /// 拉单条书源 JSON：先命中域名，失败换其余候选；.json 后缀
+  /// 404 时再试无后缀形。返回 null 表示这条拉不到（计数跳过）。
+  Future<List<Map<String, dynamic>>?> _fetchSourceJson(
+    String primaryBase,
+    String id,
+  ) async {
+    final bases = <String>[
+      primaryBase,
+      for (final base in _bases)
+        if (base != primaryBase) base,
+    ];
+    for (final base in bases) {
+      for (final suffix in const ['.json', '']) {
+        try {
+          final resp = await _client
+              .get(
+                Uri.parse('$base/yuedu/shuyuan/json/id/$id$suffix'),
+                headers: const {'User-Agent': _kUserAgent},
+              )
+              .timeout(const Duration(seconds: 15));
+          if (resp.statusCode != 200) continue;
+          final decoded = jsonDecode(
+            utf8.decode(resp.bodyBytes, allowMalformed: true),
+          );
+          if (decoded is Map<String, dynamic>) return [decoded];
+          if (decoded is List) {
+            return [
+              for (final item in decoded)
+                if (item is Map<String, dynamic>) item,
+            ];
+          }
+          return const [];
+        } catch (_) {
+          // 换后缀/换域名继续试，全失败回 null。
+        }
+      }
+    }
+    return null;
+  }
+}

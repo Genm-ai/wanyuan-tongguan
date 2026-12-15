@@ -16,6 +16,7 @@ import '../services/native_player.dart';
 import '../services/player_enhance.dart';
 import '../services/builtin_core_mode.dart';
 import '../services/source_registry.dart';
+import '../services/yck_book_source_import.dart';
 import '../services/file_text_picker.dart';
 import '../services/book_open_preferences.dart';
 import '../services/episode_still_preferences.dart';
@@ -283,6 +284,12 @@ class SettingsPage extends StatelessWidget {
             onTap: (context, _) =>
                 _showBookSourceImportDialog(context, jsonOnly: true),
           ),
+          SettingsItem(
+            icon: LucideIcons.library_big,
+            title: '书源仓库第一页一键导入',
+            subtitle: '源仓库阅读书源第一页全部导入，已导入的自动跳过',
+            onTap: (context, _) => _importYckFirstPage(context),
+          ),
         ],
       ),
       SettingsCategory(
@@ -544,6 +551,58 @@ class SettingsPage extends StatelessWidget {
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: Text('导入失败：$e')));
+    }
+  }
+
+  /// 书源仓库第一页一键导入（用户 2026-12-15 令）：拉源仓库阅读
+  /// 书源第一页全部条目逐条导入，进度弹窗实时报条数，导完报
+  /// 新导入/跳过/失败计数；已导入的自动跳过，可重复点补失败条。
+  Future<void> _importYckFirstPage(BuildContext context) async {
+    final progress = ValueNotifier<String>('正在拉取书源仓库第一页…');
+    var dialogOpen = true;
+    final dialogFuture = showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => XpAlertDialog(
+        title: const Text('书源仓库第一页一键导入'),
+        content: Row(
+          children: [
+            const SizedBox(
+              width: 20,
+              height: 20,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: ValueListenableBuilder<String>(
+                valueListenable: progress,
+                builder: (_, value, _) => Text(value),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ).whenComplete(() => dialogOpen = false);
+    try {
+      final result = await YckBookSourceImporter().importFirstPage(
+        registry: SourceRegistry.instance,
+        onProgress: (done, total) => progress.value = '正在导入第一页书源 $done/$total…',
+      );
+      if (dialogOpen && context.mounted) Navigator.of(context).pop();
+      await dialogFuture;
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(result.summary)));
+    } catch (e) {
+      if (dialogOpen && context.mounted) Navigator.of(context).pop();
+      await dialogFuture;
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('书源仓库导入失败：$e')));
+    } finally {
+      progress.dispose();
     }
   }
 
