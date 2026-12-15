@@ -562,7 +562,7 @@ void main() {
       );
     });
 
-    test('actresses：同名合并、计数按关联相加（与原生汇总同口径）',
+    test('actresses：同名合并、计数按作品去重（与原生汇总同口径）',
         () async {
       final lib = await fallbackFor(await _slimFile('bridge3.db'));
       final result = await lib.handle({'op': 'actresses'});
@@ -573,8 +573,9 @@ void main() {
       };
       expect(byName.keys.toSet(), {'演员甲', '演员乙', '男演员丙'});
       // 甲：cate 001（abc-001/abc-002）＋cate 004（abc-002）
-      // 关联行相加 = 3；头像取首个非空。
-      expect(byName['演员甲']!['count'], 3);
+      // 同一作品两行只数一次 = 2（12.97 去重口径，汇总表
+      // v3 同）；头像取首个非空。
+      expect(byName['演员甲']!['count'], 2);
       expect(byName['演员甲']!['avatar'], 'https://img.test/a.jpg');
       expect(byName['演员乙']!['count'], 2);
       expect(byName['男演员丙']!['count'], 1);

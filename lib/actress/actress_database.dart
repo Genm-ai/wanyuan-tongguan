@@ -7,6 +7,7 @@ import 'actress_db_kind.dart';
 import 'actress_generic_db.dart';
 import 'actress_models.dart';
 import 'actress_working_db.dart';
+import 'video_db_normalize.dart';
 
 /// 还没有导入数据库：女优库只读 .sql 导入落成的内部工作库
 /// （2026-11-25 用户令：删本地 .db 读取），文件不存在/为空时开库抛这个错；
@@ -1062,6 +1063,11 @@ class SqfliteActressDatabase implements ActressDatabase {
       _videoLibraryMode = false;
       throw StateError('不是女优库数据库：请导入 .sql 数据库');
     }
+    // 名单快路自愈（汇总表+索引，2026-12-15 加载超时定根）：
+    // 在只读主连接打开前用独立写连接建好，首查直接走汇总
+    // 表，不再对 81 万行现算回退。已建过的文件戳命中直接
+    // 跳过；建不上不挡开库，读侧回退照旧。
+    await ensureActressDbFastPaths(filePath);
     // 主连接 singleInstance: false，不进 sqflite 全局注册表：
     // 这样任何按默认方式同路径开库的代码都拿不到这条共享句柄、
     // 更关不掉它（2026-11-28 database_closed 实证后定的口径：
@@ -3943,7 +3949,7 @@ class SqfliteActressDatabase implements ActressDatabase {
       final rows = await db.rawQuery(
         'SELECT (SELECT COUNT(*) FROM actresses) AS persons, '
         '(SELECT COUNT(*) FROM videos) AS works, '
-        '(SELECT COUNT(DISTINCT cate_id) FROM video_actress) '
+        '${await _hasVideoRollup(db) ? '(SELECT COUNT(*) FROM actress_rollup WHERE works > 0)' : '(SELECT COUNT(DISTINCT cate_id) FROM video_actress)'} '
         'AS with_works',
       );
       return ActressSyncOverview(

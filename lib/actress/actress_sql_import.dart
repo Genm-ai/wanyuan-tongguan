@@ -1140,7 +1140,7 @@ class ActressSqlImporter {
     // 汇总表版本 v2：2026-11-24 头像归并改只接受能加载的地址后，
     // 旧版汇总表里已存的裸域名头像必须重建一次才掉；版本号写进
     // 签名，读侧/再导入时认得出（与旧重建同一口径）。
-    final signature = 'v2:$aCount/$vCount';
+    final signature = 'v3:$aCount/$vCount';
 
     await executor.execute(
       'CREATE TABLE IF NOT EXISTS actress_rollup ('
@@ -1186,21 +1186,25 @@ class ActressSqlImporter {
     } catch (_) {
       // 探不出就按老口径走，下面的查询失败由收尾落库的吞错兜底。
     }
-    final perCate = await executor.query(
-      'SELECT va.cate_id AS cate_id, COUNT(*) AS n, '
+    // v3 口径：按名字 COUNT(DISTINCT vod_id)，同名多行不
+    // 重复计（与名单回退现算、开库自愈同一口径）；v2 按
+    // cate_id 求和会把同名人的同一作品数几遍。
+    final perName = await executor.query(
+      'SELECT a.name AS name, COUNT(DISTINCT va.vod_id) AS n, '
       "${hasPubdate ? 'MAX(v.vod_pubdate)' : "''"} AS d "
-      'FROM video_actress va '
-      'LEFT JOIN videos v ON v.vod_id = va.vod_id '
-      'GROUP BY va.cate_id',
+      'FROM actresses a '
+      'LEFT JOIN video_actress va ON va.cate_id = a.cate_id '
+      "${hasPubdate ? 'LEFT JOIN videos v ON v.vod_id = va.vod_id ' : ''}"
+      'GROUP BY a.name',
     );
     final works = <String, int>{};
     final dates = <String, String>{};
-    for (final row in perCate) {
-      final cateId = row['cate_id']?.toString() ?? '';
-      if (cateId.isEmpty) continue;
-      works[cateId] = (row['n'] as num?)?.toInt() ?? 0;
+    for (final row in perName) {
+      final name = row['name']?.toString() ?? '';
+      if (name.isEmpty) continue;
+      works[name] = (row['n'] as num?)?.toInt() ?? 0;
       final d = row['d']?.toString() ?? '';
-      if (d.isNotEmpty) dates[cateId] = d;
+      if (d.isNotEmpty) dates[name] = d;
     }
     final hasSex = (await executor.query(
       'PRAGMA table_info(actresses)',
@@ -1252,8 +1256,8 @@ class ActressSqlImporter {
       // 头像照样能补进来；同名全是坏地址时留空（列表画圆圈）。
       acc.avatar = preferLoadableAvatar(acc.avatar, avatar);
       if ((row['sex']?.toString() ?? '') == 'male') acc.sex = 'male';
-      acc.works += works[cateId] ?? 0;
-      final d = dates[cateId];
+      acc.works = works[name] ?? 0;
+      final d = dates[name];
       if (d != null && d.compareTo(acc.lastDate) > 0) acc.lastDate = d;
     }
 

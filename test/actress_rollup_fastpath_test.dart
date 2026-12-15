@@ -1,0 +1,150 @@
+// 女优名单快路自愈（2026-12-15 加载超时定根）：在线包/
+// 导入包不带 actress_rollup，壳此前从没建过，名单每次对
+// video_actress 全量现算聚合，真机冷盘超 20 秒整页超时。
+// 本测钉住：自愈建汇总表（同名去重计数）、签名落账、
+// works 索引建成、二次调用签名命中不重建、结构不符不写。
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as path;
+
+import 'package:fqapp/actress/video_db_normalize.dart';
+
+import 'actress_magnet_library_test.dart' show FfiDatabase;
+
+void main() {
+  late Directory dir;
+
+  setUp(() async {
+    dir = await Directory.systemTemp.createTemp('rollup_fastpath_');
+  });
+
+  tearDown(() async {
+    try {
+      await dir.delete(recursive: true);
+    } catch (_) {}
+  });
+
+  Future<FfiDatabase> seedSlim() async {
+    final db = await FfiDatabase.open(path.join(dir.path, 'slim.db'));
+    for (final ddl in const [
+      'CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT)',
+      'CREATE TABLE actresses (cate_id TEXT, name TEXT, avatar TEXT, '
+          'sex TEXT, PRIMARY KEY (cate_id)) WITHOUT ROWID',
+      'CREATE TABLE videos (vod_id TEXT, title TEXT, pic_url TEXT, '
+          'category TEXT, tags TEXT, stills TEXT, '
+          'PRIMARY KEY (vod_id)) WITHOUT ROWID',
+      'CREATE TABLE video_actress (vod_id TEXT, cate_id TEXT, '
+          'PRIMARY KEY (vod_id, cate_id)) WITHOUT ROWID',
+      'CREATE INDEX idx_va_cate ON video_actress(cate_id)',
+    ]) {
+      await db.execute(ddl);
+    }
+    await db.insert('schema_meta', {
+      'key': 'format',
+      'value': 'actress_library_slim',
+    });
+    // 演员甲同名两行，abc-001 在两行下都挂着：去重后 2 部，
+    // 按 cate 求和会数成 3 部。
+    await db.insert('actresses', {
+      'cate_id': '001',
+      'name': '演员甲',
+      'avatar': 'https://img.test/a.jpg',
+      'sex': 'female',
+    });
+    await db.insert('actresses', {
+      'cate_id': '004',
+      'name': '演员甲',
+      'avatar': '',
+      'sex': 'female',
+    });
+    await db.insert('actresses', {
+      'cate_id': '002',
+      'name': '演员乙',
+      'avatar': '',
+      'sex': '',
+    });
+    await db.insert('actresses', {
+      'cate_id': '003',
+      'name': '男演员丙',
+      'avatar': 'https://img.test/c.jpg',
+      'sex': 'male',
+    });
+    for (final id in ['abc-001', 'abc-002', 'def-001']) {
+      await db.insert('videos', {
+        'vod_id': id,
+        'title': id,
+        'pic_url': '',
+        'category': '有码',
+        'tags': '',
+        'stills': '',
+      });
+    }
+    for (final (vod, cate) in [
+      ('abc-001', '001'),
+      ('abc-001', '004'),
+      ('abc-002', '001'),
+      ('def-001', '002'),
+    ]) {
+      await db.insert('video_actress', {'vod_id': vod, 'cate_id': cate});
+    }
+    return db;
+  }
+
+  test('自愈建汇总表：同名去重、签名、works 索引', () async {
+    final db = await seedSlim();
+    addTearDown(db.close);
+    expect(await ensureActressDbFastPathsOnDb(db), isTrue);
+    final rows = await db.rawQuery(
+      'SELECT name, works, sex, avatar FROM actress_rollup '
+      'ORDER BY works DESC, name ASC',
+    );
+    expect(rows.length, 3);
+    expect(rows.first['name'], '演员甲');
+    expect(rows.first['works'], 2, reason: '同名两行同一作品只数一次');
+    expect(rows.first['avatar'], 'https://img.test/a.jpg');
+    final male = rows.firstWhere((r) => r['name'] == '男演员丙');
+    expect(male['works'], 0);
+    expect(male['sex'], 'male');
+    final meta = await db.rawQuery(
+      "SELECT value FROM actress_rollup_meta WHERE key = 'signature'",
+    );
+    expect(meta.first['value'], 'v3:4/4');
+    final indexes = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'index'",
+    );
+    final names = {for (final r in indexes) r['name'].toString()};
+    expect(names, contains('idx_actress_rollup_works'));
+    expect(names, contains('idx_actresses_name'));
+  });
+
+  test('签名命中二次调用不重建', () async {
+    final db = await seedSlim();
+    addTearDown(db.close);
+    expect(await ensureActressDbFastPathsOnDb(db), isTrue);
+    // 手改一行汇总值：签名没变时二次自愈不许把它刷回去，
+    // 证明走的是跳过路而不是每开必重建。
+    await db.execute(
+      "UPDATE actress_rollup SET works = 99 WHERE name = '演员乙'",
+    );
+    expect(await ensureActressDbFastPathsOnDb(db), isTrue);
+    final rows = await db.rawQuery(
+      "SELECT works FROM actress_rollup WHERE name = '演员乙'",
+    );
+    expect(rows.first['works'], 99);
+  });
+
+  test('结构不符不写不抛', () async {
+    final db = await FfiDatabase.open(path.join(dir.path, 'other.db'));
+    addTearDown(db.close);
+    await db.execute('CREATE TABLE foo (id INTEGER)');
+    expect(await ensureActressDbFastPathsOnDb(db), isFalse);
+    final tables = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table'",
+    );
+    expect(
+      {for (final r in tables) r['name'].toString()},
+      isNot(contains('actress_rollup')),
+    );
+  });
+}

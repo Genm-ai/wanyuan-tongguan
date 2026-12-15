@@ -15,6 +15,7 @@ import 'actress_generic_db.dart';
 import 'actress_library_version.dart';
 import 'actress_magnet_library.dart';
 import 'actress_sql_import.dart';
+import 'video_db_normalize.dart';
 
 /// 双库导入服务（2026-11-27 双库批）：统一入口收 .db / .sql /
 /// .sql.gz，落点一律是 imported 槽（App 私有目录固定落点，见
@@ -549,6 +550,18 @@ class ActressDbImportService {
         formatVersion: info.formatVersion,
         coreVersion: info.coreVersion,
       );
+      // 名单快路在激活时建好（汇总表+索引），进演员库首查
+      // 不再现算全表（2026-12-15 加载超时定根）；建不上不
+      // 挡激活，开库自愈还会再试。
+      onProgress?.call(
+        const ActressSqlImportProgress(
+          phase: '正在建女优名单索引',
+          statements: 0,
+          bytesRead: 1,
+          totalBytes: 1,
+        ),
+      );
+      await ensureActressDbFastPaths(importedPath);
       warnings = [
         ...warnings,
         ...await _autoRegisterMagnets(
@@ -790,6 +803,8 @@ class ActressDbImportService {
       formatVersion: info.formatVersion,
       coreVersion: info.coreVersion,
     );
+    reportPhase('正在建女优名单索引', full: true);
+    await ensureActressDbFastPaths(importedPath);
     reportPhase('正在登记分类（大库要等一会儿）', full: true);
     final regWarnings = await _autoRegisterMagnets(
       importedPath,
