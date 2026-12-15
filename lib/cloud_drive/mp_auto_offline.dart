@@ -614,6 +614,40 @@ class MpAutoOfflineStore extends ChangeNotifier {
     await save();
   }
 
+  /// 详情页订阅（2026-12-15 用户令卡片进详情获取磁力
+  /// 自动离线）：订阅开启的同时把详情已取到的优选磁力
+  /// 直接落成等待任务，运行器先交已有磁力、不必再查一
+  /// 遍；没取到磁力也订阅，后台查新等磁力出现自动补。
+  Future<void> subscribeCodeWithMagnet(
+    String code, {
+    String title = '', String movieId = '', String cover = '',
+    String link = '',
+  }) async {
+    await subscribeCode(code, title: title, movieId: movieId, cover: cover);
+    if (link.isEmpty) return;
+    final key = canonicalAvCodeKey(code);
+    final ti = tasks.indexWhere(
+        (t) => t.codeKey == key && t.status == MpTaskStatus.waiting);
+    if (ti >= 0) {
+      if (tasks[ti].link.isEmpty) {
+        tasks[ti] = tasks[ti].copyWith(
+          link: link, message: '磁力已获取，等待提交离线',
+          updatedMs: DateTime.now().millisecondsSinceEpoch,
+        );
+        await save();
+      }
+      return;
+    }
+    if (tasks.any((t) => t.codeKey == key)) return;
+    tasks.insert(0, MpAutoTask(
+      id: 'mp_${key}_${DateTime.now().millisecondsSinceEpoch}',
+      code: code, title: title.isEmpty ? code : title, cover: cover,
+      link: link, message: '磁力已获取，等待提交离线',
+      updatedMs: DateTime.now().millisecondsSinceEpoch,
+    ));
+    await save();
+  }
+
   Future<void> retryTask(String id) async {
     await ensureLoaded();
     tasks = [
@@ -626,6 +660,11 @@ class MpAutoOfflineStore extends ChangeNotifier {
     await save();
   }
 }
+
+/// 详情页一条磁力（带来源标注，页面照来源显示）。
+typedef MpMagnetEntry = ({
+  String source, String name, String url, String sizeLabel,
+});
 
 /// 生产服务：接引擎/演员库/刮削/云端任务，后台定时跑。
 class MpAutoOfflineService {
@@ -775,6 +814,71 @@ class MpAutoOfflineService {
     }
     return out.toList();
   }
+
+  /// 详情页取磁力（2026-12-15 用户令）：本地库 + JavDB
+  /// 接口/网页（有作品 id 时）+ 在线磁力站 LTXlib/JavPK/
+  /// 1wk 全并行、按 infohash 合并去重、带来源标注回页面
+  /// 显示；单源超时封顶、失败只丢该源。订阅时优选一条
+  /// 落任务自动离线（见 store.subscribeCodeWithMagnet）。
+  Future<List<MpMagnetEntry>> magnetsForDiscover(
+    String code, {String movieId = ''}
+  ) async {
+    Future<List<MpMagnetEntry>> guard(
+      Future<List<MpMagnetEntry>> Function() run, int seconds,
+    ) async {
+      try {
+        return await run().timeout(Duration(seconds: seconds));
+      } catch (_) {
+        return const [];
+      }
+    }
+
+    final perSource = await Future.wait([
+      guard(() async => [
+            for (final u
+                in await MagnetImportStore.instance.magnetUrlsForCode(code))
+              (source: '本地库', name: code, url: u, sizeLabel: ''),
+          ], 10),
+      guard(() async {
+        final service =
+            FilmLibraryService(database: SqfliteActressDatabase.instance);
+        final out = <MpMagnetEntry>[];
+        for (final e in await service.entriesForCode(code)) {
+          for (final m in RegExp(r'magnet:\?[^\s$#]+')
+              .allMatches(e.vodPlayUrl)) {
+            out.add((source: '本地库', name: code, url: m.group(0)!,
+                sizeLabel: ''));
+          }
+        }
+        return out;
+      }, 10),
+      if (movieId.isNotEmpty)
+        guard(() async => [
+              for (final m in await JavdbApiClient().movieMagnets(movieId))
+                (source: 'JavDB', name: m.name, url: m.url,
+                    sizeLabel: m.sizeLabel),
+            ], 20),
+      if (movieId.isNotEmpty)
+        guard(() async => [
+              for (final u in await _javdbWebMagnets(movieId))
+                (source: 'JavDB', name: code, url: u, sizeLabel: ''),
+            ], 20),
+      guard(() async => [
+            for (final hit in await MagnetWebClient().searchAll(code))
+              (source: hit.sourceLabel, name: hit.link.name,
+                  url: hit.link.url, sizeLabel: hit.link.sizeLabel),
+          ], 35),
+    ]);
+    final seen = <String>{};
+    return [
+      for (final list in perSource)
+        for (final e in list)
+          if (pan115InfoHashOf(e.url).isNotEmpty &&
+              seen.add(pan115InfoHashOf(e.url)))
+            e,
+    ];
+  }
+
   Future<MpRunResult> runOnce() async {
     if (_running) {
       // 连点订阅多张卡：本轮快照没带上新订阅，排一轮补跑，

@@ -9,15 +9,22 @@ import 'package:flutter/material.dart';
 
 import '../actress/actress_javdb_image.dart';
 import '../actress/actress_models.dart' show canonicalAvCodeKey;
-import '../actress/javdb_api.dart';
+import 'auto_offline.dart' show pickBestOfflineLink;
 import 'mp_auto_offline.dart';
+import 'mp_discover_sources.dart';
 
-/// 发现列表取数（生产 JavDB 最新作品按页取，测试注入假件）。
-typedef MpDiscoverLoader = Future<List<JavdbMovie>> Function(int page);
+/// 发现列表取数（生产多磁力站混合按页取，测试注入假件）。
+typedef MpDiscoverLoader = Future<List<MpDiscoverItem>> Function(int page);
+
+/// 详情页取磁力（生产多源现查，测试注入假件）。
+typedef MpMagnetLoader = Future<List<MpMagnetEntry>> Function(
+    MpDiscoverItem item);
 
 class MpAutoOfflinePage extends StatefulWidget {
-  const MpAutoOfflinePage({super.key, this.discoverLoader, this.runner});
+  const MpAutoOfflinePage(
+      {super.key, this.discoverLoader, this.runner, this.magnetLoader});
   final MpDiscoverLoader? discoverLoader;
+  final MpMagnetLoader? magnetLoader;
 
   /// 查新离线运行（生产自动化离线服务，测试注入假件免真网）。
   final Future<MpRunResult> Function()? runner;
@@ -31,7 +38,7 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
   String _note = '';
   // MP 网站版式：左边分类栏选类，右边视频/任务列表。
   String _category = '发现';
-  List<JavdbMovie> _discover = const [];
+  List<MpDiscoverItem> _discover = const [];
   bool _discoverLoading = true;
   String _discoverError = '';
   int _discoverPage = 0;
@@ -71,25 +78,27 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
     }
     final page = more ? _discoverPage + 1 : 1;
     try {
-      final loader = widget.discoverLoader ??
-          (int p) => JavdbApiClient().latestMovies(page: p);
+      final loader = widget.discoverLoader ?? MpMixedDiscover().loadPage;
       final movies = await loader(page);
       if (!mounted) return;
-      final fresh = [for (final m in movies) if (m.number.isNotEmpty) m];
+      final fresh = [for (final m in movies) if (m.code.isNotEmpty) m];
       setState(() {
+        var added = fresh.length;
         if (more) {
-          final seen = {for (final m in _discover) m.number};
-          _discover = [
-            ..._discover,
+          final seen = {for (final m in _discover) m.codeKey};
+          final news = [
             for (final m in fresh)
-              if (!seen.contains(m.number)) m,
+              if (!seen.contains(m.codeKey)) m,
           ];
+          added = news.length;
+          _discover = [..._discover, ...news];
         } else {
           _discover = fresh;
         }
         _discoverPage = page;
-        // 空页即到底；有货就还能继续翻。
-        _discoverHasMore = fresh.isNotEmpty;
+        // 空页/整页都是已见番号（站方忽略翻页参数回同一
+        // 页）即到底，不无限翻。
+        _discoverHasMore = added > 0;
         _discoverLoading = false;
         _discoverLoadingMore = false;
       });
@@ -116,10 +125,22 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
     });
   }
 
-  Future<void> _subscribeMovie(JavdbMovie m) async {
-    await _store.subscribeCode(m.number,
-        title: m.title, movieId: m.id, cover: m.poster);
+  Future<void> _subscribeMovie(MpDiscoverItem m) async {
+    await _store.subscribeCode(m.code,
+        title: m.title, movieId: m.movieId, cover: m.cover);
     unawaited(_run());
+  }
+
+  /// 点卡进详情页（用户令）：详情里多源取磁力，订阅并
+  /// 自动离线。
+  void _openDetail(MpDiscoverItem m) {
+    unawaited(Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => MpDiscoverDetailPage(
+        item: m,
+        runner: widget.runner,
+        magnetLoader: widget.magnetLoader,
+      ),
+    )));
   }
 
   Future<void> _addCode() async {
@@ -230,7 +251,7 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                     ],
                     const SizedBox(height: 12),
                     if (_category == '发现') ...[
-                      const Text('磁力站 JavDB 最新视频，卡片点订阅自动离线入库'),
+                      const Text('多磁力站混合最新视频（JavDB/JavPK/1wk），点卡进详情取磁力订阅自动离线'),
                       const SizedBox(height: 8),
                       if (_discoverLoading)
                         const Center(child: CircularProgressIndicator())
@@ -259,37 +280,24 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                           itemBuilder: (context, i) {
                             final m = _discover[i];
                             final subscribed = _store.isSubscribed(
-                                'code:${canonicalAvCodeKey(m.number)}');
+                                'code:${canonicalAvCodeKey(m.code)}');
                             return Card(
                               margin: EdgeInsets.zero,
                               clipBehavior: Clip.antiAlias,
                               child: InkWell(
-                                key: ValueKey('mp-discover-${m.number}'),
-                                onTap: subscribed
-                                    ? null
-                                    : () => _subscribeMovie(m),
+                                key: ValueKey('mp-discover-${m.code}'),
+                                onTap: () => _openDetail(m),
                                 child: Column(
                                   crossAxisAlignment:
                                       CrossAxisAlignment.stretch,
                                   children: [
                                     Expanded(
-                                      child: m.poster.isEmpty &&
-                                              m.previewImages.isEmpty
+                                      child: m.cover.isEmpty &&
+                                              m.fallbackCover.isEmpty
                                           ? const Icon(Icons.movie, size: 40)
                                           : ActressNetImage(
-                                              url: m.poster,
-                                              // cover 取不到落 thumb/
-                                              // 剧照，不许没封面。
-                                              fallbackUrl:
-                                                  m.thumbUrl.isNotEmpty &&
-                                                          m.thumbUrl !=
-                                                              m.poster
-                                                      ? m.thumbUrl
-                                                      : (m.previewImages
-                                                              .isEmpty
-                                                          ? ''
-                                                          : m.previewImages
-                                                              .first),
+                                              url: m.cover,
+                                              fallbackUrl: m.fallbackCover,
                                             ),
                                     ),
                                     Padding(
@@ -299,9 +307,7 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                                             CrossAxisAlignment.start,
                                         children: [
                                           Text(
-                                            m.title.isEmpty
-                                                ? m.number
-                                                : m.title,
+                                            m.title.isEmpty ? m.code : m.title,
                                             maxLines: 2,
                                             overflow: TextOverflow.ellipsis,
                                             style: const TextStyle(
@@ -309,13 +315,17 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                                           ),
                                           const SizedBox(height: 4),
                                           Text(
-                                            '${m.number}'
+                                            '${m.code}'
                                             '${m.releaseDate.isEmpty ? '' : ' · ${m.releaseDate}'}'
                                             '${m.hasCnsub ? ' · 中字' : ''}'
-                                            '${m.magnetsCount > 0 ? ' · 磁力${m.magnetsCount}条' : ' · 暂无磁力，订阅等磁力'}',
+                                            '${m.magnetsCount > 0 ? ' · 磁力${m.magnetsCount}条' : ''}',
                                             style: const TextStyle(
                                                 fontSize: 11),
                                           ),
+                                          if (m.sourceText.isNotEmpty)
+                                            Text('来源：${m.sourceText}',
+                                                style: const TextStyle(
+                                                    fontSize: 11)),
                                           const SizedBox(height: 6),
                                           SizedBox(
                                             width: double.infinity,
@@ -325,7 +335,7 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                                                         TextAlign.center)
                                                 : FilledButton(
                                                     key: ValueKey(
-                                                        'mp-subscribe-${m.number}'),
+                                                        'mp-subscribe-${m.code}'),
                                                     onPressed: () =>
                                                         _subscribeMovie(m),
                                                     child: const Text('订阅'),
@@ -418,6 +428,159 @@ class _MpAutoOfflinePageState extends State<MpAutoOfflinePage> {
                   ],
                 ),
               ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// 发现卡片详情页（2026-12-15 用户令）：进页多源获取
+/// 磁力（本地库/JavDB/LTXlib/JavPK/1wk 带来源显示），
+/// 点「订阅并自动离线」优选一条磁力落等待任务并立即跑
+/// 自动化离线提交 115/PikPak；暂无磁力也订阅，后台查
+/// 新等磁力出现自动补链离线。
+class MpDiscoverDetailPage extends StatefulWidget {
+  const MpDiscoverDetailPage({
+    super.key, required this.item, this.runner, this.magnetLoader,
+  });
+  final MpDiscoverItem item;
+  final Future<MpRunResult> Function()? runner;
+  final MpMagnetLoader? magnetLoader;
+  @override
+  State<MpDiscoverDetailPage> createState() => _MpDiscoverDetailPageState();
+}
+
+class _MpDiscoverDetailPageState extends State<MpDiscoverDetailPage> {
+  final _store = MpAutoOfflineStore.instance;
+  List<MpMagnetEntry>? _magnets;
+  String _error = '';
+  String _note = '';
+  bool _subscribing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadMagnets());
+  }
+
+  Future<void> _loadMagnets() async {
+    setState(() { _magnets = null; _error = ''; });
+    try {
+      final loader = widget.magnetLoader ??
+          (MpDiscoverItem item) => MpAutoOfflineService.instance
+              .magnetsForDiscover(item.code, movieId: item.movieId);
+      final magnets = await loader(widget.item);
+      if (!mounted) return;
+      setState(() => _magnets = magnets);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _magnets = const [];
+        _error = '磁力获取失败，订阅后后台自动查新补磁力';
+      });
+    }
+  }
+
+  Future<void> _subscribe() async {
+    if (_subscribing) return;
+    setState(() => _subscribing = true);
+    final item = widget.item;
+    final best = pickBestOfflineLink([
+      for (final e in _magnets ?? const <MpMagnetEntry>[])
+        (name: e.name, url: e.url),
+    ]);
+    await _store.subscribeCodeWithMagnet(
+      item.code, title: item.title, movieId: item.movieId,
+      cover: item.cover, link: best?.url ?? '',
+    );
+    final r = await (widget.runner ??
+        MpAutoOfflineService.instance.runOnce)();
+    if (!mounted) return;
+    setState(() {
+      _subscribing = false;
+      _note = best == null
+          ? '已订阅，暂无磁力，后台查新出现自动离线'
+          : '已订阅并自动离线：${r.message}';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final item = widget.item;
+    return Scaffold(
+      appBar: AppBar(title: Text(item.code)),
+      body: ListenableBuilder(
+        listenable: _store,
+        builder: (context, _) {
+          final subscribed = _store.isSubscribed(
+              'code:${canonicalAvCodeKey(item.code)}');
+          final magnets = _magnets;
+          return ListView(
+            key: const ValueKey('mp-detail-list'),
+            padding: const EdgeInsets.all(12),
+            children: [
+              if (item.cover.isNotEmpty || item.fallbackCover.isNotEmpty)
+                SizedBox(
+                  height: 220,
+                  child: ActressNetImage(
+                    url: item.cover, fallbackUrl: item.fallbackCover),
+                ),
+              const SizedBox(height: 12),
+              Text(item.title.isEmpty ? item.code : item.title,
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 4),
+              Text('${item.code}'
+                  '${item.releaseDate.isEmpty ? '' : ' · ${item.releaseDate}'}'
+                  '${item.hasCnsub ? ' · 中字' : ''}'
+                  '${item.sourceText.isEmpty ? '' : ' · 来源：${item.sourceText}'}'),
+              const SizedBox(height: 16),
+              const Text('磁力（多源获取）',
+                  style: TextStyle(fontWeight: FontWeight.bold)),
+              const SizedBox(height: 8),
+              if (magnets == null)
+                const Row(children: [
+                  SizedBox(width: 18, height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2)),
+                  SizedBox(width: 8),
+                  Text('正在多源获取磁力…'),
+                ])
+              else if (magnets.isEmpty)
+                Text(_error.isEmpty
+                    ? '暂无磁力，订阅后后台查新、磁力出现自动离线'
+                    : _error)
+              else
+                for (final e in magnets)
+                  ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.link),
+                    title: Text(e.name, maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                    subtitle: Text('${e.source}'
+                        '${e.sizeLabel.isEmpty ? '' : ' · ${e.sizeLabel}'}'),
+                  ),
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                child: subscribed && !_subscribing
+                    ? const FilledButton(
+                        key: ValueKey('mp-detail-subscribed'),
+                        onPressed: null, child: Text('已订阅'))
+                    : FilledButton(
+                        key: const ValueKey('mp-detail-subscribe'),
+                        onPressed: _subscribing ? null : _subscribe,
+                        child: Text(_subscribing
+                            ? '订阅离线中…'
+                            : '订阅并自动离线'),
+                      ),
+              ),
+              if (_note.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(_note, key: const ValueKey('mp-detail-note')),
+              ],
             ],
           );
         },
