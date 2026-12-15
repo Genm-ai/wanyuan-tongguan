@@ -35,6 +35,49 @@ void main() {
     expect(items.single.sourceLabels, ['1wk']);
   });
 
+  test('LTXlib列表解析锚卡认番号标题封面日期', () {
+    final items = ltxlibDiscoverOf('''
+      <a href="/movie/JUR-444"><img src="/covers/jur444.jpg">
+      JUR-444 新作甲 神宫寺ナオJUR-444 ★ 4.90 新作甲 神宫寺ナオ · 2025-08-12</a>
+      <a href="/movie/ABC-123"><img data-src="https://img.example/c.jpg">
+      ABC-123 新作乙ABC-123 ★ 4.80 新作乙 · 2026-01-02</a>
+      <a href="/about">关于</a>
+    ''');
+    expect(items.map((e) => e.code), ['JUR-444', 'ABC-123']);
+    expect(items.first.title, '新作甲 神宫寺ナオ');
+    expect(items.first.cover, 'https://ltxlib.dpdns.org/covers/jur444.jpg');
+    expect(items.first.releaseDate, '2025-08-12');
+    expect(items.first.sourceLabels, ['LTXlib']);
+  });
+
+  test('LTXlib内嵌JSON兜底解析', () {
+    final items = ltxlibDiscoverOf(
+      r'{"code":"SONE-351","title":"新作甲","cover":"https:\/\/img.example\/a.jpg","release_date":"2026-12-01"}',
+    );
+    expect(items.single.code, 'SONE-351');
+    expect(items.single.cover, 'https://img.example/a.jpg');
+  });
+
+  test('合并封面优先普通图床JavDB加密图落备用', () {
+    const javdb = MpDiscoverItem(
+      code: 'SONE-351',
+      title: '甲',
+      cover: 'https://tp.spfcas.com/cover.jpg',
+      fallbackCover: 'https://c0.jdbstatic.com/thumb.jpg',
+      sourceLabels: ['JavDB'],
+    );
+    const ltx = MpDiscoverItem(
+      code: 'SONE-351',
+      title: '甲',
+      cover: 'https://img.example/plain.jpg',
+      sourceLabels: ['LTXlib'],
+    );
+    final merged = javdb.mergedWith(ltx);
+    expect(merged.cover, 'https://img.example/plain.jpg');
+    expect(merged.fallbackCover, 'https://tp.spfcas.com/cover.jpg');
+    expect(merged.sourceLabels, ['JavDB', 'LTXlib']);
+  });
+
   test('多站混合交错同番号合并来源互补', () {
     final merged = mpMergeDiscover([
       const [

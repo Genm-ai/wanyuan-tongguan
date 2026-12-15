@@ -48,10 +48,21 @@ class ActressNetImage extends StatelessWidget {
       return _JavdbDecodedImage(url: url, fit: fit, alignment: alignment,
           onRetry: onRetry, fallbackUrl: fallbackUrl);
     }
+    final origin = Uri.tryParse(url);
     return Image.network(
       url,
       fit: fit,
       alignment: alignment,
+      // 普通图床（JavPK/1wk/LTXlib 封面）多有防盗链：带
+      // 浏览器 UA + 同源 Referer，不带常被回绝只剩占位。
+      headers: {
+        'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+            'AppleWebKit/537.36 (KHTML, like Gecko) '
+            'Chrome/126.0 Safari/537.36',
+        if (origin != null && origin.host.isNotEmpty)
+          'Referer': '${origin.scheme}://${origin.host}/',
+      },
       loadingBuilder: (context, child, progress) {
         if (progress == null) return child;
         return const _ImagePlaceholder(loading: true);

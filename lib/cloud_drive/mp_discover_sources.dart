@@ -1,11 +1,12 @@
 /// 自动化离线发现列表多磁力站混合（2026-12-15 用户令
 /// 「多磁力站点混合显示订阅，卡片进详情页获取磁力自动
 /// 离线」）：此前发现只有 JavDB 最新一站。现 JavDB 最新
-/// + JavPK 首页 + 1wk 首页三站并行取列表、轮流交错混合
-/// 显示、同番号合并成一张卡（来源标注叠加，封面/作品 id/
-/// 磁力条数互补），单站挂了其余站照常出卡、全挂才报错。
-/// LTXlib 是 SPA、列表页无服务端卡片，不进列表混合；它
-/// 仍在详情取磁力名单里（MagnetWebClient 三站）。
+/// + JavPK 首页 + 1wk 首页 + LTXlib 首页四站并行取列表、
+/// 轮流交错混合显示、同番号合并成一张卡（来源标注叠加，
+/// 封面/作品 id/磁力条数互补），单站挂了其余站照常出卡、
+/// 全挂才报错。LTXlib（ltxlib.dpdns.org，用户 2026-12-15
+/// 指定加站）首页卡片链 /movie/{番号}，解析认锚卡与内嵌
+/// JSON 两种形态；它同时在详情取磁力名单里。
 /// 卡片结构口径照既有实证：JavPK 文章链 /article/*.html
 /// 标题以 [番号] 打头、图片链同 href；1wk 帖子卡
 /// div.post.grid、详情 /c/、span.time 带番号、正文 atob
@@ -17,11 +18,11 @@ import 'dart:async';
 
 import '../actress/actress_adapter_http.dart' show ContentHttp;
 import '../actress/actress_magnet_web_sources.dart'
-    show MagnetWebFetch, javpkBaseUrl;
+    show MagnetWebFetch, javpkBaseUrl, ltxlibBaseUrl;
 import '../actress/actress_models.dart' show canonicalAvCodeKey;
 import '../actress/actress_onewk_web.dart' show onewkBaseUrl, onewkDecodeBlocks;
 import '../actress/javdb_api.dart'
-    show JavdbApiClient, JavdbMovie, javdbHtmlUnescape;
+    show JavdbApiClient, JavdbMovie, javdbHtmlUnescape, javdbIsImageUrl;
 
 /// 发现卡片（多站归一后的一部作品）。
 class MpDiscoverItem {
@@ -58,27 +59,39 @@ class MpDiscoverItem {
   String get codeKey => canonicalAvCodeKey(code);
   String get sourceText => sourceLabels.join(' · ');
 
-  MpDiscoverItem mergedWith(MpDiscoverItem other) => MpDiscoverItem(
-    code: code,
-    title: title.isNotEmpty ? title : other.title,
-    cover: cover.isNotEmpty ? cover : other.cover,
-    fallbackCover: fallbackCover.isNotEmpty
-        ? fallbackCover
-        : (other.cover.isNotEmpty && other.cover != cover
-              ? other.cover
-              : other.fallbackCover),
-    releaseDate: releaseDate.isNotEmpty ? releaseDate : other.releaseDate,
-    hasCnsub: hasCnsub || other.hasCnsub,
-    magnetsCount: magnetsCount > other.magnetsCount
-        ? magnetsCount
-        : other.magnetsCount,
-    movieId: movieId.isNotEmpty ? movieId : other.movieId,
-    sourceLabels: [
-      ...sourceLabels,
-      for (final s in other.sourceLabels)
-        if (!sourceLabels.contains(s)) s,
-    ],
-  );
+  MpDiscoverItem mergedWith(MpDiscoverItem other) {
+    // 封面优先普通图床直链：JavDB 图床字节带 XOR 加密且
+    // 常被回绝（129/130 实报发现卡与任务列表封面全占位），
+    // 同番号其它站有普通封面时先用它，JavDB 图落备用位。
+    final covers = <String>[
+      cover,
+      other.cover,
+      fallbackCover,
+      other.fallbackCover,
+    ].where((c) => c.isNotEmpty).toSet().toList();
+    final plain = covers.where((c) => !javdbIsImageUrl(c)).toList();
+    final picked = plain.isNotEmpty
+        ? plain.first
+        : (covers.isEmpty ? '' : covers.first);
+    final rest = covers.where((c) => c != picked).toList();
+    return MpDiscoverItem(
+      code: code,
+      title: title.isNotEmpty ? title : other.title,
+      cover: picked,
+      fallbackCover: rest.isEmpty ? '' : rest.first,
+      releaseDate: releaseDate.isNotEmpty ? releaseDate : other.releaseDate,
+      hasCnsub: hasCnsub || other.hasCnsub,
+      magnetsCount: magnetsCount > other.magnetsCount
+          ? magnetsCount
+          : other.magnetsCount,
+      movieId: movieId.isNotEmpty ? movieId : other.movieId,
+      sourceLabels: [
+        ...sourceLabels,
+        for (final s in other.sourceLabels)
+          if (!sourceLabels.contains(s)) s,
+      ],
+    );
+  }
 }
 
 MpDiscoverItem mpDiscoverFromJavdb(JavdbMovie m) => MpDiscoverItem(
@@ -191,6 +204,90 @@ List<MpDiscoverItem> onewkDiscoverOf(String rawHtml) {
   return out;
 }
 
+String _ltxAbs(String url) {
+  final u = javdbHtmlUnescape(url.trim()).replaceAll(r'\/', '/');
+  if (u.startsWith('http')) return u;
+  if (u.startsWith('//')) return 'https:$u';
+  if (u.startsWith('/')) return '$ltxlibBaseUrl$u';
+  return '';
+}
+
+/// LTXlib 列表解析（纯函数）：首页卡片链 /movie/{番号}，
+/// 锚内首图封面、文本「番号 标题 番号 ★评分 标题 演员 ·
+/// 日期」取首段标题与日期；锚卡认不到时认内嵌 JSON 的
+/// code/title/cover 字段。认不到番号不编卡。
+List<MpDiscoverItem> ltxlibDiscoverOf(String html) {
+  final out = <MpDiscoverItem>[];
+  final seen = <String>{};
+  void add(String code, String title, String cover, String date) {
+    final c = code.trim().toUpperCase();
+    if (c.isEmpty || !seen.add(canonicalAvCodeKey(c))) return;
+    out.add(
+      MpDiscoverItem(
+        code: c,
+        title: title.trim(),
+        cover: _ltxAbs(cover),
+        releaseDate: date,
+        sourceLabels: const ['LTXlib'],
+      ),
+    );
+  }
+
+  for (final match in RegExp(
+    r'''<a[^>]+href="(?:https?://[^"/]+)?/movie/([A-Za-z0-9][A-Za-z0-9-]*)[^"]*"[^>]*>([\s\S]*?)</a>''',
+  ).allMatches(html)) {
+    final code = match.group(1)!.toUpperCase();
+    final inner = match.group(2)!;
+    var text = _textOf(inner);
+    if (text.toUpperCase().startsWith(code)) {
+      text = text.substring(code.length).trim();
+    }
+    // 第二次出现番号/评分起是重复段，标题只取首段。
+    final again = text.toUpperCase().indexOf(code);
+    if (again > 0) text = text.substring(0, again).trim();
+    final star = text.indexOf('★');
+    if (star > 0) text = text.substring(0, star).trim();
+    final date =
+        RegExp(r'(\d{4}-\d{2}-\d{2})').allMatches(_textOf(inner)).lastOrNull
+            ?.group(1) ??
+        '';
+    final img = RegExp(
+      r'''<img[^>]+(?:src|data-src|data-original)\s*=\s*["']([^"']+)["']''',
+      caseSensitive: false,
+    ).firstMatch(inner);
+    add(code, text, img?.group(1) ?? '', date);
+  }
+  if (out.isNotEmpty) return out;
+
+  final text = html.replaceAll(r'\/', '/');
+  for (final match in RegExp(
+    r'''"(?:code|number|vod_code)"\s*:\s*"([A-Za-z0-9][A-Za-z0-9-]*)"''',
+  ).allMatches(text)) {
+    final from = match.start - 400 < 0 ? 0 : match.start - 400;
+    final to = match.end + 800 > text.length ? text.length : match.end + 800;
+    final window = text.substring(from, to);
+    String field(List<String> names) {
+      for (final name in names) {
+        final m = RegExp(
+          '"$name"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"',
+        ).firstMatch(window);
+        if (m != null && m.group(1)!.isNotEmpty) {
+          return javdbHtmlUnescape(m.group(1)!);
+        }
+      }
+      return '';
+    }
+
+    add(
+      match.group(1)!,
+      field(const ['title', 'name']),
+      field(const ['cover', 'poster', 'thumb', 'image', 'cover_url']),
+      field(const ['release_date', 'date']),
+    );
+  }
+  return out;
+}
+
 /// 多站混合：各站轮流交错出卡（不让一站霸屏），同番号
 /// 合并一张（来源叠加、字段互补），保首次出现位置。
 List<MpDiscoverItem> mpMergeDiscover(List<List<MpDiscoverItem>> perSource) {
@@ -227,7 +324,7 @@ Future<String> _defaultFetch(String url) => ContentHttp()
     )
     .timeout(const Duration(seconds: 25));
 
-/// 三站并行取一页发现列表。单站失败/超时只丢该站，
+/// 四站并行取一页发现列表。单站失败/超时只丢该站，
 /// 其余照常混合；全站都失败才抛错让页面明示重试。
 class MpMixedDiscover {
   MpMixedDiscover({
@@ -255,6 +352,7 @@ class MpMixedDiscover {
 
     final javpkUrl = page <= 1 ? '$javpkBaseUrl/' : '$javpkBaseUrl/?page=$page';
     final onewkUrl = page <= 1 ? '$onewkBaseUrl/' : '$onewkBaseUrl/?page=$page';
+    final ltxUrl = page <= 1 ? '$ltxlibBaseUrl/' : '$ltxlibBaseUrl/?page=$page';
     final perSource = await Future.wait([
       guard(
         () async => [
@@ -264,6 +362,7 @@ class MpMixedDiscover {
       ),
       guard(() async => javpkDiscoverOf(await _fetch(javpkUrl))),
       guard(() async => onewkDiscoverOf(await _fetch(onewkUrl))),
+      guard(() async => ltxlibDiscoverOf(await _fetch(ltxUrl))),
     ]);
     if (failures >= perSource.length) {
       throw StateError('磁力站列表全部加载失败');
