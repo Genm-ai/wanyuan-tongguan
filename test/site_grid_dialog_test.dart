@@ -47,10 +47,12 @@ class _Host extends StatefulWidget {
     this.entries = _entries,
     this.initialZone = SiteGridZone.builtin,
     this.onDeleteSite,
+    this.enablePluginZone = false,
   });
 
   final List<SiteGridEntry> entries;
   final SiteGridZone initialZone;
+  final bool enablePluginZone;
   final Future<bool> Function(SiteGridEntry entry)? onDeleteSite;
 
   @override
@@ -77,6 +79,7 @@ class _HostState extends State<_Host> {
                   sites: widget.entries,
                   initialZone: widget.initialZone,
                   onDeleteSite: widget.onDeleteSite,
+                  enablePluginZone: widget.enablePluginZone,
                 );
                 setState(() => picked = result);
               },
@@ -263,6 +266,47 @@ void main() {
       await tester.tap(find.text('关闭'));
       await tester.pumpAndSettle();
       expect(find.text('导入影视站'), findsOneWidget);
+    });
+
+    testWidgets('短剧区扩展区站长按卸载：直达确认进回收站', (tester) async {
+      // 2026-12-16 用户报短剧区站点不能长按卸载：短剧站多落
+      // 扩展区，旧口径扩展区长按只提示去插件管理。现三区同口径。
+      await _pumpHost(
+        tester,
+        _Host(
+          entries: const [
+            (
+              id: 'p-drama',
+              name: '扩展短剧站',
+              zone: SiteGridZone.plugin,
+              group: SiteGridGroup.shortDrama,
+            ),
+            (
+              id: 'p-drama-2',
+              name: '邻短剧站',
+              zone: SiteGridZone.plugin,
+              group: SiteGridGroup.shortDrama,
+            ),
+          ],
+          initialZone: SiteGridZone.plugin,
+          enablePluginZone: true,
+          onDeleteSite: (_) async => true,
+        ),
+      );
+      await _openDialog(tester);
+      await tester.ensureVisible(find.text('扩展短剧站'));
+      await tester.pumpAndSettle();
+      await tester.longPress(find.text('扩展短剧站'));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('卸载插件站点'), findsOneWidget);
+      expect(find.textContaining('「扩展短剧站」'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey('site-grid-delete-confirm-ok')),
+      );
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('扩展短剧站'), findsNothing);
+      expect(find.text('邻短剧站'), findsOneWidget);
+      expect(SiteRecycleBin.instance.count, 1);
     });
 
     testWidgets('编辑态上下可滑动选站：长按才拖动，不吃滚动', (tester) async {

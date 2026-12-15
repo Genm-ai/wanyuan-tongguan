@@ -11,7 +11,8 @@ import 'package:fqapp/widgets/site_grid_dialog.dart';
 /// 选站弹窗插件区测试（2026-11-27 新布局：插件区只留显示）：
 /// 三区渲染（区签带插件区）、切到插件区能看到已装插件站卡、点卡
 /// 能选中返回；市场区段不在弹窗里、无插件添加按钮、长按插件卡
-/// 不弹卸载（市场与管理全套在「我的 → 插件管理」页，见
+/// 直达卸载确认进回收站（2026-12-16 短剧区长按卸载放开；市场
+/// 与安装管理全套在「我的 → 插件管理」页，见
 /// plugin_inline_section_test.dart）。插件仓库用临时目录 + 内存
 /// prefs + 假 probe，不碰真网络。文件 IO 是真异步：按本树口径
 /// 用 runAsync 真时间轮询等待。
@@ -181,24 +182,23 @@ void main() {
     expect(dialogResult, 'idj_demo');
   });
 
-  testWidgets('长按插件站卡不弹卸载、插件仍在', (tester) async {
+  testWidgets('长按插件站卡直达卸载确认，确认进回收站', (tester) async {
     await tester.runAsync(() => store.installBundleText(bundleText()));
     await openDialog(tester, initialZone: SiteGridZone.plugin);
     final row = find.byKey(const ValueKey('site-grid-row-idj_demo'));
     await pumpUntilFound(tester, row);
+    await tester.ensureVisible(row);
+    await tester.pumpAndSettle();
     await tester.longPress(row);
-    // 给可能的异步卸载流留出跑完的时间窗：确认框始终不许出现。
-    // （插件站长按只提示去「我的 → 插件管理」，绝不许在弹窗里卸包。）
-    for (var i = 0; i < 10; i++) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 100)),
-      );
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(
-        find.byKey(const ValueKey('plugin-uninstall-confirm')),
-        findsNothing,
-      );
-    }
+    await tester.pump(const Duration(milliseconds: 400));
+    // 与内置/导入区同口径：直接弹被按住那个站的卸载确认。
+    expect(find.text('卸载插件站点'), findsOneWidget);
+    await tester.tap(
+      find.byKey(const ValueKey('site-grid-delete-confirm-ok')),
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    // 进回收站软删：列表消失，插件本体还没真删（清空才真删）。
+    expect(row, findsNothing);
     final installed = await tester.runAsync(() => store.listInstalled());
     expect(installed, hasLength(1));
   });

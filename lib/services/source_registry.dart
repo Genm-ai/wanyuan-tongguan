@@ -2747,6 +2747,36 @@ class SourceRegistry {
     return true;
   }
 
+  /// 真卸载一个登记站（2026-12-16 用户报短剧区站点不能长按
+  /// 卸载定根：短剧站多落扩展区，旧口径扩展区长按只提示去
+  /// 插件管理、弹窗里卸不了）。指针型插件站（Hope/idj/WASM）
+  /// 登记行只是指针，只摘行会被对账复活——必须卸插件本体再
+  /// 对账摘行；其余形态走 [removeCustom]（删登记/文件/墓碑）。
+  Future<void> uninstallSiteEntry(String id) async {
+    await load();
+    final row = customById(id);
+    final pluginId = row?.extra['pluginId'] as String? ?? '';
+    switch (row?.kind) {
+      case SourceKind.hopePlugin:
+        if (pluginId.isNotEmpty) await hopeStore.uninstall(pluginId);
+        await syncHopePluginSites();
+        // 对账没摘干净（pluginId 缺失等）时兜底摘行，不留野行。
+        if (customById(id) != null) await removeCustom(id);
+      case SourceKind.idjPlugin:
+        if (pluginId.isNotEmpty) await idjStore.uninstall(pluginId);
+        await syncIdjPluginSites();
+        if (customById(id) != null) await removeCustom(id);
+      case SourceKind.wasmPlugin:
+        if (pluginId.isNotEmpty) {
+          await PluginManager.instance.uninstall(pluginId);
+        }
+        await syncWasmPluginSites();
+        if (customById(id) != null) await removeCustom(id);
+      default:
+        await removeCustom(id);
+    }
+  }
+
   Future<void> removeCustom(String id) async {
     await load();
     final removed = customById(id);

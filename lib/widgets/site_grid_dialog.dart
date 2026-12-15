@@ -27,11 +27,11 @@ import 'package:fqapp/widgets/xp/xp_dialog_shell.dart';
 ///
 /// 插件区是用户 2026-11-26 新令（推翻 2026-11-24「不要插件系统」
 /// 的旧令）：安卓与 iOS 同一界面结构，选站由两区变三区。
-/// 2026-11-27 新布局令：插件区在本弹窗里只保留显示——已装插件站
-/// 能看、能点、能播；插件市场与已装插件管理（安装、卸载、启停、
-/// 添加本地包/远程源）全套在「我的」页内嵌插件管理区段
-/// （mine_plugin_section.dart，2026-11-27 20:16 令改为内嵌折叠
-/// 展开），弹窗里不再有市场区段与添加按钮。旧调用点不传
+/// 2026-11-27 新布局令：插件市场与安装管理全套在「我的」页
+/// 内嵌插件管理区段，弹窗里不再有市场区段与添加按钮；已装
+/// 插件站能看、能点、能播，长按卸载与内置/导入区同口径
+/// （2026-12-16 用户报短剧区站点不能长按卸载后放开，短剧
+/// 站多落扩展区）。旧调用点不传
 /// `enablePluginZone` 时仍是两区，行为不变。
 enum SiteGridZone { builtin, import, plugin }
 
@@ -119,15 +119,12 @@ String? resolveCurrentSiteId(String? currentId, List<String> visibleIds) {
 /// 可一键装回或从外部安装、更新、替换。
 /// 返回 true 表示删/卸载成了，弹窗把该行摘掉；false 则行留着。
 Future<bool> deleteSiteGridEntry(SiteGridEntry entry) async {
-  if (entry.zone == SiteGridZone.plugin) {
-    // 插件条目的卸载在「我的 → 插件管理」页走 IdjPluginStore
-    // （删包 + 摘站），弹窗里不挂长按；这里只作兜底：摘掉登记行，
-    // 包由插件管理页处理。
-    await SourceRegistry.instance.removeCustom(entry.id);
-    return true;
-  }
-  if (entry.zone == SiteGridZone.import) {
-    await SourceRegistry.instance.removeCustom(entry.id);
+  if (entry.zone != SiteGridZone.builtin) {
+    // 导入区与扩展区同口径真卸载（2026-12-16 用户报短剧区
+    // 站点不能长按卸载：短剧站多落扩展区，旧口径扩展区长按
+    // 只提示去插件管理）。指针型插件站卸本体防对账复活，
+    // 其余摘登记/文件/墓碑，见 uninstallSiteEntry。
+    await SourceRegistry.instance.uninstallSiteEntry(entry.id);
     return true;
   }
   await SourceRegistry.instance.uninstallBuiltinSite(
@@ -144,8 +141,8 @@ Future<bool> deleteSiteGridEntry(SiteGridEntry entry) async {
 /// 下方，点签或左右滑切区；区内再按短剧 / 视频 / 午夜分组（组标题
 /// 「名 + 空格 + 数」）。搜索框只过滤活动区内的站。长按哪个站点
 /// 就卸载哪个（见 [deleteSiteGridEntry]，确认框由弹窗内弹，导入站
-/// 删、内置站卸载进回收站）；插件站长按只提示去「我的 → 插件
-/// 管理」卸载。编辑态从顶栏「编辑」进（拖动排序/点卡菜单）。
+/// 删、内置/扩展区站卸载进回收站，短剧区站点同口径）。编辑态
+/// 从顶栏「编辑」进（拖动排序/点卡菜单）。
 Future<String?> showSiteGridDialog({
   required BuildContext context,
   required List<SiteGridEntry> sites,
@@ -656,8 +653,7 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
         bool done;
         if (isHikerSiteId(entry.id) && widget.onUninstallHiker != null) {
           done = await widget.onUninstallHiker!(entry);
-        } else if (widget.onDeleteSite != null &&
-            entry.zone != SiteGridZone.plugin) {
+        } else if (widget.onDeleteSite != null) {
           done = await widget.onDeleteSite!(entry);
         } else {
           done = await deleteSiteGridEntry(entry);
@@ -1018,9 +1014,8 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     }
   }
 
-  /// 长按删/藏：先弹确认框（导入站删、内置站藏），确认后调调用方
-  /// 的执行入口；成了就把该行从列表摘掉。插件站不走这里——弹窗
-  /// 插件区只留显示，卸载在「我的 → 插件管理」页（见 _canDelete）。
+  /// 长按删/藏：先弹确认框（导入站删、内置/扩展区站卸载），
+  /// 确认后进回收站，清空回收站才真删（见 _clearRecycleBin）。
   Future<void> _confirmDelete(SiteGridEntry entry) async {
     if (widget.onDeleteSite == null) return;
     final isImport = entry.zone == SiteGridZone.import;
@@ -1029,7 +1024,11 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
       builder: (confirmContext) => XpAlertDialog(
         key: const ValueKey('site-grid-delete-confirm'),
         title: Text(
-          isImport ? '删除导入站' : '卸载内置站点',
+          isImport
+              ? '删除导入站'
+              : entry.zone == SiteGridZone.plugin
+              ? '卸载插件站点'
+              : '卸载内置站点',
           style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
         ),
         content: Text(
@@ -1062,16 +1061,16 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     await _recycleEntries([entry], '长按卸载');
   }
 
-  /// 插件站不走弹窗卸载（管理只留「我的 → 插件管理」一处）；其余站
-  /// 有删/藏执行入口时才挂。
-  bool _canDelete(SiteGridEntry entry) =>
-      entry.zone != SiteGridZone.plugin && widget.onDeleteSite != null;
+  /// 三区同口径：有删/藏执行入口就能长按卸载。扩展区旧口径
+  /// 只提示去插件管理，短剧站多落扩展区等于短剧区卸不了
+  /// （2026-12-16 用户报），现放开与内置/导入区一致。
+  bool _canDelete(SiteGridEntry entry) => widget.onDeleteSite != null;
 
   /// 长按卸载（2026-12-15 用户令恢复以前那个：按住哪个站点就卸载
   /// 哪个）。普通态长按直接弹该站的卸载确认，不再先长按进编辑态
   /// 再点角标；编辑态仍从顶栏「编辑」进，拖动排序与点卡菜单
   /// （爬取/分享/导出/改区）都在编辑态。批量态长按不挂（点卡勾选）。
-  /// 插件站长按只提示去插件管理，不在弹窗里卸包。
+  /// 扩展区站同口径直接卸载。
   VoidCallback? _longPressHandler(SiteGridEntry entry) {
     if (_batchMode || _editMode) return null;
     if (_canHikerMenu(entry)) {
@@ -1081,15 +1080,11 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     if (_canDelete(entry)) {
       return () => unawaited(_confirmDelete(entry));
     }
-    if (entry.zone == SiteGridZone.plugin) {
-      return () => _snackHere('插件站卸载去「我的 → 插件管理」');
-    }
     return null;
   }
 
   /// 海阔条目判定：只在调用方开了并区并给了回调时。海阔条目同在
-  /// 插件区，但不走插件站那套「弹窗不卸载」的口径——长按直接卸
-  /// 该海阔站，分享/导出在编辑态点卡菜单里。
+  /// 插件区，长按直接卸该海阔站，分享/导出在编辑态点卡菜单里。
   bool _canHikerMenu(SiteGridEntry entry) =>
       widget.enableHikerInPluginZone &&
       isHikerSiteId(entry.id) &&
@@ -1194,7 +1189,7 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
                 ),
                 onTap: () => Navigator.pop(menuContext, 'delete'),
               ),
-            if (widget.onUninstallHiker != null)
+            if (hikerMenu && widget.onUninstallHiker != null)
               ListTile(
                 key: const ValueKey('site-grid-hiker-uninstall'),
                 leading: Icon(
@@ -1343,12 +1338,11 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     await _recycleEntries([entry], '长按卸载');
   }
 
-  /// 批量模式下能勾的条目：导入站走真删除、海阔站走真卸载、内置站只
-  /// 隐藏（可在「站源管理」重新打开）；插件区的 idj 插件站卸载仍只在
-  /// 「我的 → 插件管理」（与长按口径一致），不在这里勾。
+  /// 批量模式下能勾的条目：三区同口径（与长按一致），海阔站
+  /// 走海阔真卸载，其余进回收站、清空才真删。
   bool _batchSelectable(SiteGridEntry entry) {
     if (_canHikerMenu(entry)) return true;
-    return entry.zone != SiteGridZone.plugin && widget.onDeleteSite != null;
+    return widget.onDeleteSite != null;
   }
 
   /// 当前区、当前搜索条件下可选的全部条目（全选用）。
@@ -2019,9 +2013,9 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
     );
   }
 
-  /// 插件区本体（只留显示）：只有已装插件的站网格，点卡即选中。
-  /// 市场与管理已搬到「我的 → 插件管理」页，这里不挂市场区段、
-  /// 添加按钮与长按卸载。一个插件都没装时显示空态文案指路。
+  /// 插件区本体：已装插件的站网格，点卡即选中，长按卸载同
+  /// 内置/导入区口径。市场与安装管理在「我的 → 插件管理」页，
+  /// 这里不挂市场区段与添加按钮。没装插件时显示空态文案指路。
   Widget _pluginZoneBody(
     List<SiteGridEntry> filtered,
     List<SiteGridGroup> visibleGroups,
@@ -2266,8 +2260,6 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
                             unawaited(_confirmUninstallHiker(entry));
                           } else if (_canDelete(entry)) {
                             unawaited(_confirmDelete(entry));
-                          } else {
-                            _snackHere('插件站卸载去「我的 → 插件管理」');
                           }
                         },
                         child: Container(
