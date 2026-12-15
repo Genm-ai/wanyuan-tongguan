@@ -1383,9 +1383,15 @@ class _DramaPageState extends ConsumerState<DramaPage>
           (
             id: site.id,
             name: site.name,
-            zone: builtinIds.contains(site.id)
-                ? SiteGridZone.builtin
-                : SiteGridZone.import,
+            zone: SourceRegistry.instance.customById(site.id) != null &&
+                    siteZoneOfEntry(
+                          SourceRegistry.instance.customById(site.id)!,
+                        ) ==
+                        'plugin'
+                ? SiteGridZone.plugin
+                : builtinIds.contains(site.id)
+                    ? SiteGridZone.builtin
+                    : SiteGridZone.import,
             group: SiteGridGroup.shortDrama,
           ),
       ],

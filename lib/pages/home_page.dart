@@ -1606,8 +1606,8 @@ class _HomePageState extends ConsumerState<HomePage> {
     SiteGridZone zoneFor(String siteId) {
       // 插件站登记进了短剧站表（allDramaSites），按登记 kind 改判
       // 插件区，不能跟着站表误判内置区。
-      if (SourceRegistry.instance.customById(siteId)?.kind ==
-          SourceKind.idjPlugin) {
+      final row = SourceRegistry.instance.customById(siteId);
+      if (row != null && siteZoneOfEntry(row) == 'plugin') {
         return SiteGridZone.plugin;
       }
       return builtinIds.contains(siteId)

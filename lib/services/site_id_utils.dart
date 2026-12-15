@@ -27,6 +27,11 @@ const _adultJarKeyAliases = <String, String>{
 
 /// 影视区统一表里的行 id → 核心站 id（分档用的裸 id）。
 String adultSiteIdForUnifiedId(String unifiedId) {
+  // 插件区命名空间：plugin:seed_x / plugin:jar:... 归一前先剥
+  // 前缀，短剧/成人判据与内置同站同口径（登记本身仍隔开）。
+  if (unifiedId.startsWith('plugin:')) {
+    return adultSiteIdForUnifiedId(unifiedId.substring(7));
+  }
   if (unifiedId.startsWith('seed_')) return unifiedId.substring(5);
   if (unifiedId.startsWith('jar:')) {
     final key = unifiedId.split(':').last;

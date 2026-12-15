@@ -941,6 +941,7 @@ class PluginMarketStore {
           source,
           contentType: _contentTypeOf(row.zone),
           fileBaseName: '${manifest.pluginId}_${row.id}',
+          extra: {'siteZone': 'plugin', 'pluginId': manifest.pluginId},
         );
         added++;
       } catch (_) {
@@ -1064,6 +1065,7 @@ class PluginMarketStore {
         row.ext,
         configId: configId,
         contentType: _contentTypeOf(row.zone),
+        extra: {'siteZone': 'plugin', 'pluginId': manifest.pluginId},
       );
       return true;
     } catch (_) {
@@ -1256,7 +1258,12 @@ class PluginMarketStore {
     final removed = <String>[];
     for (final source in registry.custom.toList()) {
       final address = source.address;
-      if (!idForms.any(address.contains)) continue;
+      // 只摘本插件区行，内置同站行永不连累（隔开）。
+      if (source.extra['pluginId'] != entry.pluginId &&
+          !idForms.any(address.contains)) {
+        continue;
+      }
+      if (siteZoneOfEntry(source) == 'builtin') continue;
       try {
         await registry.removeCustom(source.id);
         removed.add(source.name);

@@ -73,14 +73,15 @@ void main() {
       expect(at0[SiteGridZone.import] ?? const [], isEmpty);
     });
 
-    test('非打包态：同一批行全进导入区（基线口径随 bundled 变，不变的是不为 0）', () {
+    test('非打包态：同一批行全进插件区（2026-12-15 分区隔开）', () {
       final rows = buildSqlSiteEntries(sampleStations(), bundled: false);
       final at0 = zoneIds(rows);
       expect(
-        at0[SiteGridZone.import],
-        containsAll(['seed_zzplain1', 'seed_mjv011']),
+        at0[SiteGridZone.plugin],
+        containsAll(['plugin:seed_zzplain1', 'plugin:seed_mjv011']),
       );
       expect(at0[SiteGridZone.builtin] ?? const [], isEmpty);
+      expect(at0[SiteGridZone.import] ?? const [], isEmpty);
     });
 
     test('插件行不吞站点库行：插件区只收插件行，内置区数不变', () {

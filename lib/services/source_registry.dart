@@ -311,19 +311,46 @@ bool isMidnightJarBuiltin(SourceEntry entry) {
   };
 }
 
+/// 登记行所属区（2026-12-15 用户令：内置区与站点安装区隔
+/// 开）：builtin=随包内置，plugin=插件市场安装，import=用户
+/// 自导。extra['siteZone'] 是权威标记；老行没标记时按来源推：
+/// idj/wasm 插件行与非打包站点库行归 plugin，打包站点库行与
+/// builtin 行归 builtin，其余 import。
+String siteZoneOfEntry(SourceEntry entry) {
+  final zone = entry.extra['siteZone'];
+  if (zone == 'builtin' || zone == 'plugin' || zone == 'import') {
+    return zone as String;
+  }
+  if (entry.kind == SourceKind.idjPlugin ||
+      entry.kind == SourceKind.wasmPlugin ||
+      entry.id.startsWith('plugin:')) {
+    return 'plugin';
+  }
+  if (entry.extra['sqlManaged'] == true) {
+    return entry.extra['bundled'] == true ? 'builtin' : 'plugin';
+  }
+  if (entry.extra['builtin'] == true) return 'builtin';
+  return 'import';
+}
+
 /// 站点库行 → 登记条目的纯函数构建（syncSqlSites 的对账 wanted
-/// 来源，单测直接测这里）：条目 id 就用 station.siteId（seed_/
-/// jar: 形态，与旧 ensure* 产出一致，老墓碑/禁用键无缝衔接）；
+/// 来源，单测直接测这里）：内置区条目 id 就用 station.siteId
+/// （seed_/jar: 形态，与旧 ensure* 产出一致，老墓碑/禁用键无
+/// 缝衔接）；插件区条目 id 带 `plugin:` 前缀命名空间——同站
+/// 内置与插件各注册各的、互不覆盖（2026-12-15 用户令）。
 /// 只动 extra['sqlManaged'] == true 的行由 syncSqlSites 负责。
 /// 代码本体不进 extra（只存路径指针，见评估报告第 2 节铁律）。
-/// [bundled] 为真（当前装载的是包内打包站点库）时给每行加
-/// `extra['bundled']=true` 标记，影视区分区据此把打包站计入
-/// 内置区；不改 `builtin`（会撞 load() 一次性迁移摘行与第四
-/// 路排除逻辑）。
+/// [bundled] 为真（包内打包站点库）时给每行加
+/// `extra['bundled']=true` 标记；不改 `builtin`（会撞 load()
+/// 一次性迁移摘行与第四路排除逻辑）。
 List<SourceEntry> buildSqlSiteEntries(
   List<SiteLibraryStation> stations, {
   bool bundled = false,
+  String? zone,
 }) {
+  final effectiveZone = zone ?? (bundled ? 'builtin' : 'plugin');
+  String entryId(String siteId) =>
+      effectiveZone == 'plugin' ? 'plugin:$siteId' : siteId;
   final entries = <SourceEntry>[];
   for (final station in stations) {
     final rawType = station.contentType;
@@ -339,7 +366,7 @@ List<SourceEntry> buildSqlSiteEntries(
             : SourceKind.legadoImport;
         entries.add(
           SourceEntry(
-            id: station.siteId,
+            id: entryId(station.siteId),
             name: station.name,
             kind: kind,
             address: station.fileName ?? '',
@@ -352,6 +379,7 @@ List<SourceEntry> buildSqlSiteEntries(
               'contentType': contentType,
               'builtin': false,
               'sqlManaged': true,
+              'siteZone': effectiveZone,
               if (bundled) 'bundled': true,
               'sqlCanon': station.canonId,
               // 站点库自带的成人标记：内置站自动分类（site_category）
@@ -369,7 +397,7 @@ List<SourceEntry> buildSqlSiteEntries(
         final extPath = station.extFilePath;
         entries.add(
           SourceEntry(
-            id: station.siteId,
+            id: entryId(station.siteId),
             name: station.name,
             kind: SourceKind.jarImport,
             address: jar.asset,
@@ -388,6 +416,7 @@ List<SourceEntry> buildSqlSiteEntries(
               'contentType': contentType,
               'builtin': false,
               'sqlManaged': true,
+              'siteZone': effectiveZone,
               if (bundled) 'bundled': true,
               'sqlCanon': station.canonId,
               // 站点库自带的成人标记：内置站自动分类（site_category）
@@ -928,6 +957,8 @@ class SourceRegistry {
   /// 行与裸行同站多形）。归一 id、seedId、sqlCanon 任一命中已卸载
   /// 模块即算。模块表未装载时 isUninstalled 恒假，行为与旧版一致。
   bool _isUninstalledBuiltinRow(SourceEntry entry) {
+    // 插件区行与内置区隔开：内置模块卸载不连累插件同站。
+    if (siteZoneOfEntry(entry) == 'plugin') return false;
     if (BuiltinSiteModules.isUninstalled(adultSiteIdForUnifiedId(entry.id))) {
       return true;
     }
@@ -951,6 +982,7 @@ class SourceRegistry {
   /// 用户自导/市场安装行（无 sql/seed/builtin 平行标记）不受闸；
   /// 听读行照常（听读不动）；影视合集解锁后影视行照常。
   bool _isShellStrippedRow(SourceEntry entry) {
+    if (siteZoneOfEntry(entry) == 'plugin') return false;
     if (BuiltinCoreMode.isCoreInstalled) return false;
     final isParallelForm =
         entry.extra['sqlManaged'] == true ||
@@ -997,7 +1029,9 @@ class SourceRegistry {
           entry.extra['builtin'] == true ||
           entry.id.startsWith('seed_') ||
           entry.id.startsWith('jar:');
-      if (!isParallelForm || !_isParallelRowOf(entry, siteId)) {
+      if (siteZoneOfEntry(entry) == 'plugin' ||
+          !isParallelForm ||
+          !_isParallelRowOf(entry, siteId)) {
         kept.add(entry);
         continue;
       }
@@ -1121,6 +1155,10 @@ class SourceRegistry {
     SourceEntry? jarFallback;
     for (final entry in _custom) {
       if (!usable(entry)) continue;
+      if (entry.extra['siteZone'] == 'plugin' ||
+          entry.id.startsWith('plugin:')) {
+        continue;
+      }
       final canon = entry.extra['sqlCanon'];
       final isCanon = canon is String && canon == siteId;
       final isJarKey =
@@ -1182,8 +1220,12 @@ class SourceRegistry {
       // 只出现一次，点裸行走 backingEntryForDramaSite 取客户端。
       // 裸行被用户关掉（非卸载）时对应条目不跟着藏；卸载的平行行
       // 已在上面按墓碑过滤掉。
+      // 插件区行与内置同站各列各的，不被裸行去重吞掉。
+      final isPluginRow =
+          entry.extra['siteZone'] == 'plugin' || entry.id.startsWith('plugin:');
       final seedId = entry.extra['seedId'] as String?;
-      if (seedId != null &&
+      if (!isPluginRow &&
+          seedId != null &&
           seedId.isNotEmpty &&
           listedBareIds.contains(seedId)) {
         continue;
@@ -1192,12 +1234,14 @@ class SourceRegistry {
       // seed_/jar: 平行行不重复露脸（2026-12-15 短剧站表
       // 同名站出现两遍定根）。
       final sqlCanon = entry.extra['sqlCanon'] as String?;
-      if (sqlCanon != null &&
+      if (!isPluginRow &&
+          sqlCanon != null &&
           sqlCanon.isNotEmpty &&
           listedBareIds.contains(sqlCanon)) {
         continue;
       }
-      if (entry.kind == SourceKind.jarImport &&
+      if (!isPluginRow &&
+          entry.kind == SourceKind.jarImport &&
           entry.id.startsWith('jar:') &&
           listedBareIds.contains(
             adultJarKeyToCoreId(entry.id.split(':').last),
@@ -1628,6 +1672,7 @@ class SourceRegistry {
     String? fileBaseName,
     bool oneClick = false,
     String? downloadPath,
+    Map<String, dynamic> extra = const {},
   }) async {
     await load();
     final text = source.trim();
@@ -1671,6 +1716,7 @@ class SourceRegistry {
         if (oneClick) 'oneClick': true,
         'downloadPath': ?downloadPath,
         'contentHash': sha256.convert(utf8.encode(text)).toString(),
+        ...extra,
       },
     );
     _custom = [..._custom, entry];
@@ -2086,6 +2132,7 @@ class SourceRegistry {
     String ext, {
     required String configId,
     ContentType contentType = ContentType.mixed,
+    Map<String, dynamic> extra = const {},
   }) async {
     await load();
     if (!JarBridge.supported) {
@@ -2106,6 +2153,8 @@ class SourceRegistry {
         'md5': md5.trim(),
         'ext': ext.trim(),
         'contentType': contentType.key,
+        ...extra,
+        ...extra,
       },
     );
     _custom = [..._custom, entry];
@@ -2425,49 +2474,77 @@ class SourceRegistry {
   Future<void> _syncSqlSitesImpl() async {
     try {
       await load();
-      final List<SiteLibraryStation> stations;
+      // 双区对账（2026-12-15 用户令：内置区与站点安装区隔
+      // 开）：随包库站登记内置区、插件库站登记插件区（id 带
+      // plugin: 前缀），同站各注册各的。本程只对账实际装载到
+      // 的区，另一区的存量行原样保留、不被本程撤掉或覆盖；
+      // 两区都没装载（未导入）才全撤回名单态。
+      final Map<String, List<SiteLibraryStation>> stationsByZone;
       final bool imported;
-      final bool bundled;
       final bool loadFailed;
       if (debugSqlStationsOverride != null ||
           debugSqlImportedOverride != null ||
           debugSqlBundledOverride != null ||
           debugSqlLoadFailedOverride != null) {
-        stations = debugSqlStationsOverride ?? const [];
+        final bundled = debugSqlBundledOverride ?? false;
+        stationsByZone = {
+          bundled ? 'builtin' : 'plugin': debugSqlStationsOverride ?? const [],
+        };
         imported = debugSqlImportedOverride ?? false;
-        bundled = debugSqlBundledOverride ?? false;
         loadFailed = debugSqlLoadFailedOverride ?? false;
       } else {
-        await SiteLibraryService.instance.load();
-        imported = SiteLibraryService.instance.imported;
-        bundled = SiteLibraryService.instance.isBundledLoad;
-        stations = SiteLibraryService.instance.stations;
-        loadFailed =
-            !imported &&
-            SiteLibraryService.instance.loadFailedWithLibraryOnDisk;
+        final service = SiteLibraryService.instance;
+        await service.load();
+        imported = service.imported;
+        final primaryZone = service.libraryOrigin == 'plugin'
+            ? 'plugin'
+            : 'builtin';
+        stationsByZone = {primaryZone: service.stations};
+        if (service.secondaryStations.isNotEmpty &&
+            service.secondaryOrigin.isNotEmpty) {
+          stationsByZone[service.secondaryOrigin == 'plugin'
+                  ? 'plugin'
+                  : 'builtin'] =
+              service.secondaryStations;
+        }
+        loadFailed = !imported && service.loadFailedWithLibraryOnDisk;
       }
       final wanted = <String, SourceEntry>{};
+      final presentZones = <String>{};
       if (imported) {
         final oldById = {for (final entry in _custom) entry.id: entry};
-        // 空壳模式（默认只番茄红果）：站点库影视/短剧行没装核心包
-        // 或影视合集前不登记；听读照常。核心模式全登记。
-        final builtEntries = buildSqlSiteEntries(stations, bundled: bundled)
-            .where((entry) {
+        final builtEntries = <SourceEntry>[];
+        for (final zoneEntry in stationsByZone.entries) {
+          presentZones.add(zoneEntry.key);
+          builtEntries.addAll(
+            buildSqlSiteEntries(
+              zoneEntry.value,
+              bundled: zoneEntry.key == 'builtin',
+              zone: zoneEntry.key,
+            ).where((entry) {
+              // 空壳模式：内置区影视/短剧行没装核心包或影视合
+              // 集前不登记，听读照常；插件区是用户装的，不受
+              // 空壳闸（装了就该在插件区出现）。
+              if (zoneEntry.key == 'plugin') return true;
               final type = '${entry.extra['contentType'] ?? ''}'.trim();
               return BuiltinCoreMode.allowsLibraryContentType(
                 type,
                 filmUnlocked: _filmSitesUnlocked,
               );
-            })
-            .toList();
-        // 人工删除的站点库行不许对账复活（2026-12-06 用户令：站点列表
-        // 弹窗批量删除／卸载）。墓碑按 id 记；新库里已经不存在这个 id
-        // 时顺手清墓碑，换库/重装库不受历史墓碑影响。
+            }),
+          );
+        }
+        // 人工删除的站点库行不许对账复活（墓碑按带区 id 记，
+        // 删插件行不连累内置同站，反之亦然）；本程装载到的区
+        // 里已不存在的墓碑顺手清掉，另一区墓碑不动。
         if (_deletedSql.isNotEmpty) {
           final presentIds = {for (final entry in builtEntries) entry.id};
           final stale = [
             for (final id in _deletedSql)
               if (!presentIds.contains(id) &&
+                  presentZones.contains(
+                    id.startsWith('plugin:') ? 'plugin' : 'builtin',
+                  ) &&
                   !BuiltinSiteModules.isUninstalled(
                     adultSiteIdForUnifiedId(id),
                   ))
@@ -2479,12 +2556,14 @@ class SourceRegistry {
         }
         for (final entry in builtEntries) {
           if (_deletedSql.contains(entry.id)) continue;
-          // 已卸载内置模块的平行 sql 行不许对账重建（墓碑 id 形态
-          // 猜不全时靠这一道按归一 id 拦）。
-          if (_isUninstalledBuiltinRow(entry)) continue;
+          // 已卸载内置模块的平行 sql 行不许对账重建；插件区行
+          // 不受内置卸载连累（隔开）。
+          if (siteZoneOfEntry(entry) == 'builtin' &&
+              _isUninstalledBuiltinRow(entry)) {
+            continue;
+          }
           final old = oldById[entry.id];
           var merged = entry;
-          // 分类提取后来补进 extra 的真实分类不因对账丢失。
           final extracted = old?.extra['extractedCategories'];
           if (extracted != null) {
             merged = SourceEntry(
@@ -2507,15 +2586,28 @@ class SourceRegistry {
           if (entry.extra['sqlManaged'] == true) entry.id: entry,
       };
       if (!imported && loadFailed && oldSql.isNotEmpty) {
-        // 撤行护栏（2026-11-29 考古定案）：盘上库还在、只是本
-        // 程装载失败——保留存量行原样（内存与落盘都不动），
-        // 不许把一程失败放大成永久全空。库被删/从未导入（文
-        // 件不在）时 loadFailed 为假，照旧撤行回名单态。
+        // 撤行护栏：盘上库还在、只是本程装载失败——保留存量
+        // 行原样，不许把一程失败放大成永久全空。
         return;
       }
-      var changed = oldSql.length != wanted.length;
+      // 本程没装载到的区的存量行保留（隔开：插件库没装载的
+      // 一程不许撤内置行，反之亦然）；与 wanted 同 id 的老行
+      // 以 wanted 为准（老单槽插件行裸 id 与内置行撞 id 时
+      // 摘老行，插件行按 plugin: 前缀重新登记）。
+      final preserved = <SourceEntry>[
+        for (final entry in oldSql.values)
+          if (imported &&
+              !presentZones.contains(siteZoneOfEntry(entry)) &&
+              !wanted.containsKey(entry.id))
+            entry,
+      ];
+      final nextSql = <String, SourceEntry>{
+        for (final entry in preserved) entry.id: entry,
+        ...wanted,
+      };
+      var changed = oldSql.length != nextSql.length;
       if (!changed) {
-        for (final item in wanted.entries) {
+        for (final item in nextSql.entries) {
           final old = oldSql[item.key];
           if (old == null ||
               old.name != item.value.name ||
@@ -2532,7 +2624,7 @@ class SourceRegistry {
       _custom = [
         for (final entry in _custom)
           if (entry.extra['sqlManaged'] != true) entry,
-        ...wanted.values,
+        ...nextSql.values,
       ];
       _registerCustomSites();
       await _persist();
@@ -2559,6 +2651,7 @@ class SourceRegistry {
       'contentType',
       'builtin',
       'sqlManaged',
+      'siteZone',
       'bundled',
       'sqlCanon',
       'hasExplore',

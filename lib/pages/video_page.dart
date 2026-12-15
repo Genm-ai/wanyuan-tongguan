@@ -222,7 +222,7 @@ List<SiteGridEntry> videoZoneSiteEntries(
   final builtinIds = builtinVideoZoneIds(customEntries);
   final pluginIds = <String>{
     for (final entry in customEntries)
-      if (entry.kind == SourceKind.idjPlugin) entry.id,
+      if (siteZoneOfEntry(entry) == 'plugin') entry.id,
   };
   final customById = <String, SourceEntry>{
     for (final entry in customEntries) entry.id: entry,

@@ -1205,6 +1205,21 @@ class SiteLibraryService {
   var _imported = false;
   var _bundledLoad = false;
 
+  /// 主槽站点库来源：bundled=随包内置库，plugin=插件市场装的库
+  /// （含手动导入的库）。内置区与插件安装区隔开（2026-12-15
+  /// 用户令）：两份库各装各的、各注册各的，同站互不覆盖。
+  var _libraryOrigin = 'bundled';
+  String get libraryOrigin => _libraryOrigin;
+
+  /// 副槽站表：主槽是插件库时这里装随包库的站，主槽是随包库
+  /// 时这里装插件库的站。两份库同时存在才有副槽；注册对账按
+  /// 来源分区分开登记（插件行 id 带 plugin: 前缀）。
+  var _secondaryStations = <SiteLibraryStation>[];
+  var _secondaryOrigin = '';
+  List<SiteLibraryStation> get secondaryStations =>
+      List.unmodifiable(_secondaryStations);
+  String get secondaryOrigin => _secondaryOrigin;
+
   /// 直读态标记：本会话的站点是靠包内资产纯 Dart 直读装出
   /// 的（盘上 .db 缺失或 sqflite 装库链在该设备走不通时）。
   /// 为真且已有站时，非强制 load() 不许把直读成果冲回名单
@@ -1353,6 +1368,13 @@ class SiteLibraryService {
       LiveSources.sqlSources = [];
       return;
     }
+    // 主槽来源：盘上有插件库文件即插件区主槽，否则随包内置。
+    // ensure 链装完会再按实际装的那份校正。
+    _libraryOrigin =
+        await File('${dir.path}/plugin_site_library.sql.gz').exists() ||
+            await File('${dir.path}/plugin_site_library.sql').exists()
+        ? 'plugin'
+        : 'bundled';
     final stat = await dbFile.stat();
     final stamp = '${stat.modified.millisecondsSinceEpoch}:${stat.size}';
     if (!force && _imported && _stamp == stamp) return;
@@ -2393,7 +2415,14 @@ class SiteLibraryService {
   }
 
   Future<void> _ensureBundledSiteLibraryLoadedInner() async {
-    final asset = await _loadBundledAssetBytes();
+    // 内置区与插件安装区隔开（2026-12-15 用户令）：随包库与
+    // 插件库各装各的。主槽走原装载链（插件库优先，直播/站表
+    // 口径不变），另一份进副槽只解析站表供注册对账分开登记，
+    // 同站两份都在、互不覆盖。此前单槽插件库顶掉随包库，
+    // 内置站整批被插件行覆盖/挤出内置区。
+    final plugin = await _loadPluginSiteLibraryBytes();
+    final bundled = await _loadBundledAssetOnlyBytes();
+    final asset = plugin ?? bundled;
     if (asset == null) {
       // 2026-12-08：影视区站点剥离后随包不再有站点库，插件的库也还没装。
       // 这时把老机器上导入过的库文件清掉一次（只删库与索引，代码文件
@@ -2401,21 +2430,132 @@ class SiteLibraryService {
       await _purgeStaleLibraryOnce();
       return;
     }
-    if (await _ensureWithAsset(asset)) return;
-    // 插件市场装来的旧站点库优先于随包库（_loadBundledAssetBytes
-    // 口径）：旧库一旦装载失败（损坏/旧 schema/校验不过），旧
-    // 逻辑每程都只重试同一份旧库，随包新库永远轮不到，种子/jar
-    // 站整批不可用且无自愈（2026-12-15 短剧区 95% 打不开定根
-    // 之一）。失败即换随包资产再装一程；随包也没有或与已试的
-    // 同一份就不重复。
-    final bundled = await _loadBundledAssetOnlyBytes();
-    if (bundled == null) return;
-    if (sha256.convert(bundled.bytes).toString() ==
-        sha256.convert(asset.bytes).toString()) {
+    final primaryOrigin = plugin != null ? 'plugin' : 'bundled';
+    final primarySha = sha256.convert(asset.bytes).toString();
+    final other = plugin != null ? bundled : null;
+    final otherOrigin = plugin != null ? 'bundled' : '';
+    Future<void> loadSecondary() async {
+      if (other == null) {
+        _secondaryStations = [];
+        _secondaryOrigin = '';
+        return;
+      }
+      if (sha256.convert(other.bytes).toString() == primarySha) {
+        // 两份是同一份库（插件装的就是随包同版）：只登记一份，
+        // 不人为造同站双行。
+        _secondaryStations = [];
+        _secondaryOrigin = '';
+        return;
+      }
+      await _loadSecondaryStations(other, otherOrigin);
+    }
+
+    if (await _ensureWithAsset(asset)) {
+      _libraryOrigin = primaryOrigin;
+      await loadSecondary();
+      return;
+    }
+    // 插件市场装来的旧站点库装载失败（损坏/旧 schema/校验不
+    // 过）：换随包资产装主槽（2026-12-15 短剧区 95% 打不开
+    // 定根之一），插件库仍尝试进副槽，装不出就只有内置区，
+    // 不再整批不可用。
+    if (bundled == null ||
+        sha256.convert(bundled.bytes).toString() == primarySha) {
+      _libraryOrigin = primaryOrigin;
+      await loadSecondary();
       return;
     }
     AppLog.w('site-library', '插件站点库装载失败，回落随包站点库重装');
     await _ensureWithAsset(bundled);
+    _libraryOrigin = 'bundled';
+    if (plugin != null) {
+      await _loadSecondaryStations(plugin, 'plugin');
+    }
+  }
+
+  /// 副槽装载：只解析转储+落盘代码文件拿站表，不动主槽状态
+  /// （imported/直播/戳全归主槽）。站表索引缓存按内容 sha 落
+  /// 独立文件，冷启不重解析几十 MB 转储。失败只清副槽、留痕，
+  /// 不挡主槽。
+  Future<void> _loadSecondaryStations(
+    ({Uint8List bytes, bool gzipped}) asset,
+    String origin,
+  ) async {
+    try {
+      final assetSha = sha256.convert(asset.bytes).toString();
+      if (_secondaryOrigin == origin && _secondaryStations.isNotEmpty) {
+        return;
+      }
+      final dir = await _libraryDir();
+      await dir.create(recursive: true);
+      final cacheFile = File('${dir.path}/stations_index_secondary.json');
+      try {
+        if (await cacheFile.exists()) {
+          final raw = jsonDecode(await cacheFile.readAsString());
+          if (raw is Map &&
+              raw['format'] == _stationCacheFormat &&
+              '${raw['asset_sha256'] ?? ''}' == assetSha &&
+              raw['stations'] is List) {
+            final stations = <SiteLibraryStation>[];
+            var usable = true;
+            for (final entry in raw['stations'] as List) {
+              if (entry is! Map) {
+                usable = false;
+                break;
+              }
+              final station = _stationFromCache(entry);
+              final codePath = station.codeFilePath;
+              if (codePath != null && !await File(codePath).exists()) {
+                usable = false;
+                break;
+              }
+              stations.add(station);
+            }
+            if (usable && stations.isNotEmpty) {
+              _secondaryStations = stations;
+              _secondaryOrigin = origin;
+              return;
+            }
+          }
+        }
+      } catch (_) {}
+      final dump = await parseSiteLibrarySqlDump(
+        Stream.value(asset.bytes),
+        gzipped: asset.gzipped,
+      );
+      validateSiteLibraryDumpRows(dump);
+      final codeBySite = {
+        for (final row in dump.codeRows) '${row['site_id']}': row,
+      };
+      final sortedRows = [...dump.stationRows]
+        ..sort((a, b) {
+          final bySort = ((a['sort_order'] as num?)?.toInt() ?? 0).compareTo(
+            (b['sort_order'] as num?)?.toInt() ?? 0,
+          );
+          if (bySort != 0) return bySort;
+          return '${a['name'] ?? ''}'.compareTo('${b['name'] ?? ''}');
+        });
+      final stations = await _materializeAll(dir, sortedRows, codeBySite);
+      _secondaryStations = stations;
+      _secondaryOrigin = origin;
+      try {
+        await cacheFile.writeAsString(
+          jsonEncode({
+            'format': _stationCacheFormat,
+            'asset_sha256': assetSha,
+            'stations': [
+              for (final station in stations) _stationToCache(station),
+            ],
+          }),
+          flush: true,
+        );
+      } catch (_) {}
+      AppLog.i('site-library', '副槽站点库装载完成（$origin，${stations.length} 站）');
+    } catch (error) {
+      AppLog.w('site-library', '副槽站点库装载失败，只留主槽', error: error);
+      _secondaryStations = [];
+      _secondaryOrigin = '';
+    }
   }
 
   /// 只读随包资产（不读插件库），给插件库失败回落用。

@@ -223,7 +223,7 @@ void main() {
     expect(entries, hasLength(4));
     final byId = {for (final e in entries) e.id: e};
 
-    final py = byId['seed_missav']!;
+    final py = byId['plugin:seed_missav']!;
     expect(py.kind, SourceKind.pyImport);
     expect(py.address, 'missav.py');
     expect(py.extra['path'], '/tmp/sql/missav.py');
@@ -234,12 +234,12 @@ void main() {
     expect(py.extra['sqlCanon'], 'missav');
     expect(py.extra.containsKey('hasExplore'), isFalse);
 
-    final legado = byId['seed_legado1']!;
+    final legado = byId['plugin:seed_legado1']!;
     expect(legado.kind, SourceKind.legadoImport);
     expect(legado.extra['hasExplore'], isTrue);
     expect(legado.extra['verifyNote'], '出口未验');
 
-    final jar = byId['jar:zakatv:ZakaTest']!;
+    final jar = byId['plugin:jar:zakatv:ZakaTest']!;
     expect(jar.kind, SourceKind.jarImport);
     expect(jar.extra['configId'], 'zakatv');
     expect(jar.extra['className'], 'com.github.catvod.spider.ZakaTest');
@@ -249,7 +249,7 @@ void main() {
     expect(jar.extra.containsKey('extPath'), isFalse);
     expect(jar.extra['sqlManaged'], isTrue);
 
-    final yt = byId['jar:youtube:YouTube']!;
+    final yt = byId['plugin:jar:youtube:YouTube']!;
     expect(yt.extra['configId'], 'youtube');
     expect(yt.extra['jarUrl'], 'asset:assets/jars/youtube.jar');
     expect(yt.extra['md5'], youtubeJarMd5);
@@ -281,13 +281,15 @@ void main() {
     final py = registry.customById('seed_missav')!;
     expect(py.extra['sqlManaged'], isTrue);
     expect(py.extra['bundled'], isTrue);
-    // 关掉打包标记再对账：标记被撤（extra 变化触发重写）。
+    // 切到插件区对账：插件行另登记（plugin: 前缀、无 bundled
+    // 标记），内置行保留不被覆盖（2026-12-15 分区隔开）。
     registry.debugSqlBundledOverride = false;
     await registry.syncSqlSites();
     expect(
-      registry.customById('seed_missav')!.extra.containsKey('bundled'),
+      registry.customById('plugin:seed_missav')!.extra.containsKey('bundled'),
       isFalse,
     );
+    expect(registry.customById('seed_missav')!.extra['bundled'], isTrue);
   });
 
   test('syncSqlSites：导入建 SQL 行、未导入全撤，用户行不动', () async {
@@ -295,26 +297,26 @@ void main() {
     registry.debugSqlImportedOverride = true;
     await registry.syncSqlSites();
     var ids = registry.custom.map((e) => e.id).toSet();
-    expect(ids.contains('seed_missav'), isTrue);
-    expect(ids.contains('seed_legado1'), isTrue);
-    expect(ids.contains('jar:zakatv:ZakaTest'), isTrue);
-    expect(ids.contains('jar:youtube:YouTube'), isTrue);
+    expect(ids.contains('plugin:seed_missav'), isTrue);
+    expect(ids.contains('plugin:seed_legado1'), isTrue);
+    expect(ids.contains('plugin:jar:zakatv:ZakaTest'), isTrue);
+    expect(ids.contains('plugin:jar:youtube:YouTube'), isTrue);
     expect(ids.contains('import_user1'), isTrue);
     expect(ids.contains('import_userjar'), isTrue);
 
     // 用户关掉的 SQL 站，对账不复活。
-    await registry.setCustomEnabled('seed_missav', false);
+    await registry.setCustomEnabled('plugin:seed_missav', false);
     await registry.syncSqlSites();
-    expect(registry.customById('seed_missav')!.enabled, isFalse);
-    await registry.setCustomEnabled('seed_missav', true);
+    expect(registry.customById('plugin:seed_missav')!.enabled, isFalse);
+    await registry.setCustomEnabled('plugin:seed_missav', true);
 
     registry.debugSqlImportedOverride = false;
     await registry.syncSqlSites();
     ids = registry.custom.map((e) => e.id).toSet();
-    expect(ids.contains('seed_missav'), isFalse);
-    expect(ids.contains('seed_legado1'), isFalse);
-    expect(ids.contains('jar:zakatv:ZakaTest'), isFalse);
-    expect(ids.contains('jar:youtube:YouTube'), isFalse);
+    expect(ids.contains('plugin:seed_missav'), isFalse);
+    expect(ids.contains('plugin:seed_legado1'), isFalse);
+    expect(ids.contains('plugin:jar:zakatv:ZakaTest'), isFalse);
+    expect(ids.contains('plugin:jar:youtube:YouTube'), isFalse);
     expect(ids.contains('import_user1'), isTrue);
     expect(ids.contains('import_userjar'), isTrue);
   });
