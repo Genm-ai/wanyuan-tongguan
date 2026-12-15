@@ -6,6 +6,7 @@ import 'auth/tg_group_auth_page.dart';
 import 'services/audio_downloader.dart';
 import 'hiker/hiker_sites.dart';
 import 'widgets/desktop_app_frame.dart';
+import 'widgets/arc_bottom_nav_bar.dart';
 import 'widgets/grouped_bottom_nav_bar.dart';
 import 'widgets/reader/reader_material_localizations.dart';
 import 'services/native_player.dart';
@@ -1283,8 +1284,28 @@ class _RootShellState extends State<RootShell>
       final navRadius = navFloating
           ? BorderRadius.circular(28)
           : BorderRadius.vertical(top: Radius.circular(navTokens.navRadius));
-      // 实验版分组底栏：首页|多媒体|短剧(中间全屏流)|阅读|我的。
-      final Widget navBar = kHmysUi
+      // 测试版弧形导航（2026-12-15 用户令）：底栏只留
+      // 首页|短剧流(中间播放圆钮)|我的，长按中间圆钮弹出
+      // 半圆弧形导航转动选其余页签。测试版整树与鉴权版
+      // 同版覆盖，只差导航；鉴权版仍分组底栏不变。
+      // 分组底栏：首页|多媒体|短剧(中间全屏流)|阅读|我的。
+      final Widget navBar = kHmysTest
+          ? ArcBottomNavBar(
+              selectedId: _pageTabIds[_index],
+              selectedColor: eink ? Colors.black : HomePalette.accent,
+              unselectedColor: navUnselectedColor,
+              indicatorColor: eink
+                  ? Colors.black
+                  : HomePalette.accent.withValues(
+                      alpha: glassDark ? navTokens.navIndicatorAlpha : 0.12,
+                    ),
+              onSelect: (id) => _selectTab(_pageTabIds.indexOf(id)),
+              onSelectDrama: (fullscreenFeed) {
+                requestDramaEntry(fullscreenFeed: fullscreenFeed);
+                _selectTab(_pageTabIds.indexOf('drama'));
+              },
+            )
+          : kHmysUi
           ? GroupedBottomNavBar(
               selectedId: _pageTabIds[_index],
               selectedColor: eink ? Colors.black : HomePalette.accent,

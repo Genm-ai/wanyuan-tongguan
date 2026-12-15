@@ -9,7 +9,11 @@ import 'shell_only.dart';
 /// - [kHmysTest]（身份）：仅测试仓构建带
 ///   `--dart-define=HMYS_TEST=true`（Gradle 侧 HMYS_TEST=1 同步
 ///   换包名 com.hongmeng.yingshi + 应用名「鸿蒙影视」），免鉴权
-///   休眠、与正式版共存。正式版不带此 define：包名
+///   休眠、与正式版共存。2026-12-15 用户令测试版整树以鉴权版
+///   修复过的同版覆盖、只差导航：测试版底栏三页签（首页/
+///   短剧流/我的）+ 长按中间播放圆钮半圆弧形导航转动选其余
+///   页签（arc_bottom_nav_bar），鉴权版仍分组底栏。正式版不带
+///   此 define：包名
 ///   com.hongmeng.shijie、应用名「鸿蒙视界」不变（覆盖装数据
 ///   不丢），TG 群鉴权/签到门/包名签名自检全保留照常锁。
 /// - 空壳版（SHELL_ONLY）不走测试版界面，口径不变。
