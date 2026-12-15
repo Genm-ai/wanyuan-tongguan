@@ -15,8 +15,13 @@ import 'plugin_manager.dart';
 ///
 /// 书号/章号一律带 `wasm:<pluginId>:` 命名空间（12.92 治理
 /// 口径），防与番茄书、原有书源、其他插件同号串书架/历史/
-/// 离线缓存。插件未声明的能力诚实报错，不假装通。
-class PluginContentClient extends DramaSiteContentClient {
+/// 离线缓存。插件未声明的能力诚实报错，不假装通；只声明
+/// search/detail/chapters/content、没声明 discover 的插件是
+/// 合法形态（规格明许），走 searchOnly 站内搜索，不拿 catalog
+/// 撞 discover 把换站整页打死（2026-12-15 用户报障：核心站能
+/// 听读、换一个小说站就报未声明 discover）。
+class PluginContentClient extends DramaSiteContentClient
+    implements SearchOnlyContentClient {
   PluginContentClient(
     this.plugin, {
     PluginManager? manager,
@@ -27,10 +32,18 @@ class PluginContentClient extends DramaSiteContentClient {
     invokeOverride,
   }) : _invoke =
            invokeOverride ??
-           ((op, request) =>
-               (manager ?? PluginManager.instance).invokeOp(plugin, op, request));
+           ((op, request) => (manager ?? PluginManager.instance).invokeOp(
+             plugin,
+             op,
+             request,
+           ));
 
   final InstalledPlugin plugin;
+
+  @override
+  bool get searchOnly =>
+      !plugin.capabilities.contains('discover') &&
+      plugin.capabilities.contains('search');
   final Future<Map<String, dynamic>> Function(
     String op,
     Map<String, dynamic> request,
@@ -76,6 +89,11 @@ class PluginContentClient extends DramaSiteContentClient {
 
   @override
   Future<List<DramaSiteCategory>> categories() async {
+    // 没 discover 的插件没有发现频道可探：分类条只给「搜索」，
+    // 单源页据 searchOnly 画站内搜索框。
+    if (!plugin.capabilities.contains('discover')) {
+      return [const DramaSiteCategory('search', '搜索')];
+    }
     // meta 探测发现频道；插件没实现 meta/没给频道时退单分类，
     // discover 不带 channel 约束照常取数。
     try {
@@ -98,6 +116,12 @@ class PluginContentClient extends DramaSiteContentClient {
 
   @override
   Future<DramaSiteCatalogPage> catalog(String categoryId, int page) async {
+    // 没声明 discover 就没有目录可取：回空页不抛错。首页轮播、
+    // 统一浏览、源检测等 catalog 调用方都按空处理，不再整页
+    // 报「未声明 discover 能力」；进书走 search。
+    if (!plugin.capabilities.contains('discover')) {
+      return const DramaSiteCatalogPage(items: [], hasMore: false);
+    }
     final channel = (categoryId.isEmpty || categoryId == 'all')
         ? 'featured'
         : categoryId;
@@ -136,9 +160,7 @@ class PluginContentClient extends DramaSiteContentClient {
   @override
   Future<DramaSiteDetail> detail(String seriesId) async {
     final bookId = _rawBookId(seriesId);
-    final detail = await _invoke('detail', {
-      'bookId': bookId,
-    });
+    final detail = await _invoke('detail', {'bookId': bookId});
     final episodes = <DramaSiteEpisode>[];
     String? cursor;
     // 目录分页全量拉（上限 20 页防插件死循环回游标）。

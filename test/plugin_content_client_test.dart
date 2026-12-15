@@ -150,6 +150,39 @@ void main() {
       );
     });
 
+    test(
+      '只声明 search/detail/chapters/content：searchOnly，目录不撞 discover',
+      () async {
+        final calls = <String>[];
+        final client = PluginContentClient(
+          _plugin(['search', 'detail', 'chapters', 'content']),
+          invokeOverride: (op, request) async {
+            calls.add(op);
+            if (op == 'search') {
+              return {
+                'items': [
+                  {'bookId': 'b7', 'title': '搜到的书'},
+                ],
+                'hasMore': false,
+              };
+            }
+            throw StateError('unexpected op $op');
+          },
+        );
+        expect(client.searchOnly, isTrue);
+        final categories = await client.categories();
+        expect(categories.single.id, 'search');
+        expect(categories.single.name, '搜索');
+        final page = await client.catalog('search', 1);
+        expect(page.items, isEmpty);
+        expect(page.hasMore, isFalse);
+        expect(calls, isEmpty);
+        final found = await client.search('搜到的书');
+        expect(found.single.title, '搜到的书');
+        expect(calls, ['search']);
+      },
+    );
+
     test('未声明 search 能力搜索回空、不假调用', () async {
       var called = false;
       final client = PluginContentClient(

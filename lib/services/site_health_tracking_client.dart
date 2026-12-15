@@ -17,11 +17,16 @@ import 'site_health.dart';
 ///   抛与 drama_site_play 同文案的 StateError（原行为是在建会话时
 ///   抛，这里在首次代理请求时抛，同为诚实失败、不会静默回空）。
 class SiteHealthTrackingClient extends DramaSiteContentClient
-    implements LocalProxyCapable {
+    implements LocalProxyCapable, SearchOnlyContentClient {
   SiteHealthTrackingClient({required this.siteId, required this.inner});
 
   final String siteId;
   final DramaSiteContentClient inner;
+
+  @override
+  bool get searchOnly =>
+      inner is SearchOnlyContentClient &&
+      (inner as SearchOnlyContentClient).searchOnly;
 
   @override
   Future<List<DramaSiteCategory>> categories() => inner.categories();

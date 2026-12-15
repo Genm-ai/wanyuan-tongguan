@@ -184,6 +184,16 @@ abstract interface class LocalProxyCapable {
   Future<LocalProxyResponse?> localProxy(Uri uri);
 }
 
+/// 只有搜索、没有发现/分类目录的书源（WASM 插件只声明
+/// search/detail/chapters/content、Legado 书源没给发现规则）。
+/// 单源页据此直接给站内搜索框，不拿 catalog 去撞不存在的
+/// discover 能力把整页打成错误页；搜到的书照常进详情、阅读器
+/// 与自带朗读。独立接口而非基类成员：十多个 implements 客户端
+/// 不必跟着补实现。
+abstract interface class SearchOnlyContentClient {
+  bool get searchOnly;
+}
+
 abstract class DramaSiteContentClient {
   Future<List<DramaSiteCategory>> categories();
   Future<DramaSiteCatalogPage> catalog(String categoryId, int page);
@@ -200,12 +210,18 @@ abstract class DramaSiteContentClient {
 /// 作品点开后的 detail/play/search 仍走原站。女优卡因此先出作品
 /// 网格、再进作品详情；海阔 @rule 子页则由海阔客户端在
 /// catalog(folderId) 内求值成同一网格。
-class FolderDrillContentClient extends DramaSiteContentClient {
+class FolderDrillContentClient extends DramaSiteContentClient
+    implements SearchOnlyContentClient {
   FolderDrillContentClient(this.delegate, this.rootId, this.rootName);
 
   final DramaSiteContentClient delegate;
   final String rootId;
   final String rootName;
+
+  @override
+  bool get searchOnly =>
+      delegate is SearchOnlyContentClient &&
+      (delegate as SearchOnlyContentClient).searchOnly;
 
   @override
   Future<List<DramaSiteCategory>> categories() async => [

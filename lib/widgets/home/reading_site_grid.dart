@@ -59,6 +59,21 @@ class _ReadingSiteGridState extends State<ReadingSiteGrid> {
   String? _error;
   bool _errorIsTimeout = false;
 
+  /// 只有搜索、没有发现页的书源（WASM 插件未声明 discover /
+  /// Legado 没给发现规则）：本页直接给站内搜索框，搜到的书
+  /// 照常进详情、阅读器与自带朗读，不再整页报能力错误。
+  bool _searchOnly = false;
+  bool _searching = false;
+  bool _searched = false;
+  String? _searchError;
+  final TextEditingController _searchController = TextEditingController();
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -73,6 +88,10 @@ class _ReadingSiteGridState extends State<ReadingSiteGrid> {
       // 的目录冒充新源（首页按源 + 分类给网格换 Key 时 State 本就
       // 重建，这里是同 Key 直改 siteId 的兜底）。
       _client = null;
+      _searchOnly = false;
+      _searched = false;
+      _searchError = null;
+      _searchController.clear();
     }
     if (oldWidget.siteId != widget.siteId ||
         oldWidget.categoryId != widget.categoryId) {
@@ -113,6 +132,21 @@ class _ReadingSiteGridState extends State<ReadingSiteGrid> {
           _hasMore = false;
           _loading = false;
           _error = '该站源当前不可用';
+        });
+        return;
+      }
+      _searchOnly =
+          client is SearchOnlyContentClient &&
+          (client as SearchOnlyContentClient).searchOnly;
+      if (_searchOnly) {
+        // 没有发现页可拉：停在站内搜索态等用户输词，不走目录
+        // 缓存、不撞不存在的 discover 能力。已搜出的结果在
+        // 同源重建时保留（_searched 时不清空）。
+        setState(() {
+          if (!_searched) _items = [];
+          _hasMore = false;
+          _loading = false;
+          _error = null;
         });
         return;
       }
@@ -207,10 +241,118 @@ class _ReadingSiteGridState extends State<ReadingSiteGrid> {
     }
   }
 
+  Future<void> _runSearch() async {
+    final query = _searchController.text.trim();
+    if (query.isEmpty || _searching) return;
+    setState(() {
+      _searching = true;
+      _searchError = null;
+    });
+    try {
+      final client = await _resolveClient();
+      if (!mounted) return;
+      if (client == null) throw StateError('该站源当前不可用');
+      final items = await client
+          .search(query)
+          .timeout(const Duration(seconds: 45));
+      if (!mounted) return;
+      final seen = <String>{};
+      setState(() {
+        _items = [
+          for (final item in items)
+            if (item.id.isNotEmpty && seen.add(item.id)) item,
+        ];
+        _searched = true;
+        _searching = false;
+        _hasMore = false;
+      });
+    } on TimeoutException {
+      if (!mounted) return;
+      setState(() {
+        _searching = false;
+        _searched = true;
+        _searchError = '搜索超时，请重试';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _searching = false;
+        _searched = true;
+        _searchError = e is StateError ? e.message : '搜索失败，请重试';
+      });
+    }
+  }
+
+  Widget _searchHeader(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(homeGutter, 12, homeGutter, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            key: const ValueKey('reading-site-search-field'),
+            controller: _searchController,
+            textInputAction: TextInputAction.search,
+            onSubmitted: (_) => _runSearch(),
+            decoration: InputDecoration(
+              hintText: '输入书名或作者，在本站搜索',
+              prefixIcon: const Icon(Icons.search),
+              suffixIcon: _searching
+                  ? const Padding(
+                      padding: EdgeInsets.all(12),
+                      child: SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    )
+                  : IconButton(
+                      key: const ValueKey('reading-site-search-button'),
+                      icon: const Icon(Icons.arrow_forward),
+                      tooltip: '搜索',
+                      onPressed: _runSearch,
+                    ),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '这个书源没有发现页，搜到的书打开后可阅读、也可听读。',
+            style: TextStyle(color: moyiMutedOnDark, fontSize: 12),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_loading) {
       return const SliverToBoxAdapter(child: HomeFeedLoading());
+    }
+    if (_searchOnly && _items.isEmpty) {
+      return SliverMainAxisGroup(
+        slivers: [
+          SliverToBoxAdapter(child: _searchHeader(context)),
+          SliverToBoxAdapter(
+            child: _searchError != null
+                ? HomeFeedError(
+                    headline: '没搜成',
+                    message: _searchError!,
+                    detail: '',
+                    onRetry: _runSearch,
+                  )
+                : HomeFeedEmpty(
+                    title: _searched ? '本站没搜到' : '搜书开始阅读',
+                    message: _searched ? '换个书名或作者再试试' : '输入书名或作者，在本站搜索',
+                    actionLabel: _searched ? '重新搜索' : '搜索',
+                    onRefresh: _runSearch,
+                  ),
+          ),
+        ],
+      );
     }
     if (_error != null && _items.isEmpty) {
       return SliverToBoxAdapter(
@@ -236,6 +378,7 @@ class _ReadingSiteGridState extends State<ReadingSiteGrid> {
     final scaler = MediaQuery.textScalerOf(context);
     return SliverMainAxisGroup(
       slivers: [
+        if (_searchOnly) SliverToBoxAdapter(child: _searchHeader(context)),
         // 卡宽按 sliver 实际拿到的横向约束算，不信调用方传的
         // gridWidth：格子真实宽度由约束决定（视口宽 - 两侧
         // homeGutter 内边距），mainAxisExtent 却按 gridWidth 推
@@ -310,7 +453,7 @@ class _ReadingSiteGridState extends State<ReadingSiteGrid> {
                       ),
                     )
                   : Text(
-                      '没有更多了',
+                      _searchOnly ? '点开书籍即可阅读、听读' : '没有更多了',
                       style: TextStyle(color: moyiMutedOnDark, fontSize: 12),
                     ),
             ),

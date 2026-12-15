@@ -476,7 +476,8 @@ bool isChallengePage(String body) {
   return markers.any(lower.contains);
 }
 
-class LegadoContentClient implements DramaSiteContentClient {
+class LegadoContentClient
+    implements DramaSiteContentClient, SearchOnlyContentClient {
   LegadoContentClient(
     this.siteId,
     this.source, {
@@ -486,6 +487,12 @@ class LegadoContentClient implements DramaSiteContentClient {
   final String siteId;
   final LegadoSource source;
   final http.Client _client;
+
+  /// 没给发现规则、只给搜索地址的书源：单源页直接站内搜索，
+  /// 不画一个永远空的「全部」目录。
+  @override
+  bool get searchOnly =>
+      source.exploreEntries.isEmpty && source.searchUrl.trim().isNotEmpty;
 
   Map<String, String> get _headers {
     final raw = source.header.trim();
@@ -674,7 +681,13 @@ class LegadoContentClient implements DramaSiteContentClient {
   @override
   Future<List<DramaSiteCategory>> categories() async {
     final entries = source.exploreEntries;
-    if (entries.isEmpty) return [const DramaSiteCategory('all', '全部')];
+    if (entries.isEmpty) {
+      return [
+        searchOnly
+            ? const DramaSiteCategory('search', '搜索')
+            : const DramaSiteCategory('all', '全部'),
+      ];
+    }
     return [
       for (final entry in entries)
         DramaSiteCategory(entry.id, entry.title),

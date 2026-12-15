@@ -50,11 +50,25 @@ class _FakeReadingClient implements DramaSiteContentClient {
   Future<List<DramaSiteItem>> search(String query) async => const [];
 }
 
+class _FakeSearchOnlyClient extends _FakeReadingClient
+    implements SearchOnlyContentClient {
+  _FakeSearchOnlyClient() : super({});
+
+  final List<String> searchCalls = [];
+
+  @override
+  bool get searchOnly => true;
+
+  @override
+  Future<List<DramaSiteItem>> search(String query) async {
+    searchCalls.add(query);
+    return const [DramaSiteItem(id: 'b1', title: '搜到的听读书', cover: '')];
+  }
+}
+
 Widget _host(ReadingSiteGrid grid) {
   return MaterialApp(
-    home: Scaffold(
-      body: CustomScrollView(slivers: [grid]),
-    ),
+    home: Scaffold(body: CustomScrollView(slivers: [grid])),
   );
 }
 
@@ -133,9 +147,7 @@ void main() {
     expect(find.text('全部里的书'), findsNothing);
   });
 
-  testWidgets('漫画区单源态：按所选漫画源 + 当前分类取目录并渲染', (
-    tester,
-  ) async {
+  testWidgets('漫画区单源态：按所选漫画源 + 当前分类取目录并渲染', (tester) async {
     final client = _FakeReadingClient({
       ('all', 1): ['一拳超人', '咒术回战'],
       ('all', 2): ['第二页漫画'],
@@ -161,6 +173,34 @@ void main() {
     await tester.pumpAndSettle();
     expect(client.catalogCalls, [('all', 1), ('all', 2)]);
     expect(find.text('第二页漫画'), findsOneWidget);
+  });
+
+  testWidgets('只有搜索的书源：不拉目录，站内搜书出结果', (tester) async {
+    final client = _FakeSearchOnlyClient();
+    await tester.pumpWidget(
+      _host(
+        ReadingSiteGrid(
+          siteId: 'wasm_plugin:org.demo.books',
+          zone: ReadingZone.novel,
+          categoryId: 'search',
+          gridWidth: 360,
+          client: client,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(client.catalogCalls, isEmpty);
+    expect(find.text('搜书开始阅读'), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('reading-site-search-field')),
+      '听读书',
+    );
+    await tester.tap(find.byKey(const ValueKey('reading-site-search-button')));
+    await tester.pumpAndSettle();
+    expect(client.searchCalls, ['听读书']);
+    expect(find.text('搜到的听读书'), findsOneWidget);
+    expect(find.text('点开书籍即可阅读、听读'), findsOneWidget);
   });
 
   testWidgets('目录为空时给空态，不冒充有内容', (tester) async {
