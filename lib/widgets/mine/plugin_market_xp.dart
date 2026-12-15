@@ -206,8 +206,24 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
     for (final entry in _entries.where((e) => e.installable)) {
       if (entry.zone.isEmpty) continue;
       names.add(entry.zone);
+      // Hope 新插件单开专区（2026-12-15 用户令「新的插件要
+      // 分类」）：与内容分类双归属，专区集中找新插件，
+      // 影视/短剧/小说/漫画/直播里也照常出现。
+      if (entry.isHope) names.add(kMarketHopeCategory);
     }
-    const order = ['全部插件', '内核', '影视', '短剧', '直播', '听书', '小说', '漫画', 'idj', 'enc'];
+    const order = [
+      '全部插件',
+      kMarketHopeCategory,
+      '内核',
+      '影视',
+      '短剧',
+      '直播',
+      '听书',
+      '小说',
+      '漫画',
+      'idj',
+      'enc',
+    ];
     final list = <String>[];
     for (final name in order) {
       if (names.contains(name)) list.add(name);
@@ -226,7 +242,7 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
       _entries.where((entry) {
         // 市场只列能真正装进本版的站点插件，别的分类不混进来。
         if (!entry.installable) return false;
-        if (_category != '全部插件' && entry.zone != _category) return false;
+        if (!entry.matchesMarketCategory(_category)) return false;
         if (keyword.isEmpty) return true;
         return entry.name.toLowerCase().contains(keyword) ||
             entry.pluginId.toLowerCase().contains(keyword);

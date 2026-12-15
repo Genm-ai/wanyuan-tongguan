@@ -180,6 +180,17 @@ class MarketPluginEntry {
   /// app/env 是运行时组件不是插件，市场不再列出（分类已删）。
   bool get isRemovedCategory => category == 'app' || category == 'env';
 
+  /// 市场分类筛选（2026-12-15 用户令「新的插件要分类」）：
+  /// Hope 新插件单开「Hope插件」专区，与内容分类双归属——
+  /// 在专区里能集中找 133 个新插件，卡片仍标影视/短剧/
+  /// 小说/漫画/直播内容类；切到内容分类时它们也照常出现，
+  /// 不因单开专区从原分类消失。
+  bool matchesMarketCategory(String marketCategory) {
+    if (marketCategory == '全部插件') return true;
+    if (marketCategory == kMarketHopeCategory) return isHope;
+    return zone == marketCategory;
+  }
+
   /// FXPK 包的载荷形态（见 [fxpKindOfPluginId]）；idj 文本包
   /// 不是 FXPK、返回空串。
   String get fxpKind => isFxp ? fxpKindOfPluginId(pluginId) : '';
@@ -239,6 +250,10 @@ class MarketPluginEntry {
     );
   }
 }
+
+/// Hope 新插件在插件市场的专区名（与内容分类双归属，
+/// 见 [MarketPluginEntry.matchesMarketCategory]）。
+const String kMarketHopeCategory = 'Hope插件';
 
 /// 「新」标签的近期窗口：updatedAt 在最近这么多天内算新上架/新更新
 /// （游戏商城口径，2026-12-09 用户令）。

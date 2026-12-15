@@ -82,6 +82,27 @@ void main() {
     expect(film.zone, '影视');
     expect(entry('小说').zone, '小说');
     expect(entry('直播').zone, '直播');
+    // 新插件分类（2026-12-15 用户令）：Hope 专区与内容分类
+    // 双归属，专区只收 Hope、内容分类里照常出现。
+    expect(film.matchesMarketCategory(kMarketHopeCategory), isTrue);
+    expect(film.matchesMarketCategory('影视'), isTrue);
+    expect(film.matchesMarketCategory('全部插件'), isTrue);
+    expect(film.matchesMarketCategory('小说'), isFalse);
+    expect(entry('小说').matchesMarketCategory(kMarketHopeCategory), isTrue);
+    final py = MarketPluginEntry.fromJson({
+      'pluginId': 'com.fanren.plugin.py.demo',
+      'name': '演示站',
+      'version': '1.0.0',
+      'url': 'packages/demo.exe',
+      'format': 'fxp1',
+      'sha256': '',
+      'size': 1,
+      'stations': 1,
+      'category': '影视',
+      'updatedAt': '2026-12-15',
+    })!;
+    expect(py.matchesMarketCategory(kMarketHopeCategory), isFalse);
+    expect(py.matchesMarketCategory('影视'), isTrue);
   });
 
   test('镜像回旧索引判旧不倒退，空日期不误判', () {
