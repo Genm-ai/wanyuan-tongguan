@@ -28,13 +28,13 @@ class _FakeGateway implements HotUpdateGateway {
 }
 
 void main() {
-  test('不可用网关全链静默，手动检查明说未带更新器', () async {
+  test('不可用网关全链静默，手动检查明说不支持', () async {
     final service = HotUpdateService();
     await service.checkAutomatically();
     expect(service.state.value.phase, HotUpdatePhase.unavailable);
     final state = await service.checkManually();
     expect(state.phase, HotUpdatePhase.unavailable);
-    expect(state.message, contains('未带热更新器'));
+    expect(state.message, contains('不支持热更新'));
   });
 
   test('有补丁下载落盘进待重启，补丁号齐', () async {
@@ -81,9 +81,99 @@ void main() {
 
   test('版本展示带补丁号', () {
     expect(HotUpdateService.versionLabel('2026.12.134', null), '2026.12.134');
-    expect(
-      HotUpdateService.versionLabel('2026.12.134', 3),
-      '2026.12.134·补丁3',
+    expect(HotUpdateService.versionLabel('2026.12.134', 3), '2026.12.134·补丁3');
+  });
+
+  HotPatchEntry entry({
+    String flavor = 'auth',
+    int base = 202612133,
+    int patch = 1,
+    String flutter = '3.50.0',
+  }) => HotPatchEntry(
+    flavor: flavor,
+    baseVersionCode: base,
+    patch: patch,
+    flutterVersion: flutter,
+    urls: const ['https://example.invalid/libapp.so'],
+    sha256: 'a' * 64,
+    size: 1024,
+  );
+
+  test('清单条目解析：镜像并入下载地址，坏条目丢弃', () {
+    final parsed = HotPatchEntry.fromJson(<String, Object?>{
+      'flavor': 'auth',
+      'baseVersionCode': 202612133,
+      'patch': 2,
+      'flutter': '3.50.0',
+      'url': 'https://github.com/x/libapp.so',
+      'mirrors': ['https://gh-proxy.com/https://github.com/x/libapp.so'],
+      'sha256': 'A' * 64,
+      'size': 2048,
+    });
+    expect(parsed, isNotNull);
+    expect(parsed!.urls.length, 2);
+    expect(parsed.sha256, 'a' * 64);
+    expect(HotPatchEntry.fromJson(<String, Object?>{'patch': 1}), isNull);
+    expect(HotPatchEntry.fromJson('junk'), isNull);
+  });
+
+  test('挑补丁：flavor/基线/Flutter 版本全对上才下，取最新号', () {
+    final entries = [
+      entry(patch: 1),
+      entry(patch: 3),
+      entry(patch: 9, flavor: 'test'),
+      entry(patch: 8, base: 202612132),
+      entry(patch: 7, flutter: '3.44.0'),
+    ];
+    final picked = selectHotPatch(
+      entries,
+      flavor: 'auth',
+      baseVersionCode: 202612133,
+      flutterVersion: '3.50.0',
+      installedPatch: 0,
+      blacklist: const {},
     );
+    expect(picked?.patch, 3);
+  });
+
+  test('挑补丁：已装更新或黑名单里的不重复下', () {
+    final entries = [entry(patch: 2), entry(patch: 3)];
+    expect(
+      selectHotPatch(
+        entries,
+        flavor: 'auth',
+        baseVersionCode: 202612133,
+        flutterVersion: '3.50.0',
+        installedPatch: 3,
+        blacklist: const {},
+      ),
+      isNull,
+    );
+    expect(
+      selectHotPatch(
+        entries,
+        flavor: 'auth',
+        baseVersionCode: 202612133,
+        flutterVersion: '3.50.0',
+        installedPatch: 0,
+        blacklist: const {3},
+      )?.patch,
+      2,
+    );
+  });
+
+  test('ELF 闸：arm64 头过，错包/半截挡', () {
+    final head = List<int>.filled(20, 0);
+    head[0] = 0x7F;
+    head[1] = 0x45;
+    head[2] = 0x4C;
+    head[3] = 0x46;
+    head[4] = 2;
+    head[5] = 1;
+    head[18] = 183;
+    expect(isArm64ElfHead(head), isTrue);
+    head[18] = 62; // x86_64
+    expect(isArm64ElfHead(head), isFalse);
+    expect(isArm64ElfHead(head.sublist(0, 10)), isFalse);
   });
 }

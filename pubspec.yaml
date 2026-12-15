@@ -95,12 +95,9 @@ dependencies:
   ffi: ^2.1.4
   audioplayers: ^6.8.1
   share_plus: ^10.1.0
-  # 热更新（2026-12-15 用户令不用重装重启即生效）：Shorebird
-  # 官方补丁通道，网关实现见 lib/services/hot_update.dart。
-  # 普通 flutter build 包里更新器不可用、全链静默；只有
-  # shorebird release 基线包能收补丁。pubspec.lock 待出口恢复
-  # 后 pub get 同步（CI 先行解析，见 android-apk.yml）。
-  shorebird_code_push: ^2.0.7
+  # 热更新（2026-12-15 用户令从仓库热更新）：不用第三方账号，
+  # 补丁 libapp.so 放公开仓库，壳内自研通道见
+  # lib/services/hot_update.dart + HotPatch.kt，无新依赖。
 dev_dependencies:
   integration_test:
     sdk: flutter

@@ -93,4 +93,3 @@ _sessionzip/
 /native/plugin_host/target/
 
 # 热更新 app_id 现生成不入仓（scripts/hot_update.sh）
-shorebird.yaml

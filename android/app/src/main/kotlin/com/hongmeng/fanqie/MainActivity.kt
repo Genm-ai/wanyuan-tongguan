@@ -33,6 +33,10 @@ class MainActivity : FlutterActivity() {
         // Runs before the engine/FlutterLoader starts; configureFlutterEngine is
         // too late to select the process-wide rendering backend.
         RendererCompatibility.configure(it)
+        // 仓库热更新：有已下载补丁就让引擎加载补丁 libapp.so
+        // （filesDir 内，引擎校验后优先于包内），没有/不匹配/
+        // 启动崩溃回滚时不加参数，照常跑包内代码。见 HotPatch.kt。
+        HotPatchStore.shellArg(this)?.let { arg -> it.add(arg) }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -70,6 +74,9 @@ class MainActivity : FlutterActivity() {
         flutterEngine.plugins.add(FairMemoryPlugin())
         // 软件内更新桥（fqapp/appupdate）：读包版本、调系统安装器、开浏览器。
         flutterEngine.plugins.add(AppUpdatePlugin())
+        // 仓库热更新桥（fqapp/hot_patch）：补丁落盘/启动确认/回滚，
+        // 见 HotPatch.kt 与 lib/services/hot_update.dart。
+        flutterEngine.plugins.add(HotPatchPlugin())
         // 启动鉴权身份通道（fqapp/auth）：Dart 侧读自身包名 + 签名证书 SHA-256，
         // 与 TG 鉴权帖比对；不符由 Dart 侧回调 exit 立刻退出进程。
         AuthChannel.register(flutterEngine.dartExecutor.binaryMessenger, this)
