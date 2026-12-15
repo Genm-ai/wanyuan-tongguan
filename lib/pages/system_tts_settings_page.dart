@@ -123,8 +123,9 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
               children: [
                 _bodyText(
                   palette,
-                  '从小说或本地书阅读页点“听书”即可使用。支持已安装的系统 TTS '
-                  '引擎，例如 MultiTTS；音色和联网需求由引擎管理。',
+                  '从小说或本地书阅读页点“听书”即可使用，不管小说来自哪个书源。'
+                  '没装系统 TTS 引擎时自动用自带在线朗读（需要联网）；装了 '
+                  'MultiTTS 等系统引擎也可改选系统引擎，离线可用。',
                 ),
                 const SizedBox(height: 16),
                 if (_error case final error?)

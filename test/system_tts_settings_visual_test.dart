@@ -41,7 +41,7 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('没有朗读引擎时展示 HomeStateView 空态', (tester) async {
+  testWidgets('没有系统引擎时仍可选自带在线朗读', (tester) async {
     await pumpPage(tester, (call) async {
       if (call.method == 'engines') {
         return {'engines': <Object?>[], 'defaultEngine': null};
@@ -50,12 +50,11 @@ void main() {
     });
 
     expect(find.byType(SettingsScaffold), findsOneWidget);
-    expect(find.byType(HomeStateView), findsOneWidget);
-    expect(find.text('没有找到朗读引擎'), findsOneWidget);
-    expect(find.textContaining('请先安装'), findsOneWidget);
+    expect(find.text('没有找到朗读引擎'), findsNothing);
+    expect(find.textContaining('自带在线朗读'), findsWidgets);
   });
 
-  testWidgets('读取引擎失败时展示 HomeStateView 错态并可重试', (tester) async {
+  testWidgets('读取系统引擎失败时退回自带在线朗读不报错', (tester) async {
     var attempts = 0;
     await pumpPage(tester, (call) async {
       if (call.method == 'engines') {
@@ -71,13 +70,9 @@ void main() {
       return null;
     });
 
-    expect(find.byType(HomeStateView), findsOneWidget);
-    expect(find.text('无法读取朗读引擎'), findsOneWidget);
-    expect(find.text('引擎读取失败'), findsOneWidget);
-
-    await tester.tap(find.text('重试'));
-    await tester.pumpAndSettle();
-    expect(attempts, 2);
-    expect(find.text('没有找到朗读引擎'), findsOneWidget);
+    expect(find.text('无法读取朗读引擎'), findsNothing);
+    expect(find.text('没有找到朗读引擎'), findsNothing);
+    expect(find.textContaining('自带在线朗读'), findsWidgets);
+    expect(attempts, 1);
   });
 }

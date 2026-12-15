@@ -438,8 +438,8 @@ class _ListeningSourceSheet extends StatelessWidget {
       _row(
         context,
         icon: LucideIcons.mic,
-        title: '系统朗读',
-        subtitle: '手机已装的 TTS 引擎，离线可用，音色由系统决定',
+        title: '朗读小说',
+        subtitle: '任何书源都能朗读；没装系统 TTS 引擎时用自带在线朗读',
         value: 2,
       ),
     ],

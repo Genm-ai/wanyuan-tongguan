@@ -11,6 +11,7 @@ import 'text_replacement_engine.dart';
 import 'text_replacement_store.dart';
 import 'api_client.dart';
 import 'audio_preferences.dart';
+import 'builtin_tts.dart';
 import 'backend_transport.dart';
 import 'chapter_cache_store.dart';
 import 'chapter_text_formatter.dart';
@@ -27,7 +28,43 @@ class SystemTtsEngine {
 class SystemTts {
   static const _channel = AppMethodChannel('fqapp/system_tts');
   static const _events = AppEventChannel('fqapp/system_tts_events');
-  static final events = _events.receiveBroadcastStream();
+
+  /// 壳自带在线朗读：系统引擎缺失/启动失败时接管，任何书源的小说都能朗读，
+  /// 不再要求手机先装 TTS 引擎（鸿蒙容器里装了也查不到）。
+  static final _builtinSynthesizer = EdgeTtsSynthesizer();
+  static final _builtin = BuiltinTtsEngine(
+    synthesizer: _builtinSynthesizer.call,
+  );
+  static bool _usingBuiltin = false;
+
+  /// 原生与自带引擎的事件合并成一条：朗读会话只认 start/done/error + id，
+  /// 不关心这句是谁念的。
+  static final events = _mergedEvents();
+
+  static Stream<dynamic> _mergedEvents() {
+    late StreamController<dynamic> controller;
+    StreamSubscription<dynamic>? nativeSub;
+    StreamSubscription<dynamic>? builtinSub;
+    controller = StreamController<dynamic>.broadcast(
+      // 同步转发：合并层不许给 range/done 事件多加一跳异步，否则紧跟其后的
+      // 暂停会读到旧偏移，续播位置退回句首。
+      sync: true,
+      onListen: () {
+        nativeSub = _events.receiveBroadcastStream().listen(
+          controller.add,
+          onError: controller.addError,
+        );
+        builtinSub = _builtin.events.listen(controller.add);
+      },
+      onCancel: () async {
+        await nativeSub?.cancel();
+        await builtinSub?.cancel();
+        nativeSub = null;
+        builtinSub = null;
+      },
+    );
+    return controller.stream;
+  }
 
   static Future<T?> _call<T>(String method, [Object? arguments]) => _channel
       .invokeMethod<T>(method, arguments)
@@ -35,9 +72,16 @@ class SystemTts {
 
   static Future<({List<SystemTtsEngine> engines, String? defaultEngine})>
   engines() async {
-    final data = await _call<Map<Object?, Object?>>('engines');
+    Map<Object?, Object?>? data;
+    try {
+      data = await _call<Map<Object?, Object?>>('engines');
+    } catch (_) {
+      // 原生通道不可用也别让设置页死掉：自带引擎恒在列表里可选。
+      data = null;
+    }
     return (
       engines: [
+        const SystemTtsEngine(builtinTtsEnginePackage, builtinTtsEngineLabel),
         for (final item in (data?['engines'] as List? ?? const []))
           if (item is Map)
             SystemTtsEngine(item['package'] as String, item['label'] as String),
@@ -46,25 +90,62 @@ class SystemTts {
     );
   }
 
-  static Future<int> initialize(SystemTtsPreferences prefs) async =>
-      await _call<int>('initialize', {
+  static Future<int> initialize(SystemTtsPreferences prefs) async {
+    _builtinSynthesizer.rate = prefs.rate;
+    if (prefs.engine == builtinTtsEnginePackage) {
+      _usingBuiltin = true;
+      return _builtin.initialize();
+    }
+    try {
+      final maxLength = await _call<int>('initialize', {
         'engine': prefs.engine,
         'rate': prefs.rate,
-      }) ??
-      4000;
+      });
+      _usingBuiltin = false;
+      return maxLength ?? 4000;
+    } on PlatformException catch (e) {
+      // 没装引擎、引擎启动失败、没中文音色：切自带在线朗读，不挡听书。
+      // 其余错误（取消等）照旧上抛，不偷偷换引擎。
+      const fallbackCodes = {
+        'no_engine',
+        'init_failed',
+        'init_timeout',
+        'language_missing',
+      };
+      if (!fallbackCodes.contains(e.code)) rethrow;
+      _usingBuiltin = true;
+      return _builtin.initialize();
+    } on MissingPluginException {
+      _usingBuiltin = true;
+      return _builtin.initialize();
+    }
+  }
 
   /// Speaks [text] as utterance [id]. [queue] appends it behind the utterance
   /// already playing instead of cutting it off, which is what lets one sentence
   /// follow the previous one without a gap.
   static Future<void> speak(String text, String id, {bool queue = false}) =>
-      _call<void>('speak', {'text': text, 'id': id, 'queue': queue});
-  static Future<void> stop() => _call<void>('stop');
+      _usingBuiltin
+      ? _builtin.speak(text, id, queue: queue)
+      : _call<void>('speak', {'text': text, 'id': id, 'queue': queue});
+  static Future<void> stop() =>
+      _usingBuiltin ? _builtin.stop() : _call<void>('stop');
 
   /// Stops the engine but **keeps** the audio focus: a pause must not abandon
   /// the focus, or the system never sends the GAIN that follows a call, and
-  /// `focus_resume` can never bring the narration back.
-  static Future<void> pause() => _call<void>('pause');
-  static Future<void> shutdown() => _call<void>('shutdown');
+  /// `focus_resume` can never bring the narration back. 自带引擎走自己的
+  /// 播放器出声，暂停即停当前句，续播从偏移重念，与系统引擎口径一致。
+  static Future<void> pause() =>
+      _usingBuiltin ? _builtin.stop() : _call<void>('pause');
+  static Future<void> shutdown() async {
+    if (_usingBuiltin) {
+      _usingBuiltin = false;
+      await _builtin.shutdown();
+    } else {
+      await _call<void>('shutdown');
+    }
+  }
+
   static Future<void> openSettings() => _call<void>('settings');
 
   static String errorMessage(Object error) => switch (error) {
