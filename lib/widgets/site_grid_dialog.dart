@@ -11,6 +11,7 @@ import '../services/playlet_share.dart';
 import '../services/site_category.dart';
 import '../services/site_detect_batch.dart';
 import '../services/site_recycle_bin.dart';
+import '../services/midnight_gate.dart';
 import '../services/site_health.dart';
 import '../services/site_thumb_cache.dart';
 import '../services/source_registry.dart';
@@ -96,6 +97,31 @@ typedef SiteGridEntry = ({
   SiteGridZone zone,
   SiteGridGroup group,
 });
+
+/// 站点列表可见条目（2026-12-16 用户令）：内置区删除、不要内置
+/// ——内置区条目不进站点列表；没开 18 不显示成人站点（成人分组
+/// 或 🔞 名）。弹窗与单测共用这一份过滤。
+bool siteGridGroupIsAdult(SiteGridGroup group) =>
+    group == SiteGridGroup.midnight ||
+    group == SiteGridGroup.adultFilmPy ||
+    group == SiteGridGroup.adultFilmJar ||
+    group == SiteGridGroup.adultFilmBook ||
+    group == SiteGridGroup.adultFilmOther ||
+    group == SiteGridGroup.adultNovel ||
+    group == SiteGridGroup.adultAudio ||
+    group == SiteGridGroup.adultComic;
+
+List<SiteGridEntry> visibleSiteGridEntries(
+  List<SiteGridEntry> entries, {
+  required bool adultEnabled,
+}) => [
+  for (final entry in entries)
+    if (entry.zone != SiteGridZone.builtin &&
+        (adultEnabled ||
+            (!siteGridGroupIsAdult(entry.group) &&
+                !MidnightGate.isAdultName(entry.name))))
+      entry,
+];
 
 /// 当前站回落（纯函数，可单测）：当前站还在可见表里就留着；不在了
 /// （弹窗里删/藏了当前站）就回落到可见表首站；表空了回 null，调用方
@@ -338,15 +364,7 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
   bool _adultZone = false;
   bool _editMode = false;
 
-  bool _groupIsAdult(SiteGridGroup group) =>
-      group == SiteGridGroup.midnight ||
-      group == SiteGridGroup.adultFilmPy ||
-      group == SiteGridGroup.adultFilmJar ||
-      group == SiteGridGroup.adultFilmBook ||
-      group == SiteGridGroup.adultFilmOther ||
-      group == SiteGridGroup.adultNovel ||
-      group == SiteGridGroup.adultAudio ||
-      group == SiteGridGroup.adultComic;
+  bool _groupIsAdult(SiteGridGroup group) => siteGridGroupIsAdult(group);
 
   bool _isAdultEntry(SiteGridEntry entry) => _layout.isAdult(
     id: entry.id,
@@ -358,7 +376,10 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
   List<SiteGridEntry> get _visibleEntries {
     final recycled = SiteRecycleBin.instance.ids;
     return [
-      for (final entry in _entries)
+      for (final entry in visibleSiteGridEntries(
+        _entries,
+        adultEnabled: MidnightGate.activated.value,
+      ))
         if (!recycled.contains(entry.id) &&
             !_layout.hiddenDuplicates.contains(entry.id))
           entry,
@@ -720,9 +741,10 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
   }
 
   /// 区号 → 区：0 内置区，1 导入区；启用插件区时 2 是插件区。
+  // 内置区已删除（2026-12-16 用户令不要内置）：只剩导入/扩展区。
   List<SiteGridZone> get _zones => widget.enablePluginZone
-      ? const [SiteGridZone.builtin, SiteGridZone.import, SiteGridZone.plugin]
-      : const [SiteGridZone.builtin, SiteGridZone.import];
+      ? const [SiteGridZone.import, SiteGridZone.plugin]
+      : const [SiteGridZone.import];
 
   /// 插件仓库：注入缝优先，否则用登记表的共用实例。
   IdjPluginStore get _pluginStore =>
@@ -732,7 +754,8 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
 
   List<SiteGridEntry> _zoneEntries(int zone) => [
     for (final entry in _visibleEntries)
-      if (entry.zone == _zones[zone] && _isAdultEntry(entry) == _adultZone)
+      if (entry.zone == _zones[zone] &&
+          _isAdultEntry(entry) == (MidnightGate.activated.value && _adultZone))
         entry,
   ];
 
@@ -1658,7 +1681,7 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
                 ),
               ],
               const SizedBox(height: 8),
-              _adultZoneTabs(),
+              if (MidnightGate.activated.value) _adultZoneTabs(),
               const SizedBox(height: 8),
               _zoneTabs(),
               const SizedBox(height: 8),
@@ -1926,18 +1949,15 @@ class _SiteGridDialogState extends State<SiteGridDialog> {
   /// 区签栏：内置区 / 导入区（启用插件区时加插件区，带站数），
   /// 在翻页区外面——翻页时区签与搜索框都不动，只有下面的列表翻。
   Widget _zoneTabs() {
-    const keys = [
-      'site-grid-zone-builtin',
-      'site-grid-zone-import',
-      'site-grid-zone-plugin',
-    ];
+    // key 按区名不按位置：内置区删除后位置变了 key 不能串。
+    String keyOf(SiteGridZone zone) => 'site-grid-zone-${zone.name}';
     Widget tab(int index) {
       final zone = _zones[index];
       final selected = _zoneIndex == index;
       final count = _zoneCount(index);
       return Expanded(
         child: InkWell(
-          key: ValueKey(keys[index]),
+          key: ValueKey(keyOf(zone)),
           borderRadius: BorderRadius.circular(10),
           onTap: () => _setZone(index),
           child: Container(

@@ -468,18 +468,7 @@ class _VideoPageState extends State<VideoPage> with WidgetsBindingObserver {
   /// （站源管理批量导入成功后写一次标记，见
   /// [consumeSiteGridOpenImportZoneOnce]，读一次即清掉，不影响
   /// 以后的默认区）。
-  Future<SiteGridZone> _resolveInitialZone(List<SiteGridEntry> entries) async {
-    final openImportOnce = await consumeSiteGridOpenImportZoneOnce();
-    if (openImportOnce &&
-        entries.any((entry) => entry.zone == SiteGridZone.import)) {
-      return SiteGridZone.import;
-    }
-    return entries
-            .where((entry) => entry.id == _videoZoneId)
-            .firstOrNull
-            ?.zone ??
-        SiteGridZone.builtin;
-  }
+
 
   /// 午夜区站切换（午夜区就是影视区，统一表含核心影视站 + 午夜
   /// jar 视频站 + 内置导入视频站 + 用户导入的影视站）：点药丸弹居中弹窗，站点四列网格，点一项即切换
@@ -510,27 +499,19 @@ class _VideoPageState extends State<VideoPage> with WidgetsBindingObserver {
   }) async {
     // 算计数前先走装载就绪口＋对账（2026-11-29 复盘）：冷启
     // 那程没装上时在这里补装，不再整场全 0。
-    await SiteLibraryService.instance.ensureLoadedForRead();
-    await SourceRegistry.instance.syncSqlSites();
-    if (!mounted) return;
-    // 打开站点列表时查一次剪切板海阔口令（触发点之一）：有新
-    // 口令先弹窗导入，导完的站直接进下面的条目表。
-    await maybePromptHaikuoClipboardImport(context);
-    if (!mounted) return;
-    // 同影视弹窗：站点库行缺席时包内资产直读兜底组表，装载
-    // 失败原因上弹窗空态（2026-11-29 考古定案三修法）。
+    // 秒开不加载（2026-12-16 用户令）：内存站表直接出弹窗，
+    // 装载对账转后台，海阔站由弹窗内对账合并。
+    unawaited(() async {
+      try {
+        await SiteLibraryService.instance.ensureLoadedForRead();
+        await SourceRegistry.instance.syncSqlSites();
+      } catch (_) {}
+    }());
     final entries = videoZoneSiteEntries(
-      withCloudDriveSites(
-        await SourceRegistry.instance.customWithBundledRosterFallback(),
-      ),
+      withCloudDriveSites(SourceRegistry.instance.custom),
     );
-    final loadFailureHint = await SiteLibraryService.instance
-        .bundledLoadFailureHintZh();
-    if (!mounted) return;
-    // 海阔站并入插件区（与 idj 插件站共用一个区）：条目在调用方
-    // 这一份之外，弹窗内对账还会再合并一次（见 site_grid_dialog）。
-    final entriesWithHiker = [...entries, ...await hikerPluginZoneEntries()];
-    if (!mounted) return;
+    const String? loadFailureHint = null;
+    final entriesWithHiker = entries;
     // 源分区定版（2026-12-01）：可切换的影视站为 0、或只有当前
     // 在用这一个时不弹空列表，但明示原因并指路装站（2026-12-14
     // 反馈：静默返回让用户以为切换坏了）。计数数整表（含海阔
@@ -557,9 +538,7 @@ class _VideoPageState extends State<VideoPage> with WidgetsBindingObserver {
       landing = entriesWithHiker.where((entry) => entry.id == id).firstOrNull;
       if (landing != null) break;
     }
-    final initialZone =
-        landing?.zone ?? await _resolveInitialZone(entriesWithHiker);
-    if (!mounted) return;
+    final initialZone = landing?.zone ?? SiteGridZone.import;
     final picked = await showSiteGridDialog(
       context: context,
       onCrawlSite: (entry) => openWhosCrawlForSite(context, entry),

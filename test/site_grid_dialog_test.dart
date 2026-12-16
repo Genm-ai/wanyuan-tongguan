@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:fqapp/services/midnight_gate.dart';
 import 'package:fqapp/services/site_recycle_bin.dart';
 import 'package:fqapp/widgets/site_grid_dialog.dart';
 
@@ -13,19 +14,19 @@ const _entries = <SiteGridEntry>[
   (
     id: 'b-drama',
     name: '红果短剧',
-    zone: SiteGridZone.builtin,
+    zone: SiteGridZone.plugin,
     group: SiteGridGroup.shortDrama,
   ),
   (
     id: 'b-video',
     name: '内置影视',
-    zone: SiteGridZone.builtin,
+    zone: SiteGridZone.plugin,
     group: SiteGridGroup.video,
   ),
   (
     id: 'b-mid',
     name: '午夜内置',
-    zone: SiteGridZone.builtin,
+    zone: SiteGridZone.plugin,
     group: SiteGridGroup.midnight,
   ),
   (
@@ -45,9 +46,9 @@ const _entries = <SiteGridEntry>[
 class _Host extends StatefulWidget {
   const _Host({
     this.entries = _entries,
-    this.initialZone = SiteGridZone.builtin,
+    this.initialZone = SiteGridZone.plugin,
     this.onDeleteSite,
-    this.enablePluginZone = false,
+    this.enablePluginZone = true,
   });
 
   final List<SiteGridEntry> entries;
@@ -111,6 +112,7 @@ void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     SiteRecycleBin.instance.entries.value = const [];
+    MidnightGate.activated.value = true;
   });
   group('区签与切区', () {
     testWidgets('区签带站数，点签切区', (tester) async {
@@ -119,7 +121,8 @@ void main() {
 
       expect(find.text('普通影视区（4）'), findsOneWidget);
       expect(find.text('成人区（1）'), findsOneWidget);
-      expect(find.text('内置区（2）'), findsOneWidget);
+      expect(find.text('扩展区（2）'), findsOneWidget);
+      expect(find.textContaining('内置区'), findsNothing);
       expect(find.text('导入区（2）'), findsOneWidget);
       expect(find.text('红果短剧'), findsOneWidget);
       expect(find.text('导入影视站'), findsNothing);
@@ -135,9 +138,10 @@ void main() {
       await _pumpHost(tester, const _Host());
       await _openDialog(tester);
 
+      // 初始在扩展区（末区）：右滑回导入区，左滑回扩展区。
       await tester.fling(
         find.byKey(const ValueKey('site-grid-dialog')),
-        const Offset(-300, 0),
+        const Offset(300, 0),
         1000,
       );
       await tester.pumpAndSettle();
@@ -146,7 +150,7 @@ void main() {
 
       await tester.fling(
         find.byKey(const ValueKey('site-grid-dialog')),
-        const Offset(300, 0),
+        const Offset(-300, 0),
         1000,
       );
       await tester.pumpAndSettle();
@@ -175,7 +179,7 @@ void main() {
             (
               id: 'b-drama',
               name: '红果短剧',
-              zone: SiteGridZone.builtin,
+              zone: SiteGridZone.plugin,
               group: SiteGridGroup.shortDrama,
             ),
           ],
@@ -193,7 +197,7 @@ void main() {
       await _pumpHost(tester, const _Host());
       await _openDialog(tester);
 
-      // 当前在普通影视区+内置区，搜导入区的站也能命中。
+      // 当前在普通影视区+扩展区，搜导入区的站也能命中。
       await tester.enterText(
         find.byKey(const ValueKey('site-grid-search')),
         '导入影视站',

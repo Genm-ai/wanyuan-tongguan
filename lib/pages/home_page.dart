@@ -76,8 +76,6 @@ import 'home_tab_switch.dart';
 import 'video_page.dart';
 import '../widgets/site_import_flow.dart';
 
-import 'package:fqapp/widgets/xp/xp_dialog_shell.dart';
-import 'package:fqapp/widgets/xp/xp_window_kit.dart';
 
 /// 书城首页：以书为主的书架。
 ///
@@ -565,19 +563,14 @@ class _HomePageState extends ConsumerState<HomePage> {
     ReadingZone zone, {
     List<String> landOnSiteIds = const [],
   }) async {
-    // 同影视弹窗：先装载就绪＋对账，再算本区站表。
-    await _awaitSiteLibraryReady();
-    await SourceRegistry.instance.syncSqlSites();
-    await SourceRegistry.instance.load();
-    if (!mounted) return;
+    // 秒开不加载（2026-12-16 用户令）：内存站表直接出弹窗，
+    // 装载对账转后台，弹窗自己不再触发装载等待。
+    _kickSiteLibraryBackground();
     final entries = readingZoneSiteEntries(
       zone,
-      await SourceRegistry.instance.customWithBundledRosterFallback(),
+      SourceRegistry.instance.custom,
     );
-    // 装载失败原因直接上弹窗空态（同影视口径）。
-    final loadFailureHint = await SiteLibraryService.instance
-        .bundledLoadFailureHintZh();
-    if (!mounted) return;
+    const String? loadFailureHint = null;
     SiteGridEntry? landing;
     for (final id in landOnSiteIds) {
       landing = entries.where((entry) => entry.id == id).firstOrNull;
@@ -724,96 +717,14 @@ class _HomePageState extends ConsumerState<HomePage> {
     await _openSiteList(landOnSiteIds: result.importedSiteIds);
   }
 
-  /// 等站点库装到底（2026-12-01）：包内 45MB 转储首次解析在真机要
-  /// 十几秒，旧写法只等 3 秒就退化到「只有名字的名单」，点站必打
-  /// 不开。现在显式转圈等到装完（上限 120 秒）再出弹窗；装过一次
-  /// 之后走站表索引缓存，几百毫秒即回。
-  Future<void> _awaitSiteLibraryReady() async {
-    final library = SiteLibraryService.instance;
-    // 站表已在就直接出选择弹窗：直播源自愈/完整性补齐转后台，
-    // 不许本地数据库导入后选数据源还被装载窗卡住（2026-12-14 群反馈）。
-    if (library.stations.isNotEmpty) {
-      unawaited(library.ensureLoadedForRead().catchError((_) {}));
-      return;
-    }
-    var closed = false;
-    final startedAt = DateTime.now();
-    final dialog = showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) => PopScope(
-        canPop: false,
-        child: XpDialogShell(
-          title: '站点库',
-          maxWidth: 340,
-          contentColor: XpPalette.beige,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 22),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    const SizedBox(
-                      width: 22,
-                      height: 22,
-                      child: CircularProgressIndicator(strokeWidth: 2.4),
-                    ),
-                    const SizedBox(width: 16),
-                    StreamBuilder<int>(
-                      stream: Stream<int>.periodic(
-                        const Duration(seconds: 1),
-                        (tick) => tick + 1,
-                      ),
-                      builder: (context, snapshot) => Text(
-                        '正在装载站点库…已等 ${snapshot.data ?? 0} 秒',
-                        style: TextStyle(color: XpPalette.ink),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                TextButton(
-                  onPressed: () =>
-                      Navigator.of(dialogContext, rootNavigator: true).pop(),
-                  child: const Text('后台继续装载'),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    ).then((_) => closed = true);
-    try {
-      // 等装载与关弹窗竞速：点「后台继续装载」只关了弹窗、
-      // 旧写法仍在这里等满超时才开选站表，看着像卡死
-      // （2026-12-16 140 截图）。任一先到就放行，装载单飞
-      // 后台继续，选站表走 roster 兜底组表、点站时登记表
-      // 那侧再等装载。8 秒上限同理，超时关窗不卡死。
-      await Future.any<void>([
-        library.ensureLoadedForRead(),
-        dialog,
-      ]).timeout(const Duration(seconds: 8));
-    } catch (_) {
-      // 超时/失败都不挡后续（弹窗会带装载失败原因出来）。
-    } finally {
-      final waited = DateTime.now().difference(startedAt).inSeconds;
-      if (waited >= 8 && !closed && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('站点库装载较慢，已转后台继续；稍后回首页自动刷新，仍无内容可重启重试'),
-            duration: Duration(seconds: 4),
-          ),
-        );
-      }
-      if (!closed && mounted) {
-        try {
-          Navigator.of(context, rootNavigator: true).pop();
-        } catch (_) {}
-      }
-    }
-    await dialog;
+  /// 站点列表秒开：装载对账只在后台跑，不挡弹窗（2026-12-16）。
+  void _kickSiteLibraryBackground() {
+    unawaited(() async {
+      try {
+        await SiteLibraryService.instance.ensureLoadedForRead();
+        await SourceRegistry.instance.syncSqlSites();
+      } catch (_) {}
+    }());
   }
 
   /// 切换列表弹不了 / 打开失败时亮明原因（不许点了没反应）。
@@ -849,27 +760,12 @@ class _HomePageState extends ConsumerState<HomePage> {
     // 45MB 转储再落 588 份代码，真机首启几十秒；干等会让「站源」
     // 弹窗看着像点不开。超时先拿名单（roster 直读兜底）出弹窗，
     // 装载在后台继续，点站时由登记表那侧再等一程。
-    await _awaitSiteLibraryReady();
-    await SourceRegistry.instance.syncSqlSites();
-    await SourceRegistry.instance.load();
-    if (!mounted) return;
-    // 打开站点列表时查一次剪切板海阔口令（影视区触发点之一，
-    // 与影视页切换面同口径）：有新口令先弹窗导入。
-    await maybePromptHaikuoClipboardImport(context);
-    if (!mounted) return;
-    // 站点库行缺席（静默装库失败）时用包内资产直读兜底组表：
-    // 内置站显示不押在装库成败上（2026-11-29 考古定案）。
-    final entries = videoZoneSiteEntries(
-      await SourceRegistry.instance.customWithBundledRosterFallback(),
-    );
-    // 装载失败原因直接上弹窗空态（同批修法）：真空时用户截
-    // 图即可定案，不再无声全 0。
-    final loadFailureHint = await SiteLibraryService.instance
-        .bundledLoadFailureHintZh();
-    if (!mounted) return;
-    // 海阔站并入插件区（与 idj 插件站共用一个区），口径同影视页。
-    final entriesWithHiker = [...entries, ...await hikerPluginZoneEntries()];
-    if (!mounted) return;
+    // 秒开不加载（2026-12-16 用户令）：内存站表直接出弹窗，
+    // 装载对账/剪切板/海阔表转后台或弹窗内对账，不串行等。
+    _kickSiteLibraryBackground();
+    final entries = videoZoneSiteEntries(SourceRegistry.instance.custom);
+    const String? loadFailureHint = null;
+    final entriesWithHiker = entries;
     SiteGridEntry? landing;
     for (final id in landOnSiteIds) {
       landing = entriesWithHiker.where((entry) => entry.id == id).firstOrNull;
@@ -1626,10 +1522,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     // 45MB 转储再落 588 份代码，真机首启几十秒；干等会让「站源」
     // 弹窗看着像点不开。超时先拿名单（roster 直读兜底）出弹窗，
     // 装载在后台继续，点站时由登记表那侧再等一程。
-    await _awaitSiteLibraryReady();
-    await SourceRegistry.instance.syncSqlSites();
-    await SourceRegistry.instance.load();
-    if (!mounted) return;
+    _kickSiteLibraryBackground();
     final sites = _shortDramaPickerSites();
     final builtinIds = {for (final site in allDramaSites) site.id};
     SiteGridZone zoneFor(String siteId) {

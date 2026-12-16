@@ -1364,14 +1364,13 @@ class _DramaPageState extends ConsumerState<DramaPage>
   /// 头像切短剧站：与首页短剧分类同弹窗同站表，选完分类与
   /// 内容随新站变，只记短剧区自己的选择。
   Future<void> _openHmysSiteList() async {
-    await SourceRegistry.instance.load();
-    // 切站前先把站点库装载+登记对账跑完（与启动链共飞）：
-    // 装载没成时站表只有模块裸站、点开全是不可用。
-    try {
-      await SiteLibraryService.instance.ensureLoadedForRead();
-      await SourceRegistry.instance.syncSqlSites();
-    } catch (_) {}
-    if (!mounted) return;
+    // 秒开不加载（2026-12-16 用户令）：内存站表直接出弹窗。
+    unawaited(() async {
+      try {
+        await SiteLibraryService.instance.ensureLoadedForRead();
+        await SourceRegistry.instance.syncSqlSites();
+      } catch (_) {}
+    }());
     final sites = SourceRegistry.instance.visibleShortDramaSites(
       types: {ContentType.video, ContentType.mixed},
     );
