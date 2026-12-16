@@ -15,6 +15,7 @@ import 'package:archive/archive_io.dart';
 import '../../hiker/haikuo_store.dart';
 import '../app_update.dart';
 import '../builtin_core_mode.dart';
+import '../crawler_tool_runtime.dart';
 import '../builtin_site_modules.dart';
 import '../enc_plugin_store.dart';
 import '../hope_plugin.dart';
@@ -152,11 +153,18 @@ class MarketPluginEntry {
   /// 由 QuickJS 桥原样运行，登记成站口径与本地导入一致。
   bool get isHope => format == 'hope' || fxpKindOfPluginId(pluginId) == 'hope';
 
+  /// 爬虫工具包（2026-12-16 Termux 整合批）：zip 内 manifest.json
+  /// + bin/<tool>，format='crawler-tool' 或形态段 tool，装进
+  /// 爬虫工具运行时（白名单校验后原子落盘），依赖自动安装。
+  bool get isCrawlerTool =>
+      format == 'crawler-tool' || fxpKindOfPluginId(pluginId) == 'tool';
+
   /// Hope 包的站 id（pluginId 尾段 = manifest id）。
   String get hopeId => pluginId.split('.').last;
 
   /// 文本插件包（`.idjplugin`）。
-  bool get isIdj => !isFxp && !isSiteModule && !isEnc && !isHope;
+  bool get isIdj =>
+      !isFxp && !isSiteModule && !isEnc && !isHope && !isCrawlerTool;
 
   /// enc 插件包（`.webox.enc`，2026-12-09 用户令新增 enc 区）。
   bool get isEnc =>
@@ -203,6 +211,7 @@ class MarketPluginEntry {
     if (isSiteModule) return true;
     if (isEnc) return true;
     if (isHope) return true;
+    if (isCrawlerTool) return true;
     if (isIdj) return true;
     return switch (fxpKind) {
       'py' => const {'影视', '听书', '短剧', '小说', '漫画'}.contains(category),
@@ -829,6 +838,35 @@ class PluginMarketStore {
     if (entry.isHope) {
       onProgress?.call(0.65, '正在安装 Hope 插件…');
       return _installHopeBytes(bytes, entry);
+    }
+
+    if (entry.isCrawlerTool) {
+      onProgress?.call(0.65, '正在安装爬虫工具…');
+      try {
+        final runtime = CrawlerToolRuntime();
+        final manifest = await runtime.installBytes(bytes);
+        // 依赖自动安装：清单声明的依赖若市场里有对应工具包，
+        // 由 ensureTools 按拓扑序补齐；本包依赖缺失时明示，
+        // 不假装装好能跑。
+        final installed = await runtime.installedTools();
+        final missing = manifest.dependencies
+            .where((d) => !installed.contains(d))
+            .toList();
+        final versions = await installedVersions();
+        versions[entry.pluginId] = entry.version;
+        await _writeInstalled(versions);
+        return MarketInstallOutcome(
+          ok: true,
+          message: missing.isEmpty
+              ? '已安装爬虫工具「${manifest.name}」'
+              : '已安装爬虫工具「${manifest.name}」，还缺依赖 ${missing.join('、')}，装齐后可用',
+        );
+      } catch (e) {
+        return MarketInstallOutcome(
+          ok: false,
+          message: e is FormatException ? e.message : '爬虫工具安装失败',
+        );
+      }
     }
 
     if (entry.isIdj) {

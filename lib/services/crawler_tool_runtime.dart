@@ -1,0 +1,445 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:archive/archive.dart';
+import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+
+/// 爬虫工具运行时（2026-12-16 用户令：Termux 源码整合进壳爬虫、
+/// 自动安装依赖、与爬虫合并改善）。
+///
+/// 不搬 Termux 代码（GPLv3、包名写死、完整用户空间过大）：借它
+/// 「工具包 + 依赖仓库」模型做受控运行时——白名单工具、清单校验、
+/// 依赖拓扑自动安装、原生统一执行（超时/限长/目录隔离/无 shell）。
+/// 现有 Chaquopy/QuickJS 爬虫是主链，本运行时只补真 curl/Node/
+/// sqlite3/git 这类系统工具能力，失败降级回原链。
+class CrawlerToolSpec {
+  const CrawlerToolSpec({
+    required this.name,
+    required this.license,
+    required this.purpose,
+    this.dependencies = const [],
+  });
+  final String name;
+  final String license;
+  final String purpose;
+  final List<String> dependencies;
+}
+
+/// 白名单工具目录：只有这里的工具能装、能跑；依赖也是白名单内
+/// 的支撑包（证书/加密库），自动安装按拓扑序先装依赖。
+const Map<String, CrawlerToolSpec> kCrawlerToolCatalog = {
+  'ca-certificates': CrawlerToolSpec(
+    name: 'ca-certificates',
+    license: 'MPL-2.0',
+    purpose: 'TLS 根证书',
+  ),
+  'openssl': CrawlerToolSpec(
+    name: 'openssl',
+    license: 'Apache-2.0',
+    purpose: 'TLS/加密库',
+    dependencies: ['ca-certificates'],
+  ),
+  'curl': CrawlerToolSpec(
+    name: 'curl',
+    license: 'curl',
+    purpose: '完整 TLS/重定向/Cookie 取页与大文件下载',
+    dependencies: ['openssl', 'ca-certificates'],
+  ),
+  'sqlite3': CrawlerToolSpec(
+    name: 'sqlite3',
+    license: 'Public Domain',
+    purpose: '合库/查库/修库',
+  ),
+  'node': CrawlerToolSpec(
+    name: 'node',
+    license: 'MIT',
+    purpose: '真 Node.js 跑站点脚本',
+    dependencies: ['openssl', 'ca-certificates'],
+  ),
+  'git': CrawlerToolSpec(
+    name: 'git',
+    license: 'GPL-2.0',
+    purpose: '拉规则仓库',
+    dependencies: ['openssl', 'ca-certificates'],
+  ),
+};
+
+bool isCrawlerToolName(String name) => kCrawlerToolCatalog.containsKey(name);
+
+/// 依赖解析：给定想要的工具与已装集合，返回自动安装顺序
+/// （依赖在前、已装跳过、去重）。未知工具/循环依赖抛错明示，
+/// 不静默装一半。
+List<String> crawlerToolInstallPlan(
+  Iterable<String> wanted, {
+  Set<String> installed = const {},
+}) {
+  final plan = <String>[];
+  final visiting = <String>{};
+  final done = <String>{...installed};
+  void visit(String name) {
+    if (done.contains(name)) return;
+    final spec = kCrawlerToolCatalog[name];
+    if (spec == null) throw FormatException('不在白名单的爬虫工具：$name');
+    if (!visiting.add(name)) {
+      throw FormatException('爬虫工具依赖成环：$name');
+    }
+    for (final dep in spec.dependencies) {
+      visit(dep);
+    }
+    visiting.remove(name);
+    done.add(name);
+    plan.add(name);
+  }
+
+  for (final name in wanted) {
+    visit(name.trim());
+  }
+  return plan;
+}
+
+/// 工具包清单（插件市场 format=crawler-tool 的 zip 内 manifest.json）。
+class CrawlerToolManifest {
+  const CrawlerToolManifest({
+    required this.name,
+    required this.version,
+    required this.license,
+    required this.entry,
+    required this.sha256,
+    this.dependencies = const [],
+  });
+  final String name;
+  final String version;
+  final String license;
+
+  /// 包内入口相对路径，恒 `bin/<name>`，不许穿越/绝对路径。
+  final String entry;
+  final String sha256;
+  final List<String> dependencies;
+
+  factory CrawlerToolManifest.fromJson(Map<String, dynamic> json) {
+    final name = '${json['name'] ?? ''}'.trim();
+    final entry = '${json['entry'] ?? ''}'.trim();
+    final sha = '${json['sha256'] ?? ''}'.trim().toLowerCase();
+    if (!isCrawlerToolName(name)) {
+      throw FormatException('工具包不在白名单：$name');
+    }
+    if (entry != 'bin/$name') {
+      throw FormatException('工具包入口不合规：$entry（应为 bin/$name）');
+    }
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(sha)) {
+      throw const FormatException('工具包清单缺合法 sha256');
+    }
+    final deps = (json['dependencies'] as List? ?? const [])
+        .map((e) => '$e'.trim())
+        .toList();
+    for (final dep in deps) {
+      if (!isCrawlerToolName(dep)) {
+        throw FormatException('工具包依赖不在白名单：$dep');
+      }
+    }
+    return CrawlerToolManifest(
+      name: name,
+      version: '${json['version'] ?? ''}'.trim(),
+      license: '${json['license'] ?? ''}'.trim(),
+      entry: entry,
+      sha256: sha,
+      dependencies: deps,
+    );
+  }
+}
+
+/// 随包已有的 Python 模块（chaquopy pip 清单 + 标准库常用项）：
+/// 蜘蛛 import 到这些不算缺依赖。
+const Set<String> kBundledPyModules = {
+  'requests', 'Crypto', 'bs4', 'lxml', 'pyquery', 'cloudscraper',
+  'websocket', 'httpx', 'urllib3', 'certifi', 'charset_normalizer',
+  'idna', 'soupsieve', 'cssselect', 'curl_cffi',
+};
+
+/// 模块名 → PyPI 包名（纯 Python 可自动装的才进表；带原生扩展
+/// 的不在表内，缺了明示走随包/工具运行时，不假装能 pip 装）。
+const Map<String, String> kPyModulePackages = {
+  'bs4': 'beautifulsoup4',
+  'Crypto': 'pycryptodome',
+  'websocket': 'websocket-client',
+  'yaml': 'pyyaml',
+  'PIL': 'pillow',
+  'Crypto2': 'pycryptodome',
+  'fake_useragent': 'fake-useragent',
+  'execjs': 'PyExecJS',
+  'demjson3': 'demjson3',
+  'jsonpath': 'jsonpath',
+  'parsel': 'parsel',
+  'w3lib': 'w3lib',
+  'tldextract': 'tldextract',
+};
+
+const Set<String> _pyStdlib = {
+  'abc', 'ast', 'asyncio', 'base64', 'binascii', 'collections', 'concurrent',
+  'contextlib', 'copy', 'csv', 'dataclasses', 'datetime', 'decimal', 'enum',
+  'functools', 'gzip', 'hashlib', 'hmac', 'html', 'http', 'importlib', 'io',
+  'itertools', 'json', 'logging', 'math', 'os', 'pathlib', 'pickle', 'queue',
+  'random', 're', 'shutil', 'socket', 'sqlite3', 'ssl', 'string', 'struct',
+  'sys', 'threading', 'time', 'traceback', 'types', 'typing', 'unicodedata',
+  'urllib', 'uuid', 'xml', 'zipfile', 'zlib', 'inspect', 'operator',
+  'pprint', 'secrets', 'subprocess', 'tempfile', 'textwrap', 'warnings',
+  'weakref', 'ctypes', 'multiprocessing', 'platform', 'signal', 'stat',
+  'tarfile', 'unittest', 'urllib3',
+};
+
+class PyDependencyPlan {
+  const PyDependencyPlan({
+    required this.bundled,
+    required this.autoInstall,
+    required this.unknown,
+  });
+
+  /// 已随包/标准库，什么都不用装。
+  final List<String> bundled;
+
+  /// 可自动安装的 PyPI 包名（去重排序）。
+  final List<String> autoInstall;
+
+  /// 不认识的模块：明示，不猜包名乱装。
+  final List<String> unknown;
+}
+
+/// 扫 py 蜘蛛源码 import，给自动安装依赖计划（爬虫改善：
+/// 装站前先算缺什么，能自动装的自动装、随包的不重复装、
+/// 不认识的明示而不是运行时 ImportError 才发现）。
+PyDependencyPlan pyDependencyPlanOf(String source) {
+  final modules = <String>{};
+  for (final line in source.split('\n')) {
+    final text = line.trim();
+    var m = RegExp(r'^import\s+([\w\.]+)').firstMatch(text);
+    if (m != null) modules.add(m.group(1)!.split('.').first);
+    m = RegExp(r'^from\s+([\w\.]+)\s+import').firstMatch(text);
+    if (m != null) modules.add(m.group(1)!.split('.').first);
+    // import a, b as c
+    if (text.startsWith('import ')) {
+      for (final part in text.substring(7).split(',')) {
+        final name = part.trim().split(RegExp(r'\s+')).first.split('.').first;
+        if (RegExp(r'^\w+$').hasMatch(name)) modules.add(name);
+      }
+    }
+  }
+  final bundled = <String>[];
+  final auto = <String>{};
+  final unknown = <String>[];
+  for (final mod in modules) {
+    if (_pyStdlib.contains(mod) || kBundledPyModules.contains(mod)) {
+      bundled.add(mod);
+    } else if (kPyModulePackages.containsKey(mod)) {
+      auto.add(kPyModulePackages[mod]!);
+    } else {
+      unknown.add(mod);
+    }
+  }
+  bundled.sort();
+  unknown.sort();
+  return PyDependencyPlan(
+    bundled: bundled,
+    autoInstall: auto.toList()..sort(),
+    unknown: unknown,
+  );
+}
+
+/// 取页降级链（与现有爬虫合并口径）：装了 curl 工具优先真 curl
+/// 指纹，其次 cloudscraper 过盾，再 urllib 保底；没装工具时
+/// 与改造前完全一致，不因新运行时改变既有行为。
+List<String> crawlerFetchChain({required Set<String> installedTools}) => [
+  if (installedTools.contains('curl')) 'curl-tool',
+  'cloudscraper',
+  'urllib',
+];
+
+class CrawlerToolResult {
+  const CrawlerToolResult({
+    required this.ok,
+    required this.exitCode,
+    required this.output,
+  });
+  final bool ok;
+  final int exitCode;
+  final String output;
+}
+
+/// 运行时本体：安装（zip 校验+原子落盘）与执行（原生通道）。
+class CrawlerToolRuntime {
+  CrawlerToolRuntime({MethodChannel? channel, Directory? rootOverride})
+    : _channel = channel ?? const MethodChannel('fqapp/crawler_tools'),
+      _rootOverride = rootOverride;
+
+  final MethodChannel _channel;
+  final Directory? _rootOverride;
+
+  Future<Directory> root() async {
+    final base = _rootOverride ?? await getApplicationSupportDirectory();
+    final dir = Directory('${base.path}/crawler_tools');
+    await dir.create(recursive: true);
+    return dir;
+  }
+
+  Future<Set<String>> installedTools() async {
+    final dir = await root();
+    final bin = Directory('${dir.path}/bin');
+    if (!await bin.exists()) return {};
+    final names = <String>{};
+    await for (final e in bin.list()) {
+      if (e is File) {
+        final name = e.uri.pathSegments.last;
+        if (isCrawlerToolName(name)) names.add(name);
+      }
+    }
+    return names;
+  }
+
+  /// 自动安装：按依赖拓扑序逐个装缺的工具；[fetchPackage]
+  /// 按工具名取市场包字节（市场分发/本地导入同路），取不到
+  /// 明示哪个工具没装上，不假装全装好。
+  Future<List<String>> ensureTools(
+    Iterable<String> wanted, {
+    required Future<List<int>?> Function(String tool) fetchPackage,
+  }) async {
+    final installed = await installedTools();
+    final plan = crawlerToolInstallPlan(wanted, installed: installed);
+    final done = <String>[];
+    for (final tool in plan) {
+      final bytes = await fetchPackage(tool);
+      if (bytes == null || bytes.isEmpty) {
+        throw StateError('爬虫工具 $tool 的包取不到，未自动安装');
+      }
+      await installBytes(bytes, expectTool: tool);
+      done.add(tool);
+    }
+    return done;
+  }
+
+  /// 装一个工具包 zip：清单白名单+入口 sha256 校验、只释放
+  /// bin/<tool> 与 lib/ 下文件、路径穿越拒装、暂存后原子改名。
+  Future<CrawlerToolManifest> installBytes(
+    List<int> bytes, {
+    String? expectTool,
+  }) async {
+    final archive = ZipDecoder().decodeBytes(bytes);
+    ArchiveFile? manifestFile;
+    for (final f in archive.files) {
+      if (f.name == 'manifest.json') manifestFile = f;
+      if (f.name.startsWith('/') || f.name.split('/').contains('..')) {
+        throw FormatException('工具包含非法路径：${f.name}');
+      }
+    }
+    if (manifestFile == null) {
+      throw const FormatException('工具包缺 manifest.json');
+    }
+    final manifest = CrawlerToolManifest.fromJson(
+      Map<String, dynamic>.from(
+        jsonDecode(utf8.decode(manifestFile.content as List<int>)) as Map,
+      ),
+    );
+    if (expectTool != null && manifest.name != expectTool) {
+      throw FormatException('工具包名对不上：要 $expectTool，包里是 ${manifest.name}');
+    }
+    ArchiveFile? entryFile;
+    for (final f in archive.files) {
+      if (f.name == manifest.entry) entryFile = f;
+    }
+    if (entryFile == null) {
+      throw FormatException('工具包缺入口 ${manifest.entry}');
+    }
+    final entryBytes = entryFile.content as List<int>;
+    if (sha256.convert(entryBytes).toString() != manifest.sha256) {
+      throw const FormatException('工具包入口校验没通过，已放弃安装');
+    }
+    final dir = await root();
+    final staging = Directory(
+      '${dir.path}/.staging-${manifest.name}-${DateTime.now().microsecondsSinceEpoch}',
+    );
+    await staging.create(recursive: true);
+    try {
+      for (final f in archive.files) {
+        if (!f.isFile) continue;
+        final allowed =
+            f.name == manifest.entry ||
+            f.name.startsWith('lib/') ||
+            f.name == 'manifest.json';
+        if (!allowed) continue;
+        final out = File('${staging.path}/${f.name}');
+        await out.parent.create(recursive: true);
+        await out.writeAsBytes(f.content as List<int>, flush: true);
+      }
+      final binDir = Directory('${dir.path}/bin');
+      await binDir.create(recursive: true);
+      final target = File('${binDir.path}/${manifest.name}');
+      final staged = File('${staging.path}/${manifest.entry}');
+      if (await target.exists()) await target.delete();
+      await staged.rename(target.path);
+      // lib/ 支撑库并入运行时 lib（同名覆盖，依赖先装口径）。
+      final stagedLib = Directory('${staging.path}/lib');
+      if (await stagedLib.exists()) {
+        final libDir = Directory('${dir.path}/lib');
+        await libDir.create(recursive: true);
+        await for (final e in stagedLib.list(recursive: true)) {
+          if (e is File) {
+            final rel = e.path.substring(stagedLib.path.length + 1);
+            final out = File('${libDir.path}/$rel');
+            await out.parent.create(recursive: true);
+            await e.copy(out.path);
+          }
+        }
+      }
+      await File(
+        '${dir.path}/${manifest.name}.json',
+      ).writeAsString(jsonEncode({
+        'name': manifest.name,
+        'version': manifest.version,
+        'license': manifest.license,
+        'sha256': manifest.sha256,
+        'dependencies': manifest.dependencies,
+      }));
+    } finally {
+      if (await staging.exists()) await staging.delete(recursive: true);
+    }
+    return manifest;
+  }
+
+  /// 真机执行探针：nativeLibraryDir/linker64/数据目录可执行性，
+  /// 卓易通里能不能跑以探针为准，不预先宣称。
+  Future<Map<String, dynamic>> probe() async {
+    final dir = await root();
+    try {
+      final raw = await _channel.invokeMapMethod<String, dynamic>('probe', {
+        'root': dir.path,
+      });
+      return raw ?? {};
+    } on MissingPluginException {
+      return {'available': false, 'detail': '原生工具执行器未集成'};
+    }
+  }
+
+  /// 跑白名单工具：参数数组直传不拼 shell，超时杀进程、
+  /// 输出限长、环境隔离都在原生侧。
+  Future<CrawlerToolResult> run(
+    String tool,
+    List<String> args, {
+    Duration timeout = const Duration(seconds: 30),
+  }) async {
+    if (!isCrawlerToolName(tool)) {
+      throw FormatException('不在白名单的爬虫工具：$tool');
+    }
+    final dir = await root();
+    final raw = await _channel.invokeMapMethod<String, dynamic>('run', {
+      'root': dir.path,
+      'tool': tool,
+      'args': args,
+      'timeoutMs': timeout.inMilliseconds.clamp(1000, 300000),
+    });
+    return CrawlerToolResult(
+      ok: raw?['ok'] == true,
+      exitCode: (raw?['exitCode'] as num?)?.toInt() ?? -1,
+      output: '${raw?['output'] ?? ''}',
+    );
+  }
+}

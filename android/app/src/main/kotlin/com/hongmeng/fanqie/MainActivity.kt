@@ -91,6 +91,8 @@ class MainActivity : FlutterActivity() {
         flutterEngine.plugins.add(SystemProxyPlugin())
         // bytevc2 转码验证（43 轮验证批）：设置页验证入口的四项探测通道。
         flutterEngine.plugins.add(Bytevc2VerifyPlugin())
+        // 爬虫工具运行时（fqapp/crawler_tools）：白名单工具受控执行，见 CrawlerToolPlugin。
+        flutterEngine.plugins.add(CrawlerToolPlugin())
         // 系统画中画桥（fqapp/pip）：进窗/权限/参数同步，见 PipPlugin。
         pipPlugin = PipPlugin()
         flutterEngine.plugins.add(pipPlugin!!)
