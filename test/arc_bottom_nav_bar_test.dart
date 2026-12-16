@@ -16,6 +16,7 @@ void main() {
       'novel',
       'comic',
       'listen',
+      'music',
       'library',
     ]);
     expect(arcNavLabel('film'), '点播');
@@ -91,14 +92,15 @@ void main() {
     // 顶心下标取模：转过尾绕回头、反向转过头绕回尾。
     expect(arcNavApexIndex(0), 0);
     expect(arcNavApexIndex(8), 8);
-    expect(arcNavApexIndex(9), 0);
-    expect(arcNavApexIndex(18), 0);
-    expect(arcNavApexIndex(-1), 8);
-    expect(arcNavApexIndex(-9), 0);
+    expect(arcNavApexIndex(9), 9);
+    expect(arcNavApexIndex(10), 0);
+    expect(arcNavApexIndex(20), 0);
+    expect(arcNavApexIndex(-1), 9);
+    expect(arcNavApexIndex(-10), 0);
     // 环形差折到半圈内：转一整圈位置不变。
     expect(arcNavWrappedDelta(0, 0), 0);
-    expect(arcNavWrappedDelta(0, 9), 0);
-    expect(arcNavWrappedDelta(8, 0), -1);
+    expect(arcNavWrappedDelta(0, 10), 0);
+    expect(arcNavWrappedDelta(9, 0), -1);
     expect(arcNavWrappedDelta(0, -1), 1);
     expect(arcNavWrappedDelta(4, 0), 4);
   });
@@ -285,27 +287,27 @@ void main() {
     await gesture.moveBy(const Offset(-70, 0));
     await tester.pump();
     expect(find.text('page:drama'), findsOneWidget);
-    // 一直向左滑一整圈（9 位，分步滑模拟真手）：绕回短剧，
+    // 一直向左滑一整圈（10 位，分步滑模拟真手）：绕回短剧，
     // 途中页签逐个过。
-    for (var i = 0; i < 9; i++) {
+    for (var i = 0; i < 10; i++) {
       await gesture.moveBy(const Offset(-67, 0));
       await tester.pump();
     }
     expect(find.text('page:drama'), findsOneWidget);
     expect(pickedLog, containsAll(['film', 'cloud', 'library']));
-    // 再向右滑两位反向转：顶心退到听书。
+    // 再向右滑两位反向转：顶心退到音乐。
     await gesture.moveBy(const Offset(140, 0));
     await tester.pump();
-    expect(pickedLog.last, 'listen');
-    expect(find.text('page:listen'), findsOneWidget);
+    expect(pickedLog.last, 'music');
+    expect(find.text('page:music'), findsOneWidget);
     await gesture.up();
     await tester.pumpAndSettle();
-    // 松手不消失，点顶心页签收起、停在听书页。
-    expect(find.byKey(const Key('arc_dial_listen')), findsOneWidget);
-    expect(find.text('page:listen'), findsOneWidget);
-    await tester.tap(find.byKey(const Key('arc_dial_listen')));
+    // 松手不消失，点顶心页签收起、停在音乐页。
+    expect(find.byKey(const Key('arc_dial_music')), findsOneWidget);
+    expect(find.text('page:music'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('arc_dial_music')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('arc_dial_listen')), findsNothing);
+    expect(find.byKey(const Key('arc_dial_music')), findsNothing);
   });
 
   group('测试版导航核心（核心替换散状态）', () {
@@ -351,7 +353,7 @@ void main() {
       core.syncSelected('home'); // 底栏页签不进弧
       expect(core.rotation, before);
       // 转一整圈后外部切到小说：就近等价位置，不跳回 0 圈。
-      for (var i = 0; i < 9; i++) {
+      for (var i = 0; i < 10; i++) {
         core.rotateByLongPressPixels(-33.0 * (i + 2), 390);
       }
       core.snapToApex();

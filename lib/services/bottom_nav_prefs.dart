@@ -17,6 +17,7 @@ const List<String> kBottomNavFormalOrder = <String>[
   'actress',
   'live',
   'library',
+  'music',
   'cloud',
   'mine',
 ];
@@ -32,6 +33,7 @@ const List<String> kBottomNavHmysOrder = <String>[
   'film',
   'comic',
   'listen',
+  'music',
   'actress',
   'live',
   'library',
@@ -271,7 +273,7 @@ const List<BottomNavGroup> kBottomNavGroups = <BottomNavGroup>[
   BottomNavGroup(
     id: 'reading',
     label: '阅读',
-    tabIds: ['novel', 'comic', 'listen', 'library'],
+    tabIds: ['novel', 'comic', 'listen', 'music', 'library'],
   ),
 ];
 
@@ -296,6 +298,7 @@ const List<String> kHmysTabPickerIds = <String>[
   'novel',
   'comic',
   'listen',
+  'music',
   'library',
   'mine',
 ];

@@ -34,6 +34,7 @@ class TestNavCore extends ChangeNotifier {
     'novel',
     'comic',
     'listen',
+    'music',
     'library',
   ];
 
@@ -53,6 +54,7 @@ class TestNavCore extends ChangeNotifier {
     'novel': Color(0xFF9B7BFF),
     'comic': Color(0xFF4CD07D),
     'listen': Color(0xFF26C6A2),
+    'music': Color(0xFFFFC53D),
     'library': Color(0xFFD9A45B),
     'mine': Color(0xFF9FB4CC),
   };

@@ -7,14 +7,14 @@ import 'package:fqapp/pages/drama_page.dart';
 import 'package:fqapp/widgets/drama_big_play_button.dart';
 
 void main() {
-  test('分组定版：多媒体含短剧点播演员库网盘，阅读含小说漫画听书', () {
+  test('分组定版：多媒体含短剧点播演员库网盘，阅读含小说漫画听书音乐', () {
     final media = kBottomNavGroups[0];
     final reading = kBottomNavGroups[1];
     expect(media.label, '多媒体');
     expect(media.tabIds, containsAll(['drama', 'film', 'actress', 'cloud']));
     expect(media.labelOverrides['film'], '点播');
     expect(reading.label, '阅读');
-    expect(reading.tabIds, containsAll(['novel', 'comic', 'listen']));
+    expect(reading.tabIds, containsAll(['novel', 'comic', 'listen', 'music']));
     expect(kHmysTabPickerIds, containsAll(['home', 'mine', 'actress']));
     expect(bottomNavGroupFor('cloud')?.id, 'media');
     expect(bottomNavGroupFor('novel')?.id, 'reading');

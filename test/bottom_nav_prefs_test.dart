@@ -22,6 +22,7 @@ void main() {
       'film',
       'comic',
       'listen',
+      'music',
       'cloud',
       'mine',
     ]);
@@ -52,6 +53,7 @@ void main() {
       'film',
       'comic',
       'listen',
+      'music',
       'cloud',
       'mine',
     ]);
@@ -63,6 +65,7 @@ void main() {
       'film',
       'comic',
       'listen',
+      'music',
       'cloud',
       'mine',
     ]);
@@ -92,6 +95,7 @@ void main() {
       'film',
       'comic',
       'listen',
+      'music',
       'cloud',
     ]) {
       expect(await prefs.hide(id), isTrue);
@@ -100,7 +104,7 @@ void main() {
     expect(await prefs.hide('mine'), isFalse);
     expect(prefs.visibleIds, ['mine']);
     final raw = await SharedPreferences.getInstance();
-    expect(raw.getStringList(kBottomNavHiddenKey), hasLength(10));
+    expect(raw.getStringList(kBottomNavHiddenKey), hasLength(11));
   });
 
   test('resolve 合并：缺失 id 补末尾、未知 id 丢弃', () async {
@@ -118,6 +122,7 @@ void main() {
       'film',
       'comic',
       'listen',
+      'music',
       'actress',
       'live',
       'library',
@@ -132,6 +137,7 @@ void main() {
       'film',
       'comic',
       'listen',
+      'music',
       'actress',
       'library',
       'cloud',
@@ -152,10 +158,11 @@ void main() {
       'novel',
       'film',
       'comic',
+      'listen',
       'actress',
       'live',
       'library',
-      'listen',
+      'music',
       'cloud',
     ]);
     expect(prefs.state.order.indexOf('drama'), 2);
@@ -166,6 +173,7 @@ void main() {
       'film',
       'comic',
       'listen',
+      'music',
       'cloud',
     ]);
   });
