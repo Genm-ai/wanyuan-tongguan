@@ -597,6 +597,37 @@ void main() {
     );
     expect(TgGroupAuth.decryptBuiltinBlob(blob, wrong), isNull);
   });
+  test('个人包免输入：包内标识 claim 自动解锁，已绑他机明示不重试', () async {
+    auth.debugPackageAuthOverride = () async =>
+        {'v': 1, 'token': 'pkg-token', 'tg': 42};
+    final paths = <String>[];
+    auth.debugPostOverride = (path, body) async {
+      paths.add(path);
+      expect(body['package_token'], 'pkg-token');
+      return signer.unlockResponse(body['device_id'] as String);
+    };
+    expect(await auth.tryClaimPackageAuth(), isTrue);
+    expect(auth.state.value, TgAuthState.unlocked);
+    expect(paths, ['/bind/claim-package']);
+    expect(auth.packageAuthHint.value, isNull);
+
+    // 已绑他机：定性失效明示换设备，本进程不再重试。
+    auth.resetForTest();
+    auth.debugEnforcedOverride = true;
+    auth.debugPublicKeyJwkOverride = signer.publicJwk;
+    auth.debugPackageAuthOverride = () async =>
+        {'v': 1, 'token': 'pkg-token', 'tg': 42};
+    var calls = 0;
+    auth.debugPostOverride = (path, body) async {
+      calls++;
+      return {'in_group': false, 'reason': 'already_bound'};
+    };
+    expect(await auth.tryClaimPackageAuth(), isFalse);
+    expect(auth.packageAuthHint.value, contains('已绑定其他设备'));
+    expect(await auth.tryClaimPackageAuth(), isFalse);
+    expect(calls, 1);
+  });
+
 }
 
 void updatePromptTests() {

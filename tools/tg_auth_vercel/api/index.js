@@ -43,6 +43,8 @@ export default async function handler(req, res) {
   const host = req.headers.host || 'localhost';
   const incoming = new URL(req.url, `https://${host}`);
   const path = incoming.searchParams.get('__path') || incoming.pathname;
+  incoming.searchParams.delete('__path');
+  const query = incoming.searchParams.toString();
   const headers = new Headers();
   for (const [k, v] of Object.entries(req.headers)) {
     if (Array.isArray(v)) v.forEach((item) => headers.append(k, item));
@@ -52,7 +54,8 @@ export default async function handler(req, res) {
   const body = method === 'GET' || method === 'HEAD'
     ? undefined
     : await readBody(req);
-  const request = new Request(`https://${host}${path}`, {
+  const request = new Request(
+    `https://${host}${path}${query ? `?${query}` : ''}`, {
     method,
     headers,
     body: body && body.length ? body : undefined,
@@ -67,5 +70,19 @@ export default async function handler(req, res) {
   });
   res.statusCode = response.status;
   response.headers.forEach((v, k) => res.setHeader(k, v));
-  res.end(Buffer.from(await response.arrayBuffer()));
+  // 流式回包：个人版 APK 约 90MB，整包 arrayBuffer 进内存会爆
+  // 函数内存/超时；有 body 就逐块 pipe，小响应同样适用。
+  if (response.body) {
+    const reader = response.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!res.write(Buffer.from(value))) {
+        await new Promise((resolve) => res.once('drain', resolve));
+      }
+    }
+    res.end();
+  } else {
+    res.end(Buffer.from(await response.arrayBuffer()));
+  }
 }

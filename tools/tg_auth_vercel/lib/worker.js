@@ -19,6 +19,8 @@
 //
 // 接口：
 //   POST /bind/claim {device_id, reg_id} → {in_group, credential?, source_key?}
+//   POST /bind/claim-package {device_id, package_token} → 个人包免输入绑定
+//   GET  /dl/pkg?t=<下载令牌> → 注入个人标识的安装包（流式）
 //   POST /check      {device_id}         → {in_group, credential?, source_key?}
 //   POST /bot        Telegram webhook（secret 头校验；消息+callback_query）
 //   POST /bot2       新机器人 webhook（同上，回复走新机器人）
@@ -43,6 +45,7 @@
 //
 // 存储：KV 命名空间 TG_AUTH。
 //   reg:<ID>       → {tg_id, exp}       一次性注册 ID、24 小时
+//   pkgdone:<nonce> → {device_id, tg_id} 个人包令牌已绑回执（同机幂等）
 //   regof:<tg_id>  → <ID>               每人同时只留一个有效注册 ID
 //   device:<id>    → {tg_id, bound_at, last_seen, device_name}
 //   tg:<tg_id>     → {device_id, bound_at, last_seen, device_name}
@@ -355,6 +358,380 @@ async function issueUnlock(env, deviceId, tgId, now, fetchImpl = fetch) {
     expires_at: exp,
   };
 }
+
+
+// ---------------------------------------------------------------------------
+// 个人分发包（2026-12-16 用户令，照录屏个人版分发）：用户点下载 →
+// 机器人查在鸿蒙群 → 同意须知 → 服务端签个人令牌 → 下载端点把
+// 令牌注入基础 APK 的 Signing Block 自定义对（Walle 同理，v2/v3
+// 签名不失效不用重签）流式下发 → 壳首启读标识 claim 自动绑设备
+// 免输入。基础包每版构建成功上传频道 https://t.me/hmsjjq 并挂
+// GitHub Release，注入取 Release 基础包（频道包同版同签）。
+// 一号一设备口径不变：个人包只能绑未绑定账号或已绑定的同一台
+// 设备；已绑他机 claim 明示 already_bound，换设备走机器人二次
+// 确认后重新下载。令牌一次性 nonce，绑过后他机重放明示已用；
+// 转发个人包等同转发注册 ID，绑后即失效。下载链接令牌 2 小时，
+// 包内令牌 30 天（下好晚点装也能免输入，claim 时仍查在群）。
+const PACKAGE_AUTH_BLOCK_ID = 0x48534a51; // 'HSJQ'，与壳 package_auth.dart 一致
+const PACKAGE_TOKEN_TTL_SECONDS = 30 * 24 * 3600;
+const DL_TOKEN_TTL_SECONDS = 2 * 3600;
+const APK_SIG_BLOCK_MAGIC = 'APK Sig Block 42';
+
+function randomNonce() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/// 签个人包令牌 + 下载链接令牌。Vercel 版签名钥在 CF 时经
+/// /internal/issue kind=pkg_sign 代理签（同 issueUnlock 口径）。
+async function issuePackageTokens(env, tgId, release, now, fetchImpl) {
+  const ver = release?.tag ?? null;
+  const apkUrl = release?.apk?.url ?? null;
+  const apkName = release?.apk?.name ?? 'hongmeng.apk';
+  if (env.SIGN_PROXY_URL && env.INTERNAL_SECRET) {
+    const res = await fetchImpl(env.SIGN_PROXY_URL, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-internal-secret': env.INTERNAL_SECRET,
+        'user-agent': 'hongmeng-vercel/1.0',
+      },
+      body: JSON.stringify({
+        kind: 'pkg_sign', tg_id: tgId, ver, apk_url: apkUrl,
+        apk_name: apkName,
+      }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.package_token || !data?.dl_token) {
+      throw new Error(`pkg sign proxy failed: ${res.status}`);
+    }
+    return data;
+  }
+  const nonce = randomNonce();
+  const exp = now() + PACKAGE_TOKEN_TTL_SECONDS;
+  const packageToken = await signCredential(env, {
+    kind: 'pkg', tg_id: tgId, nonce, ver, exp,
+  });
+  const dlToken = await signCredential(env, {
+    kind: 'dl', tg_id: tgId, nonce, ver, apk_url: apkUrl,
+    apk_name: apkName, package_token: packageToken, pkg_exp: exp,
+    exp: now() + DL_TOKEN_TTL_SECONDS,
+  });
+  return { package_token: packageToken, dl_token: dlToken, exp };
+}
+
+/// 验服务端签名令牌（凭证/个人包/下载链接同格式 body.sig，
+/// 双公钥任一验通；env 可覆盖公钥表供单测/轮换）。
+async function verifySignedPayload(env, token, now) {
+  if (typeof token !== 'string') return null;
+  const dot = token.lastIndexOf('.');
+  if (dot <= 0) return null;
+  const bodyPart = token.slice(0, dot);
+  let payload;
+  let sig;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(b64urlDecode(bodyPart)));
+    sig = b64urlDecode(token.slice(dot + 1));
+  } catch (_) { return null; }
+  if (!payload?.tg_id || !(payload.exp > now())) return null;
+  let keys = CREDENTIAL_PUBLIC_KEYS;
+  if (env.CREDENTIAL_PUBLIC_KEYS_JWK) {
+    try { keys = JSON.parse(env.CREDENTIAL_PUBLIC_KEYS_JWK); } catch (_) {}
+  }
+  for (const jwk of keys) {
+    try {
+      const key = await crypto.subtle.importKey(
+        'jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+      const ok = await crypto.subtle.verify(
+        { name: 'ECDSA', hash: 'SHA-256' }, key, sig,
+        new TextEncoder().encode(bodyPart));
+      if (ok) return payload;
+    } catch (_) {}
+  }
+  return null;
+}
+
+/// 个人包 claim：验令牌 → 查在群 → 一号一设备门 → 绑设备发凭证。
+/// 同设备重放幂等补发（响应丢失/覆盖装重开），他机重放明示已用。
+async function claimPackage(env, body, now, fetchImpl) {
+  const payload = await verifySignedPayload(env, body.package_token, now);
+  if (!payload || payload.kind !== 'pkg' || !payload.nonce) {
+    // 过期与伪造分开明示：能解出 exp 且已过期的报过期。
+    let expired = false;
+    try {
+      const p = JSON.parse(new TextDecoder().decode(
+        b64urlDecode(String(body.package_token ?? '').split('.')[0])));
+      expired = p?.kind === 'pkg' && !(p.exp > now());
+    } catch (_) {}
+    return { in_group: false, reason: expired ? 'expired_package' : 'invalid_package' };
+  }
+  const tgId = payload.tg_id;
+  const member = await checkMember(env, tgId, fetchImpl);
+  if (!member.ok) return { in_group: false, reason: 'lookup_failed' };
+  if (!member.inGroup) return { in_group: false, reason: 'not_member', tg_id: tgId };
+  const doneRaw = await safeGet(env, `pkgdone:${payload.nonce}`);
+  if (doneRaw) {
+    const done = JSON.parse(doneRaw);
+    if (done.device_id !== body.device_id) {
+      return { in_group: false, reason: 'used_package', tg_id: tgId };
+    }
+    return withCheckin(env,
+      await issueUnlock(env, body.device_id, tgId, now, fetchImpl),
+      tgId, now, fetchImpl);
+  }
+  const bound = await boundRecord(env, tgId);
+  if (bound && bound.device_id !== body.device_id) {
+    return { in_group: false, reason: 'already_bound', tg_id: tgId };
+  }
+  const wrote = await bindDevice(env, body.device_id, tgId, now, body.device_name);
+  if (!wrote) return { in_group: false, reason: 'quota_exceeded' };
+  await safePut(env, `pkgdone:${payload.nonce}`,
+    JSON.stringify({ device_id: body.device_id, tg_id: tgId }),
+    { expirationTtl: Math.max(3600, payload.exp - now()) });
+  return withCheckin(env,
+    await issueUnlock(env, body.device_id, tgId, now, fetchImpl),
+    tgId, now, fetchImpl);
+}
+
+// --- APK Signing Block 注入（纯字节逻辑，单测覆盖） ---
+
+function readU32(bytes, off) {
+  return (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) |
+    (bytes[off + 3] << 24)) >>> 0;
+}
+function readU64(bytes, off) {
+  // APK 尺寸远小于 2^53，Number 精确够用。
+  return readU32(bytes, off) + readU32(bytes, off + 4) * 0x100000000;
+}
+function writeU32(bytes, off, v) {
+  bytes[off] = v & 0xff;
+  bytes[off + 1] = (v >>> 8) & 0xff;
+  bytes[off + 2] = (v >>> 16) & 0xff;
+  bytes[off + 3] = (v >>> 24) & 0xff;
+}
+function writeU64(bytes, off, v) {
+  writeU32(bytes, off, v >>> 0);
+  writeU32(bytes, off + 4, Math.floor(v / 0x100000000));
+}
+
+/// 解析尾部结构：tail 为 APK 最后若干字节，totalSize 全长。
+/// 回 {cdOffset, blockStart, blockSize, footerStart, eocdPos,
+/// existing:{start,len}|null}；结构不对回 null。
+export function parseApkSigningBlock(tail, totalSize) {
+  const tailStart = totalSize - tail.length;
+  let eocd = -1;
+  const minPos = Math.max(0, tail.length - 22 - 65536);
+  for (let i = tail.length - 22; i >= minPos; i--) {
+    if (readU32(tail, i) === 0x06054b50 &&
+        i + 22 + (tail[i + 20] | (tail[i + 21] << 8)) === tail.length) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) return null;
+  const cdOffset = readU32(tail, eocd + 16);
+  const footer = cdOffset - 24 - tailStart;
+  if (footer < 0 || footer + 24 > tail.length) return null;
+  const magic = new TextDecoder().decode(tail.subarray(footer + 8, footer + 24));
+  if (magic !== APK_SIG_BLOCK_MAGIC) return null;
+  const blockSize = readU64(tail, footer);
+  const blockStart = cdOffset - blockSize - 8;
+  const pairsStart = blockStart + 8 - tailStart;
+  if (pairsStart < 0 || pairsStart > footer) return null;
+  let existing = null;
+  let pos = pairsStart;
+  while (pos + 12 <= footer) {
+    const pairLen = readU64(tail, pos);
+    if (pairLen < 4 || pos + 8 + pairLen > footer) return null;
+    if (readU32(tail, pos + 8) === PACKAGE_AUTH_BLOCK_ID) {
+      existing = { start: pos + tailStart, len: 8 + pairLen };
+    }
+    pos += 8 + pairLen;
+  }
+  if (pos !== footer) return null;
+  return {
+    cdOffset,
+    blockStart,
+    blockSize,
+    footerStart: cdOffset - 24,
+    eocdPos: eocd + tailStart,
+    existing,
+  };
+}
+
+function packageAuthPair(payloadText) {
+  const value = new TextEncoder().encode(payloadText);
+  const pair = new Uint8Array(8 + 4 + value.length);
+  writeU64(pair, 0, 4 + value.length);
+  writeU32(pair, 8, PACKAGE_AUTH_BLOCK_ID);
+  pair.set(value, 12);
+  return pair;
+}
+
+/// 内存版注入（单测/小包）：已有个人对先摘掉再注入新标识，
+/// 签名块尺寸与 EOCD 中央目录偏移同步修正。
+export function injectPackageAuth(apkBytes, payloadText) {
+  let bytes = apkBytes;
+  let plan = parseApkSigningBlock(bytes, bytes.length);
+  if (!plan) throw new Error('no signing block');
+  if (plan.existing) {
+    const cut = new Uint8Array(bytes.length - plan.existing.len);
+    cut.set(bytes.subarray(0, plan.existing.start), 0);
+    cut.set(bytes.subarray(plan.existing.start + plan.existing.len),
+      plan.existing.start);
+    // 摘对后尺寸/偏移回退，再统一走注入修正。
+    const shrink = plan.existing.len;
+    writeU64(cut, plan.blockStart, plan.blockSize - shrink);
+    writeU64(cut, plan.footerStart - shrink, plan.blockSize - shrink);
+    writeU32(cut, plan.eocdPos - shrink + 16, plan.cdOffset - shrink);
+    bytes = cut;
+    plan = parseApkSigningBlock(bytes, bytes.length);
+    if (!plan || plan.existing) throw new Error('strip existing failed');
+  }
+  const pair = packageAuthPair(payloadText);
+  const out = new Uint8Array(bytes.length + pair.length);
+  out.set(bytes.subarray(0, plan.footerStart), 0);
+  out.set(pair, plan.footerStart);
+  out.set(bytes.subarray(plan.footerStart), plan.footerStart + pair.length);
+  writeU64(out, plan.blockStart, plan.blockSize + pair.length);
+  writeU64(out, plan.footerStart + pair.length, plan.blockSize + pair.length);
+  writeU32(out, plan.eocdPos + pair.length + 16, plan.cdOffset + pair.length);
+  return out;
+}
+
+/// 流式注入：基础包 90MB 不进内存。按 plan 在流经时改三处
+/// （块首 size、footer size、EOCD CD 偏移）并在 footer 前插入
+/// 个人对；其余字节原样透传。plan.existing 非空时调用方先拒。
+export function injectPackageAuthStream(input, plan, payloadText) {
+  const pair = packageAuthPair(payloadText);
+  const patches = [
+    { start: plan.blockStart, bytes: (() => {
+      const b = new Uint8Array(8);
+      writeU64(b, 0, plan.blockSize + pair.length);
+      return b;
+    })() },
+    { start: plan.footerStart, bytes: (() => {
+      const b = new Uint8Array(8);
+      writeU64(b, 0, plan.blockSize + pair.length);
+      return b;
+    })() },
+    { start: plan.eocdPos + 16, bytes: (() => {
+      const b = new Uint8Array(4);
+      writeU32(b, 0, plan.cdOffset + pair.length);
+      return b;
+    })() },
+  ];
+  let offset = 0;
+  let inserted = false;
+  const transform = new TransformStream({
+    transform(chunk, controller) {
+      let data = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+      // 插入点可能落在 chunk 中间：先切开。
+      if (!inserted && offset + data.length >= plan.footerStart) {
+        const cut = plan.footerStart - offset;
+        const head = data.subarray(0, cut);
+        const rest = data.subarray(cut);
+        emitPatched(head, offset, patches, controller);
+        controller.enqueue(pair);
+        inserted = true;
+        offset += cut;
+        data = rest;
+      }
+      emitPatched(data, offset, patches, controller);
+      offset += data.length;
+    },
+    flush(controller) {
+      if (!inserted) controller.enqueue(pair);
+    },
+  });
+  return input.pipeThrough(transform);
+}
+
+function emitPatched(data, offset, patches, controller) {
+  if (!data.length) return;
+  let out = null;
+  for (const patch of patches) {
+    const start = Math.max(patch.start, offset);
+    const end = Math.min(patch.start + patch.bytes.length, offset + data.length);
+    if (start >= end) continue;
+    out ??= new Uint8Array(data);
+    out.set(patch.bytes.subarray(start - patch.start, end - patch.start),
+      start - offset);
+  }
+  controller.enqueue(out ?? data);
+}
+
+/// 个人包下载端点：验下载令牌 → 查在群 → 拉基础包尾部定注入
+/// 计划 → 流式注入下发。基础包只认 GitHub Release 地址（令牌
+/// 签名内嵌，仍做主机白名单防令牌被换址滥用成代理）。
+async function personalApkResponse(env, dlPayload, now, fetchImpl) {
+  const apkUrl = dlPayload.apk_url ?? '';
+  let host = '';
+  try { host = new URL(apkUrl).host; } catch (_) {}
+  if (!['github.com', 'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com'].includes(host)) {
+    return json({ ok: false, reason: 'bad_apk_url' }, 400);
+  }
+  const member = await checkMember(env, dlPayload.tg_id, fetchImpl);
+  if (!member.ok) return json({ ok: false, reason: 'lookup_failed' }, 503);
+  if (!member.inGroup) return json({ ok: false, reason: 'not_member' }, 403);
+  const payloadText = JSON.stringify({
+    v: 1,
+    token: dlPayload.package_token,
+    tg: dlPayload.tg_id,
+    ver: dlPayload.ver ?? null,
+    exp: dlPayload.pkg_exp ?? (now() + PACKAGE_TOKEN_TTL_SECONDS),
+  });
+  const tailRes = await fetchImpl(apkUrl, {
+    headers: { range: 'bytes=-1048576', 'user-agent': 'hongmeng-tg-auth-worker' },
+  });
+  const fileName = String(dlPayload.apk_name ?? 'hongmeng.apk')
+    .replace(/[^\w.\-]/g, '_');
+  const headers = {
+    'content-type': 'application/vnd.android.package-archive',
+    'content-disposition': `attachment; filename="${fileName}"`,
+    'cache-control': 'no-store',
+  };
+  if (tailRes.status === 200) {
+    // 源站不支持 Range：整包进内存注入（基础包约 90MB，兜底路）。
+    const bytes = new Uint8Array(await tailRes.arrayBuffer());
+    let injected;
+    try {
+      injected = injectPackageAuth(bytes, payloadText);
+    } catch (_) {
+      return json({ ok: false, reason: 'no_signing_block' }, 502);
+    }
+    return new Response(injected, {
+      headers: { ...headers, 'content-length': String(injected.length) },
+    });
+  }
+  if (tailRes.status !== 206) {
+    return json({ ok: false, reason: 'base_fetch_failed' }, 502);
+  }
+  const tail = new Uint8Array(await tailRes.arrayBuffer());
+  const range = tailRes.headers.get('content-range') ?? '';
+  const total = Number(range.split('/')[1]);
+  if (!Number.isFinite(total) || total <= 0) {
+    return json({ ok: false, reason: 'base_fetch_failed' }, 502);
+  }
+  const plan = parseApkSigningBlock(tail, total);
+  if (!plan) return json({ ok: false, reason: 'no_signing_block' }, 502);
+  if (plan.existing) {
+    return json({ ok: false, reason: 'base_already_personal' }, 409);
+  }
+  const fullRes = await fetchImpl(apkUrl, {
+    headers: { 'user-agent': 'hongmeng-tg-auth-worker' },
+  });
+  if (!fullRes.ok || !fullRes.body) {
+    return json({ ok: false, reason: 'base_fetch_failed' }, 502);
+  }
+  const pairLen = packageAuthPair(payloadText).length;
+  return new Response(
+    injectPackageAuthStream(fullRes.body, plan, payloadText),
+    { headers: { ...headers, 'content-length': String(total + pairLen) } },
+  );
+}
+
 
 function cleanDeviceName(name) {
   return typeof name === 'string' ? name.trim().slice(0, 80) : '';
@@ -2136,7 +2513,7 @@ const HELP_TEXT =
   '使用说明：\n' +
   '1. 在鸿蒙群内即可，无需关注频道；\n' +
   '2. 点底部「📝 注册」（群里点「直接注册」），在鸿蒙群内直接发一串一次性注册 ID（24 小时有效），不在群不发码；\n' +
-  '3. 回软件「TG 鉴权」页把注册 ID 填好点验证；\n' +
+  '3. 回软件「TG 鉴权」页把注册 ID 填好点验证；点「软件下载」下个人版则安装打开免输入自动绑定；\n' +
   '4. 验证通过正常使用；没验证软件 2 分钟后自动退出。\n' +
   '5. 每天打开面板点「签到保活」签到：没签到软件会提示去群里签到，签完才能进界面，签到完成战绩卡发群里。\n' +
   '6. 有问题发 /feedback 加文字说明（可发截图、写版本号），收进 bug 清单排队改善；面板个人中心也能反馈。\n' +
@@ -2352,14 +2729,81 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
     return true;
   }
   if (action === 'download') {
+    // 个人版分发（2026-12-16 用户令照录屏）：先须知同意，再生成
+    // 注入本人鉴权的个人包，安装打开免输入自动绑定。
     const rel = await latestRelease(env, fetchImpl, now);
     await maybeNotifyRelease(env, fetchImpl, now, rel);
-    const lines = ['软件下载（最新版，面板里也能找）：'];
-    if (rel.tag) lines.push(`版本：${rel.tag}`);
-    if (rel.apk) lines.push(`安装包：${rel.apk.url}`);
-    if (rel.sha256) lines.push(`SHA-256：${rel.sha256}`);
-    lines.push(`发布页：${rel.page_url}`);
-    await botReply(env, fetchImpl, chatId, lines.join('\n'));
+    const bound = await boundRecord(env, tgId);
+    await tgApi(env, 'sendMessage', {
+      chat_id: chatId,
+      text: '下载须知\n' +
+        `鸿蒙视界 ${rel.tag ?? '最新版'} · 手机版 · arm64-v8a\n` +
+        '个人版本采用云端授权注入：下载时把你的鉴权写入安装包，' +
+        '安装打开自动绑定，免输入注册 ID。该机制仅为了防止被大量分发。\n\n' +
+        '个人分发包限制如下：\n' +
+        '1. 一个 TG 号只绑一台设备；\n' +
+        '2. 个人包转发给别人装不上你的账号（绑过即失效），' +
+        '超过设备限制请先换设备重新绑定；\n' +
+        '3. 退鸿蒙群鉴权立即失效。' +
+        (bound
+          ? `\n\n你已绑定（${bound.device_name || '已绑定设备'}）：` +
+            '个人包覆盖装到这台设备免输入；换新手机先点「换设备重新绑定」再下载。'
+          : '') +
+        '\n\n如不接受上述说明，请点击拒绝按钮。',
+      reply_markup: { inline_keyboard: [[
+        { text: '同意，下载个人版', callback_data: 'dl_agree' },
+        { text: '拒绝', callback_data: 'dl_refuse' },
+      ], ...(bound ? [[
+        { text: '换设备重新绑定', callback_data: 'reg_confirm' },
+      ]] : [])] },
+    }, fetchImpl);
+    if (fromGroup) {
+      await tgApi(env, 'sendMessage', {
+        chat_id: originChat,
+        text: `个人版下载须知已私发给你，打开与 @${botUsernameOf(env)} 的私聊确认下载。`,
+      }, fetchImpl);
+    }
+    return true;
+  }
+  if (action === 'dl_refuse') {
+    await botReply(env, fetchImpl, chatId,
+      '已取消下载。需要时点底部「📦 软件下载」重新开始。');
+    return true;
+  }
+  if (action === 'dl_agree') {
+    const rel = await latestRelease(env, fetchImpl, now);
+    if (!rel.apk?.url) {
+      await botReply(env, fetchImpl, chatId,
+        `暂时拿不到最新版安装包，先到发布页下载：${rel.page_url}\n` +
+        '普通包安装后填注册 ID 验证，效果一样。');
+      return true;
+    }
+    await botReply(env, fetchImpl, chatId,
+      `正在准备个人版本\n${rel.tag ?? ''} · 手机版 · arm64-v8a\n` +
+      '✓ 检查用户与在群状态\n… 生成个人版本（写入个人标识）');
+    let tokens;
+    try {
+      tokens = await issuePackageTokens(env, tgId, rel, now, fetchImpl);
+    } catch (_) {
+      await botReply(env, fetchImpl, chatId,
+        '个人版本生成失败（服务器忙），稍后再点「软件下载」重试；' +
+        `也可以先下普通包填注册 ID：${rel.apk.url}`);
+      return true;
+    }
+    const origin = new URL(panelUrlOf(env)).origin;
+    const url = `${origin}/dl/pkg?t=${encodeURIComponent(tokens.dl_token)}`;
+    await tgApi(env, 'sendMessage', {
+      chat_id: chatId,
+      text: `✅ 个人版本已生成：鸿蒙视界 ${rel.tag ?? ''}（arm64-v8a）\n` +
+        '✓ 校验基础版本\n✓ 写入个人标识\n✓ 检查安装包完整性（正式签名不失效）\n\n' +
+        '点下面按钮下载安装，打开自动鉴权免输入。' +
+        '下载链接 2 小时有效，过期重新点「软件下载」生成；' +
+        '个人包勿转发，转发装不上你的账号。' +
+        (rel.notes ? `\n\n更新要点：\n${rel.notes}` : ''),
+      reply_markup: { inline_keyboard: [[
+        { text: '下载个人版安装包', url },
+      ]] },
+    }, fetchImpl);
     return true;
   }
   if (action === 'menu') {
@@ -2418,34 +2862,9 @@ function b64urlDecode(text) {
 
 // 验绑定凭证：签名过 + 未过期 + 设备对得上才回 payload。
 async function verifyCredential(env, credential, deviceId, now) {
-  if (typeof credential !== 'string') return null;
-  const dot = credential.lastIndexOf('.');
-  if (dot <= 0) return null;
-  const bodyPart = credential.slice(0, dot);
-  let payload;
-  let sig;
-  try {
-    payload = JSON.parse(new TextDecoder().decode(b64urlDecode(bodyPart)));
-    sig = b64urlDecode(credential.slice(dot + 1));
-  } catch (_) { return null; }
-  if (!payload?.tg_id || payload.device_id !== deviceId) return null;
-  if (!(payload.exp > now())) return null;
-  // 测试/轮换注入：env 可覆盖公钥表（JSON 数组）。
-  let keys = CREDENTIAL_PUBLIC_KEYS;
-  if (env.CREDENTIAL_PUBLIC_KEYS_JWK) {
-    try { keys = JSON.parse(env.CREDENTIAL_PUBLIC_KEYS_JWK); } catch (_) {}
-  }
-  for (const jwk of keys) {
-    try {
-      const key = await crypto.subtle.importKey(
-        'jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
-      const ok = await crypto.subtle.verify(
-        { name: 'ECDSA', hash: 'SHA-256' }, key, sig,
-        new TextEncoder().encode(bodyPart));
-      if (ok) return payload;
-    } catch (_) {}
-  }
-  return null;
+  const payload = await verifySignedPayload(env, credential, now);
+  if (!payload || payload.device_id !== deviceId) return null;
+  return payload;
 }
 
 const scrapeEsc = (v) => String(v ?? '').replace(/&/g, '&amp;')
@@ -3087,6 +3506,14 @@ async function handleRequestInner(request, env, deps = {}) {
   await maybeSweepCheckinCardDeletes(env, fetchImpl, now);
 
   if (request.method === 'GET') {
+    if (url.pathname === '/dl/pkg') {
+      const dl = await verifySignedPayload(
+        env, url.searchParams.get('t') ?? '', now);
+      if (!dl || dl.kind !== 'dl' || !dl.package_token) {
+        return json({ ok: false, reason: 'invalid_dl_token' }, 403);
+      }
+      return personalApkResponse(env, dl, now, fetchImpl);
+    }
     if (url.pathname === '/panel') {
       // 不缓存：旧页面残留曾致自动注册/身份逻辑不生效，用户关掉
       // 重开仍旧版。页面小、打开频次低，每次现拉换确定性。
@@ -3124,11 +3551,18 @@ async function handleRequestInner(request, env, deps = {}) {
         request.headers.get('x-internal-secret') !== env.INTERNAL_SECRET) {
       return json({ error: 'forbidden' }, 403);
     }
+    // 防代理环：CF 侧永不再往外代理。
+    const localEnv = { ...env, SIGN_PROXY_URL: undefined };
+    if (body.kind === 'pkg_sign') {
+      if (!body.tg_id) return json({ error: 'bad_request' }, 400);
+      return json(await issuePackageTokens(localEnv, body.tg_id, {
+        tag: body.ver ?? null,
+        apk: { url: body.apk_url ?? null, name: body.apk_name ?? 'hongmeng.apk' },
+      }, now, fetchImpl));
+    }
     if (!validDeviceId(body.device_id) || !body.tg_id) {
       return json({ error: 'bad_request' }, 400);
     }
-    // 防代理环：CF 侧永不再往外代理。
-    const localEnv = { ...env, SIGN_PROXY_URL: undefined };
     return json(await issueUnlock(localEnv, body.device_id, body.tg_id, now, fetchImpl));
   }
 
@@ -3137,6 +3571,11 @@ async function handleRequestInner(request, env, deps = {}) {
   }
   if (url.pathname === '/api/mp-tasks') {
     return json(await mpTasksForShell(env, fetchImpl, now, body));
+  }
+
+  if (url.pathname === '/bind/claim-package') {
+    if (!validDeviceId(body.device_id)) return json({ error: 'device_id' }, 400);
+    return json(await claimPackage(env, body, now, fetchImpl));
   }
 
   if (url.pathname === '/bind/claim') {
@@ -3271,6 +3710,7 @@ async function handleRequestInner(request, env, deps = {}) {
       url.pathname === '/api/checkin' || url.pathname === '/api/feedback' ||
       url.pathname === '/api/feedback-list' ||
       url.pathname === '/api/task' || url.pathname === '/api/quiz' ||
+      url.pathname === '/api/download-personal' ||
       url.pathname === '/api/mp') {
     // 双机器人验签：面板从哪个机器人打开就按哪个 token 签，
     // 旧/新 token 逐个试，任一验通即认（伪造全路拒）。
@@ -3321,6 +3761,25 @@ async function handleRequestInner(request, env, deps = {}) {
           ? { ...body, action: 'quiz' } : body);
       if (r.error) return json({ ok: false, reason: r.error });
       return json(r);
+    }
+    if (url.pathname === '/api/download-personal') {
+      // 面板个人版下载：initData 验签 + 查在群 → 签个人包下载
+      // 链接（注入鉴权免输入，同机器人「软件下载」一条路）。
+      const member = await checkMember(env, user.id, fetchImpl,
+        { cachePositive: true });
+      if (!member.ok) return json({ ok: false, reason: 'lookup_failed' });
+      if (!member.inGroup) return json({ ok: false, reason: 'not_member' });
+      const release = await latestRelease(env, fetchImpl, now);
+      if (!release.apk?.url) return json({ ok: false, reason: 'no_release' });
+      try {
+        const tokens = await issuePackageTokens(
+          env, user.id, release, now, fetchImpl);
+        const origin = new URL(panelUrlOf(env)).origin;
+        return json({ ok: true, tag: release.tag,
+          url: `${origin}/dl/pkg?t=${encodeURIComponent(tokens.dl_token)}` });
+      } catch (_) {
+        return json({ ok: false, reason: 'quota_exceeded' });
+      }
     }
     if (url.pathname === '/api/reg') {
       // 2026-12-13「一键自动注册」：面板带着本机 device_id 来，直接
@@ -4208,9 +4667,9 @@ export const PANEL_HTML = `<!DOCTYPE html>
         <div class="app-ic">📺</div>
         <div style="flex:1;min-width:0">
           <div class="app-name">鸿蒙视界<span class="tag">安卓</span></div>
-          <div class="app-desc" id="dl-apk-desc">最新版安装包，点击下载安装</div>
+          <div class="app-desc" id="dl-apk-desc">个人版已注入鉴权，安装打开免输入自动绑定</div>
         </div>
-        <a class="btn small" id="dl-btn" href="#" target="_blank" rel="noopener">下载</a>
+        <button class="btn small" id="dl-btn" onclick="downloadPersonal()">下载个人版</button>
       </div>
       <div class="app-row">
         <div class="app-ic">🏛</div>
@@ -4650,12 +5109,12 @@ export const PANEL_HTML = `<!DOCTYPE html>
     document.getElementById('dl-apk').textContent =
       r.apk ? r.apk.name + '（' + fmtSize(r.apk.size) + '）' : '-';
     document.getElementById('dl-apk-desc').textContent =
-      '最新版 ' + (r.tag || '') + '，点击下载安装';
+      '最新版 ' + (r.tag || '') + ' 个人版，安装打开免输入自动绑定';
     document.getElementById('dl-notes').textContent =
       r.notes ? '更新要点：\\n' + r.notes : '';
     document.getElementById('dl-sha').textContent =
       r.sha256 ? 'SHA-256：' + r.sha256 : '';
-    document.getElementById('dl-btn').href = r.apk ? r.apk.url : r.page_url;
+    window.__dlDirectUrl = r.apk ? r.apk.url : r.page_url;
     document.getElementById('dl-page').href = r.page_url;
   }).catch(function () {
     panelDone = true;
@@ -4670,6 +5129,28 @@ export const PANEL_HTML = `<!DOCTYPE html>
     cb.onclick = function () { window.location.reload(); };
     cb.classList.remove('hide');
   });
+  function downloadPersonal() {
+    var btn = document.getElementById('dl-btn');
+    btn.disabled = true;
+    btn.textContent = '生成个人版…';
+    post('/api/download-personal', { initData: initData }).then(function (d) {
+      btn.disabled = false;
+      btn.textContent = '下载个人版';
+      if (d && d.ok && d.url) {
+        // 个人版已注入鉴权，安装打开免输入自动绑定。
+        if (tg && tg.openLink) tg.openLink(d.url);
+        else window.open(d.url, '_blank');
+      } else if (window.__dlDirectUrl) {
+        // 个人版生成失败退回普通包（填注册 ID 验证）。
+        if (tg && tg.openLink) tg.openLink(window.__dlDirectUrl);
+        else window.open(window.__dlDirectUrl, '_blank');
+      }
+    }).catch(function () {
+      btn.disabled = false;
+      btn.textContent = '下载个人版';
+      if (window.__dlDirectUrl) window.open(window.__dlDirectUrl, '_blank');
+    });
+  }
   function renderLines(lines) {
     if (!lines || !lines.lines) return;
     document.getElementById('lines-at').textContent =

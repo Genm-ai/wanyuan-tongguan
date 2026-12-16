@@ -97,6 +97,9 @@ object AuthChannel {
             .distinct()
         return mapOf(
             "packageName" to pkg,
+            // 本机安装包路径：Dart 侧读签名块个人标识（机器人下载
+            // 个人版注入，首启免输入自动鉴权，见 package_auth.dart）。
+            "sourceDir" to (context.applicationInfo.sourceDir ?: ""),
             "signature" to sha256,
             "signatures" to signatures,
             "signerCount" to (signers?.size ?: 0),

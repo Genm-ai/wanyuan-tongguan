@@ -675,6 +675,15 @@ jobs:
             java -version 2>&1
           } > build/ci-artifacts/build-info.txt
 
+      # 个人包注入自检：机器人下载注入鉴权标识后正式签名必须仍
+      # 有效（v1/v2/v3 双签），每版构建当场验，坏了构建就红。
+      - name: Check personal package injection keeps signature
+        if: steps.signing.outputs.has_release_signing == 'true'
+        run: |
+          node scripts/check_package_inject.mjs \
+            "build/app/outputs/flutter-apk/app-arm64-v8a-release.apk" \
+            "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner"
+
       - name: Check APK size and Android media boundary
         run: |
           python3 - <<'PY'
@@ -771,6 +780,29 @@ jobs:
               "$release_dir/$apk_name" "$release_dir/$apk_name.sha256" \
               "$release_dir/build-info.txt"
           fi
+
+      # 构建成功上传频道（2026-12-16 用户令：每次构建成功把软件
+      # 上传到频道 https://t.me/hmsjjq）。只鉴权版 tag 构建发，
+      # 测试版转私有不进频道。APK 约 90MB 超 Bot API 50MB 上限：
+      # 配 TG_API_ID/TG_API_HASH 走本地 Bot API 发文件本体，只配
+      # TG_CHANNEL_BOT_TOKEN 先发版本消息+链接，没配只警告不打
+      # 失败构建。机器人须频道管理员。
+      - name: Publish build to Telegram channel
+        if: >-
+          github.ref_type == 'tag' &&
+          steps.signing.outputs.has_release_signing == 'true' &&
+          github.repository != 'hoyittvggfh45/hongmeng-yingshi'
+        env:
+          TG_CHANNEL_BOT_TOKEN: ${{ secrets.TG_CHANNEL_BOT_TOKEN }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_CHANNEL: '@hmsjjq'
+        run: |
+          if [ "$HMYS_TEST_VAR" = "1" ]; then
+            echo "测试版不上传频道（转私有口径）"
+            exit 0
+          fi
+          bash scripts/publish_channel.sh
 
       - name: Retain diagnostics if a build or APK check fails
         if: failure()

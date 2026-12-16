@@ -14,6 +14,7 @@ import '../services/platform_channel.dart';
 import '../services/app_variant.dart';
 import '../services/shell_only.dart';
 import 'auth_gate.dart';
+import 'package_auth.dart';
 import 'tg_auth_config.dart';
 
 export 'tg_auth_config.dart';
@@ -128,6 +129,20 @@ class TgGroupAuth {
       }
     }).catchError((_) {});
   }
+
+  /// 个人分发包自动鉴权状态文案（机器人下载注入个人标识的包
+  /// 首启免输入自动绑定）：null=本包无个人标识或已解锁不用提示；
+  /// 有值时鉴权页明示正在自动鉴权/失败原因，不让用户对着填 ID
+  /// 页猜。普通包恒 null，页面照旧。
+  final ValueNotifier<String?> packageAuthHint = ValueNotifier(null);
+  Map<String, dynamic>? _packageAuth;
+  bool _packageAuthLoaded = false;
+  bool _packageClaimDead = false;
+  int _packageClaimLastTrySec = 0;
+
+  /// 单测注入个人标识（真机读本机安装包签名块）。
+  @visibleForTesting
+  Future<Map<String, dynamic>?> Function()? debugPackageAuthOverride;
 
   /// 鉴权页/签到页打开时查一次新版（未绑定老版本也提示更新）：
   /// GET /api/latest 三路兜底，失败静默不挡鉴权。
@@ -354,6 +369,12 @@ class TgGroupAuth {
     _nextOnlineRecheck = null;
     _checkInFlight = null;
     debugPostOverride = null;
+    debugPackageAuthOverride = null;
+    _packageAuth = null;
+    _packageAuthLoaded = false;
+    _packageClaimDead = false;
+    _packageClaimLastTrySec = 0;
+    packageAuthHint.value = null;
     debugPublicKeyJwkOverride = null;
     _debugEnforcedOverride = null;
     onUnlocked = null;
@@ -743,6 +764,9 @@ class TgGroupAuth {
       _setState(TgAuthState.unlocked);
       unawaited(checkNow());
     } else {
+      // 个人版首启免输入：先拿包内个人标识 claim 绑本设备，
+      // 通了直接解锁；没标识/没通再走下面认绑定老路。
+      if (await tryClaimPackageAuth()) return state.value;
       // 先联网认绑定、后决定弹不弹（12.118）：已绑定但凭证过期
       // 的人旧口径先置未绑定弹验证页、查通才撤，面板显已绑定
       // 壳却弹窗。查的期间保持 dormant 不盖验证页（启动装配
@@ -834,8 +858,94 @@ class TgGroupAuth {
     return future;
   }
 
+  /// 个人包自动鉴权：本包带机器人注入的个人标识且本机还没解锁
+  /// 时，先拿标识令牌 claim 绑本设备（免输入）。成功解锁回 true；
+  /// 无标识/标识已定性失效（已绑他机/退群/过期/已用）回 false
+  /// 且本进程不再重试；瞬时失败（连不上/额度/查群失败）节流
+  /// 30 秒后随下轮复查重试。已解锁/凭证有效不打扰。
+  Future<bool> tryClaimPackageAuth() async {
+    if (!enforced || _packageClaimDead) return false;
+    if (state.value == TgAuthState.unlocked && _credentialStillValid()) {
+      return false;
+    }
+    if (!_packageAuthLoaded) {
+      _packageAuthLoaded = true;
+      final override = debugPackageAuthOverride;
+      if (override != null) {
+        _packageAuth = await override();
+      } else {
+        try {
+          final info = await const AppMethodChannel('fqapp/auth')
+              .invokeMapMethod<dynamic, dynamic>('packageInfo')
+              .timeout(const Duration(milliseconds: 500));
+          _packageAuth =
+              await readOwnPackageAuth('${info?['sourceDir'] ?? ''}');
+        } catch (_) {
+          _packageAuth = null;
+        }
+      }
+    }
+    final token = _packageAuth?['token'];
+    if (token is! String || token.isEmpty) return false;
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    if (nowSec - _packageClaimLastTrySec < 30 &&
+        _packageClaimLastTrySec != 0) {
+      return false;
+    }
+    _packageClaimLastTrySec = nowSec;
+    packageAuthHint.value = '检测到个人版安装包，正在自动鉴权（免输入）…';
+    final res = await _post('/bind/claim-package', {
+      'device_id': await deviceId(),
+      'package_token': token,
+      if ((await deviceName()).isNotEmpty) 'device_name': await deviceName(),
+    }, continueReasons: const {
+      'invalid_package',
+      'expired_package',
+      'used_package',
+      'already_bound',
+      'quota_exceeded',
+      'lookup_failed',
+    });
+    if (res?['in_group'] == true && await _applyUnlock(res!)) {
+      packageAuthHint.value = null;
+      return true;
+    }
+    final reason = '${res?['reason'] ?? ''}';
+    // 定性失效不再重试，鉴权页明示走机器人重下/换设备确认；
+    // 手动填注册 ID 路照常可用，不把人锁死在自动路。
+    if (const {
+      'invalid_package',
+      'expired_package',
+      'used_package',
+      'already_bound',
+      'not_member',
+    }.contains(reason)) {
+      _packageClaimDead = true;
+      packageAuthHint.value = switch (reason) {
+        'already_bound' =>
+          '这个个人包的账号已绑定其他设备：私聊机器人点「软件下载」确认换设备后重新下载个人版，或填注册 ID 验证。',
+        'not_member' => '个人包账号不在鸿蒙群内，进群后私聊机器人重新下载个人版。',
+        'expired_package' => '个人包鉴权标识已过期，私聊机器人重新下载个人版即可免输入。',
+        'used_package' => '个人包鉴权标识已被使用，私聊机器人重新下载个人版。',
+        _ => '个人包鉴权标识无效，私聊机器人重新下载个人版，或填注册 ID 验证。',
+      };
+    } else {
+      packageAuthHint.value =
+          '个人包自动鉴权暂时没通（网络/服务器忙），会自动重试；也可以填注册 ID 验证。';
+    }
+    return false;
+  }
+
   Future<TgAuthState> _checkNowInner() async {
     if (!enforced) return state.value;
+    // 个人版免输入重试：标识已加载才 await claim（启动路已
+    // 加载）；未加载不阻塞 /check 轮询，后台加载+claim，通了
+    // 自己解锁（鉴权页轮询不被通道读包拖慢）。
+    if (_packageAuthLoaded) {
+      if (await tryClaimPackageAuth()) return state.value;
+    } else {
+      unawaited(tryClaimPackageAuth());
+    }
     final generationAtStart = _authGeneration;
     final res = await _post('/check', {
       'device_id': await deviceId(),

@@ -153,9 +153,31 @@ class _TgGroupAuthPageState extends State<TgGroupAuthPage> {
                   );
                 },
               ),
+              // 个人版安装包自动鉴权状态（机器人下载注入标识）：
+              // 有标识才显，普通包不占位。
+              ValueListenableBuilder<String?>(
+                valueListenable: auth.packageAuthHint,
+                builder: (context, hint, _) => hint == null
+                    ? const SizedBox.shrink()
+                    : Padding(
+                        padding: const EdgeInsets.only(top: 12),
+                        child: Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .primaryContainer,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(hint),
+                        ),
+                      ),
+              ),
               const SizedBox(height: 16),
               const Text(
                 '绑定说明（照着做，一次即可）：\n'
+                '⓪ 机器人「软件下载」下的个人版安装包已注入鉴权，'
+                '安装打开自动绑定免输入，不用走下面步骤。\n'
                 '① 最快：点下面「一键自动注册」，跳到 Telegram 点一下面板就绑好，'
                 '回来自动解锁——不用复制、不用粘贴注册 ID。\n'
                 '② 也可以手动：私聊机器人 $kTgAuthBotUsername 点「直接注册」，'

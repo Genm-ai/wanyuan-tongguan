@@ -111,3 +111,28 @@ wrangler.toml；secrets 已在部署侧，改版不用重设）。
   `TG_AUTH` 已在 wrangler.toml；CF 独立运行不要设 `PROXY_TO`
   （设了请求代理去 Vercel、cron 与存储分叉）。Vercel 同步部署
   只是兜底（同代码，cron 只在 CF 跑）。
+
+## 个人版分发（2026-12-16 用户令）
+
+照录屏个人版：机器人「软件下载」/面板「下载个人版」→ 查在鸿蒙群
+→ 同意须知 → 服务端签个人令牌 → `GET /dl/pkg?t=` 把令牌注入
+基础 APK 的 Signing Block 自定义对（ID `0x48534A51`，Walle 同理，
+正式签名不失效不用重签）流式下发 → 壳首启读标识
+`POST /bind/claim-package` 自动绑设备免输入。一号一设备不变：
+已绑他机明示 `already_bound`，换设备走机器人二次确认后重下；
+令牌一次性 nonce（`pkgdone:` 回执，同机重放幂等、他机明示已用），
+包内令牌 30 天、下载链接 2 小时，claim 时仍查在群，退群失效。
+
+基础包：每版构建成功 CI 上传频道 https://t.me/hmsjjq
+（`scripts/publish_channel.sh`，只鉴权版 tag 构建）并挂 GitHub
+Release，注入取 Release 基础包。APK 约 90MB 超 Bot API 云端
+50MB 上限：仓库 Secret 配 `TG_CHANNEL_BOT_TOKEN`（频道管理员
+机器人令牌）+ `TG_API_ID`/`TG_API_HASH` 时 CI 起本地
+telegram-bot-api 发文件本体；只配令牌先发版本消息+链接；
+没配只警告不打失败构建。
+
+部署：Vercel 与 CF 两路同代码（`tg_auth_vercel/scripts/sync_worker.sh`
+同步后部署 Vercel，CF 同步部署）；新路由 `/dl/pkg`、
+`/bind/claim-package`、`/api/download-personal` 已进 vercel.json
+rewrites。壳侧读标识随下一整包（原生 sourceDir 通道），热补丁
+带不了；旧版下个人包照常安装、填注册 ID 验证。

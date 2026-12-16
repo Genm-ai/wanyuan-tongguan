@@ -1,7 +1,7 @@
 // Worker 逻辑单测：node --test worker.test.mjs（KV/TG/GitHub 全 mock）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { handleRequest, isInChat, mpCron, PANEL_HTML, releaseNotesExcerpt, verifyInitData, verifyInitDataDetailed } from './worker.js';
+import { handleRequest, injectPackageAuth, injectPackageAuthStream, isInChat, mpCron, PANEL_HTML, parseApkSigningBlock, releaseNotesExcerpt, verifyInitData, verifyInitDataDetailed } from './worker.js';
 
 function makeKv() {
   const map = new Map();
@@ -17,6 +17,7 @@ async function makeEnv() {
   const pair = await crypto.subtle.generateKey(
     { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
   const jwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
+  const pubJwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
   const kv = makeKv();
   kv.map.set('config:chat_id', '-1004456248152');
   return {
@@ -25,6 +26,7 @@ async function makeEnv() {
       BOT_TOKEN: 'test-bot-token',
       SOURCE_KEY: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
       SIGNING_KEY_JWK: JSON.stringify(jwk),
+      CREDENTIAL_PUBLIC_KEYS_JWK: JSON.stringify([pubJwk]),
       WEBHOOK_SECRET: 'hook-secret',
       CHAT_ID: '-1004456248152',
     },
@@ -55,7 +57,7 @@ function makeFetch({ memberStatus = 'member', sent = [] } = {}) {
           assets: [
             {
               name: 'hongmeng-2026.12.96.apk',
-              browser_download_url: 'https://example.com/app.apk',
+              browser_download_url: 'https://github.com/hoyittvggfh45/wanyuan-tongguan/releases/download/v2026.12.96/app.apk',
               size: 104857600,
               digest: 'sha256:abc123',
             },
@@ -342,7 +344,7 @@ test('/api/panel：验签后回绑定/站点/动态最新 Release 并缓存', as
   assert.equal(data.bound, false);
   assert.ok(data.sites.length >= 3);
   assert.equal(data.release.tag, 'v2026.12.96');
-  assert.equal(data.release.apk.url, 'https://example.com/app.apk');
+  assert.equal(data.release.apk.url, 'https://github.com/hoyittvggfh45/wanyuan-tongguan/releases/download/v2026.12.96/app.apk');
   assert.equal(data.release.sha256, 'abc123');
   assert.equal(data.release.dynamic, true);
 
@@ -378,9 +380,11 @@ test('命令菜单：/mydev /status /download /panel /help', async () => {
 
   assert.match((await cmd('/status')).text, /在鸿蒙群内/);
   const dl = await cmd('/download');
+  assert.match(dl.text, /下载须知/);
   assert.match(dl.text, /v2026\.12\.96/);
-  assert.match(dl.text, /example\.com\/app\.apk/);
-  assert.match(dl.text, /SHA-256：abc123/);
+  assert.match(dl.text, /免输入注册 ID/);
+  assert.ok(dl.reply_markup.inline_keyboard.flat()
+    .some((b) => b.callback_data === 'dl_agree'));
   const panel = await cmd('/panel');
   assert.ok(panel.reply_markup.keyboard.flat()
     .some((b) => b.web_app?.url.endsWith('/panel')));
@@ -1706,7 +1710,7 @@ test('双机器人底部按键：签到/注册等按键同路，pending 不吞�
   await handleRequest(priv('📝 注册'), env, deps);
   assert.match(lastText(), /注册 ID：[A-Z2-9]{10}/);
   await handleRequest(priv('📦 软件下载'), env, deps);
-  assert.match(lastText(), /软件下载/);
+  assert.match(lastText(), /下载须知/);
   await handleRequest(priv('📊 鉴权状态'), env, deps);
   assert.match(lastText(), /鸿蒙群状态：在鸿蒙群内/);
   await handleRequest(priv('🏠 打开面板'), env, deps);
@@ -1983,4 +1987,136 @@ test('release notes excerpt drops stale-version notes', () => {
   const fresh = '## 鸿蒙视界 v2026.12.135 更新\n\n- 刮削设置选网盘\n- 数据库加载慢修复';
   assert.match(releaseNotesExcerpt(fresh, 'v2026.12.135'), /刮削设置选网盘/);
   assert.match(releaseNotesExcerpt('- 无版本号说明', 'v2026.12.135'), /无版本号/);
+});
+
+// --- 个人分发包（2026-12-16）：注入签名块 + 免输入 claim ---
+function fakeApkBytes() {
+  const pair = (id, value) => {
+    const out = new Uint8Array(12 + value.length);
+    const dv = new DataView(out.buffer);
+    dv.setBigUint64(0, BigInt(4 + value.length), true);
+    dv.setUint32(8, id, true);
+    out.set(value, 12);
+    return out;
+  };
+  const entries = new Uint8Array(100).fill(7);
+  const pairs = pair(0x7109871a, new Uint8Array(64).fill(1));
+  const blockSize = pairs.length + 24;
+  const block = new Uint8Array(8 + blockSize);
+  const bdv = new DataView(block.buffer);
+  bdv.setBigUint64(0, BigInt(blockSize), true);
+  block.set(pairs, 8);
+  bdv.setBigUint64(8 + pairs.length, BigInt(blockSize), true);
+  block.set(new TextEncoder().encode('APK Sig Block 42'), 8 + pairs.length + 8);
+  const cd = new Uint8Array(46).fill(3);
+  const eocd = new Uint8Array(22);
+  const edv = new DataView(eocd.buffer);
+  edv.setUint32(0, 0x06054b50, true);
+  edv.setUint32(12, cd.length, true);
+  edv.setUint32(16, entries.length + block.length, true);
+  const out = new Uint8Array(entries.length + block.length + cd.length + 22);
+  out.set(entries, 0);
+  out.set(block, entries.length);
+  out.set(cd, entries.length + block.length);
+  out.set(eocd, entries.length + block.length + cd.length);
+  return out;
+}
+
+test('个人包注入：签名块加对、尺寸与 CD 偏移修正、可解析回读', async () => {
+  const apk = fakeApkBytes();
+  const payload = JSON.stringify({ v: 1, token: 'abc.def', tg: 42 });
+  const injected = injectPackageAuth(apk, payload);
+  const plan = parseApkSigningBlock(injected, injected.length);
+  assert.ok(plan.existing);
+  const value = new TextDecoder().decode(injected.subarray(
+    plan.existing.start + 12, plan.existing.start + plan.existing.len));
+  assert.equal(JSON.parse(value).token, 'abc.def');
+  // 重复注入替换旧标识不叠加。
+  const again = injectPackageAuth(injected,
+    JSON.stringify({ v: 1, token: 'xyz.123', tg: 42 }));
+  const plan2 = parseApkSigningBlock(again, again.length);
+  const value2 = new TextDecoder().decode(again.subarray(
+    plan2.existing.start + 12, plan2.existing.start + plan2.existing.len));
+  assert.equal(JSON.parse(value2).token, 'xyz.123');
+  // 流式注入（小块切分跨界）与内存版逐字节一致。
+  const plan0 = parseApkSigningBlock(apk, apk.length);
+  const chunks = [];
+  for (let i = 0; i < apk.length; i += 17) chunks.push(apk.subarray(i, i + 17));
+  const stream = new ReadableStream({
+    start(c) { for (const ch of chunks) c.enqueue(ch); c.close(); },
+  });
+  const streamed = new Uint8Array(await new Response(
+    injectPackageAuthStream(stream, plan0, payload)).arrayBuffer());
+  assert.deepEqual(streamed, injected);
+});
+
+test('个人版全链：机器人同意→下载链接→注入包→首启 claim 免输入绑定', async () => {
+  const { env } = await makeEnv();
+  const sent = [];
+  const apk = fakeApkBytes();
+  const baseFetch = makeFetch({ sent });
+  const fetchImpl = async (url, init = {}) => {
+    if (String(url).endsWith('/app.apk')) {
+      if (init.headers?.range) {
+        return {
+          status: 206, ok: true,
+          headers: new Headers({
+            'content-range': `bytes 0-${apk.length - 1}/${apk.length}`,
+          }),
+          arrayBuffer: async () => apk.buffer,
+        };
+      }
+      return {
+        status: 200, ok: true, headers: new Headers(),
+        body: new ReadableStream({
+          start(c) { c.enqueue(apk); c.close(); },
+        }),
+      };
+    }
+    return baseFetch(url, init);
+  };
+  const deps = { fetch: fetchImpl, now: () => 1_700_000_000 };
+
+  // 点同意 → 私发个人版下载按钮。
+  await handleRequest(hook({
+    callback_query: {
+      id: 'cb1', data: 'dl_agree',
+      from: { id: 42 }, message: { chat: { id: 42, type: 'private' } },
+    },
+  }), env, deps);
+  const btn = sent.map((m) => m.payload.reply_markup?.inline_keyboard)
+    .filter(Boolean).flat(2).find((b) => b.url?.includes('/dl/pkg?t='));
+  assert.ok(btn, '应私发个人版下载链接');
+
+  // 打开链接 → 注入个人标识的 APK。
+  const dlRes = await handleRequest(get(new URL(btn.url).pathname +
+    new URL(btn.url).search), env, deps);
+  assert.equal(dlRes.status, 200);
+  const personal = new Uint8Array(await dlRes.arrayBuffer());
+  const plan = parseApkSigningBlock(personal, personal.length);
+  assert.ok(plan.existing);
+  const ident = JSON.parse(new TextDecoder().decode(personal.subarray(
+    plan.existing.start + 12, plan.existing.start + plan.existing.len)));
+  assert.equal(ident.tg, 42);
+
+  // 首启 claim：免输入绑设备发凭证；同机重放幂等，他机明示已用。
+  const device = 'device-1234567890abcdef';
+  const claim = await (await handleRequest(req('/bind/claim-package', {
+    device_id: device, package_token: ident.token,
+  }), env, deps)).json();
+  assert.equal(claim.in_group, true);
+  assert.equal(claim.tg_id, 42);
+  const again = await (await handleRequest(req('/bind/claim-package', {
+    device_id: device, package_token: ident.token,
+  }), env, deps)).json();
+  assert.equal(again.in_group, true);
+  const other = await (await handleRequest(req('/bind/claim-package', {
+    device_id: 'device-9999999999999999', package_token: ident.token,
+  }), env, deps)).json();
+  assert.equal(other.reason, 'used_package');
+  // 伪造令牌拒。
+  const forged = await (await handleRequest(req('/bind/claim-package', {
+    device_id: device, package_token: 'AAAA.BBBB',
+  }), env, deps)).json();
+  assert.equal(forged.reason, 'invalid_package');
 });
