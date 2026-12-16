@@ -277,6 +277,13 @@ test('Mini App：/panel 页面路由四页签', async () => {
   // 皇帝频道入口卡（订阅中心）：文案+频道链接齐。
   assert.ok(html.includes('皇帝频道 · 写源成品推送'));
   assert.ok(html.includes('https://t.me/+Id3ju1lRw14xMDA1'));
+  // 下载个人版不许当网页打开：TG 原生 downloadFile/同页附件下载，
+  // 兜底不拿发布页冒充；网页版入口在下载个人版下面单独一行。
+  assert.ok(html.includes('downloadFile'));
+  assert.ok(!html.includes('openLink(d.url)'));
+  assert.ok(html.includes("window.__dlDirectUrl = r.apk ? r.apk.url : '';"));
+  assert.ok(html.indexOf('下载个人版') < html.indexOf('网页版'));
+  assert.ok(html.includes('openWebPanel'));
   const ping = await (await handleRequest(get('/api/ping'), env,
     { now: () => 123 })).json();
   assert.deepEqual(ping, { ok: true, ts: 123 });

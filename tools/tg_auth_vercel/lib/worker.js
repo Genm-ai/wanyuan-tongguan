@@ -3776,6 +3776,7 @@ async function handleRequestInner(request, env, deps = {}) {
           env, user.id, release, now, fetchImpl);
         const origin = new URL(panelUrlOf(env)).origin;
         return json({ ok: true, tag: release.tag,
+          file_name: release.apk.name ?? 'hongmeng.apk',
           url: `${origin}/dl/pkg?t=${encodeURIComponent(tokens.dl_token)}` });
       } catch (_) {
         return json({ ok: false, reason: 'quota_exceeded' });
@@ -4672,6 +4673,14 @@ export const PANEL_HTML = `<!DOCTYPE html>
         <button class="btn small" id="dl-btn" onclick="downloadPersonal()">下载个人版</button>
       </div>
       <div class="app-row">
+        <div class="app-ic">🌐</div>
+        <div style="flex:1;min-width:0">
+          <div class="app-name">网页版<span class="tag">通用</span></div>
+          <div class="app-desc">在浏览器打开面板</div>
+        </div>
+        <button class="btn small" onclick="openWebPanel()">打开</button>
+      </div>
+      <div class="app-row">
         <div class="app-ic">🏛</div>
         <div style="flex:1;min-width:0">
           <div class="app-name">站点一览<span class="tag">通用</span></div>
@@ -5114,7 +5123,8 @@ export const PANEL_HTML = `<!DOCTYPE html>
       r.notes ? '更新要点：\\n' + r.notes : '';
     document.getElementById('dl-sha').textContent =
       r.sha256 ? 'SHA-256：' + r.sha256 : '';
-    window.__dlDirectUrl = r.apk ? r.apk.url : r.page_url;
+    // 兜底只许直达安装包，绝不拿发布页冒充下载（点了打开网页）。
+    window.__dlDirectUrl = r.apk ? r.apk.url : '';
     document.getElementById('dl-page').href = r.page_url;
   }).catch(function () {
     panelDone = true;
@@ -5129,6 +5139,30 @@ export const PANEL_HTML = `<!DOCTYPE html>
     cb.onclick = function () { window.location.reload(); };
     cb.classList.remove('hide');
   });
+  function startDownload(url, fileName) {
+    // 下载不许当网页打开：TG 内走原生 downloadFile（Bot API 8.0+，
+    // 不跳浏览器）；老客户端/网页版用同页附件下载，响应带
+    // Content-Disposition: attachment，浏览器直接落盘不打开页面。
+    var t = getTg();
+    if (t && t.downloadFile) {
+      t.downloadFile({ url: url, file_name: fileName || 'hongmeng.apk' },
+        function () {});
+      return;
+    }
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = fileName || 'hongmeng.apk';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+  function openWebPanel() {
+    // 网页版入口（下载个人版下面）：明确就是打开网页，与下载分开。
+    var url = window.location.origin + '/panel';
+    var t = getTg();
+    if (t && t.openLink) t.openLink(url);
+    else window.open(url, '_blank');
+  }
   function downloadPersonal() {
     var btn = document.getElementById('dl-btn');
     btn.disabled = true;
@@ -5138,17 +5172,21 @@ export const PANEL_HTML = `<!DOCTYPE html>
       btn.textContent = '下载个人版';
       if (d && d.ok && d.url) {
         // 个人版已注入鉴权，安装打开免输入自动绑定。
-        if (tg && tg.openLink) tg.openLink(d.url);
-        else window.open(d.url, '_blank');
+        startDownload(d.url, d.file_name);
       } else if (window.__dlDirectUrl) {
-        // 个人版生成失败退回普通包（填注册 ID 验证）。
-        if (tg && tg.openLink) tg.openLink(window.__dlDirectUrl);
-        else window.open(window.__dlDirectUrl, '_blank');
+        // 个人版生成失败退回普通包直链下载（填注册 ID 验证），
+        // 不跳发布页网页。
+        startDownload(window.__dlDirectUrl, '');
+      } else {
+        var t = getTg();
+        var msg = '个人版生成失败（' + ((d && d.reason) || '未知') +
+          '），确认在鸿蒙群后重试。';
+        if (t && t.showAlert) t.showAlert(msg); else alert(msg);
       }
     }).catch(function () {
       btn.disabled = false;
       btn.textContent = '下载个人版';
-      if (window.__dlDirectUrl) window.open(window.__dlDirectUrl, '_blank');
+      if (window.__dlDirectUrl) startDownload(window.__dlDirectUrl, '');
     });
   }
   function renderLines(lines) {
