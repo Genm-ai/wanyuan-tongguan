@@ -71,6 +71,7 @@ String _unescape(String value) => value
     .replaceAll(r"\'", "'")
     .replaceAll('&amp;', '&')
     .replaceAll('&quot;', '"')
+    .replaceAll('&nbsp;', ' ')
     .trim();
 
 /// 酷我搜索接口回的是单引号伪 JSON，不能 jsonDecode；
@@ -259,16 +260,68 @@ class BuiltinMusicClient extends DramaSiteContentClient {
     episodes: [DramaSiteEpisode(videoId: seriesId, title: '播放')],
   );
 
+  /// 网易云播放接口回 `data[0].url`，无版权歌回 null+code404。
+  /// 官方外链 outer/url 现跳 404 网页（2026-12-16 真网实测
+  /// 「爱你」297710），原样进播放器恒播放出错，不能再用。
+  static String parseNeteasePlayUrl(String body) {
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is Map && decoded['data'] is List) {
+        for (final row in decoded['data'] as List) {
+          if (row is Map) {
+            final url = '${row['url'] ?? ''}'.trim();
+            if (url.startsWith('http')) return url;
+          }
+        }
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  Future<DramaPlaySource> _neteasePlaySource(DramaSiteEpisode episode) async {
+    final id = episode.videoId.trim();
+    var url = '';
+    try {
+      final uri =
+          Uri.parse('https://music.163.com/api/song/enhance/player/url/v1')
+              .replace(
+                queryParameters: {
+                  'ids': '[$id]',
+                  'level': 'standard',
+                  'encodeType': 'mp3',
+                },
+              );
+      url = parseNeteasePlayUrl(await _fetcher(uri, _headers));
+    } catch (_) {
+      url = '';
+    }
+    if (url.isNotEmpty) return DramaPlaySource(url: url, headers: _headers);
+    // 网易云无版权时按歌名去酷我找同名歌兜底，能播优先；
+    // 只认歌名完全一致（去空白），不对名不乱播别的歌。
+    final title = episode.title.trim();
+    if (title.isNotEmpty && title != '播放' && title != '音乐') {
+      try {
+        final kuwo = BuiltinMusicClient(builtinMusicKuwoId, fetcher: _fetcher);
+        final found = await kuwo.search(title);
+        String norm(String s) => s.replaceAll(RegExp(r'\s+'), '');
+        final match = found
+            .where((item) => norm(item.title) == norm(title))
+            .firstOrNull;
+        if (match != null) {
+          return await kuwo.playSource(
+            DramaSiteEpisode(videoId: match.id, title: match.title),
+          );
+        }
+      } catch (_) {}
+    }
+    throw StateError('网易云这首歌暂无可播地址（版权限制），换酷我或洛雪音源试试');
+  }
+
   @override
   Future<DramaPlaySource> playSource(DramaSiteEpisode episode) async {
     final id = episode.videoId.trim();
     if (id.isEmpty) throw StateError('歌曲 id 为空');
-    if (!_isKuwo) {
-      return DramaPlaySource(
-        url: 'https://music.163.com/song/media/outer/url?id=$id.mp3',
-        headers: _headers,
-      );
-    }
+    if (!_isKuwo) return _neteasePlaySource(episode);
     // 转换接口 response=url 回纯文本 https 直链（2026-12-16
     // 真网实测 Range 206、无 Referer 可播）；response=res 回
     // 的是 mp3 字节流本身，按文本解析恒为空——此前写 res，

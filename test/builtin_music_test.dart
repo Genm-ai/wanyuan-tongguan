@@ -82,12 +82,16 @@ void main() {
     expect(urls.any((u) => u.contains('search.kuwo.cn')), isTrue);
   });
 
-  test('网易云取流为官方外链', () async {
+  test('网易云明文搜索与播放接口取流', () async {
     final urls = <String>[];
     final client = BuiltinMusicClient(
       builtinMusicNeteaseId,
       fetcher: (uri, headers) async {
         urls.add(uri.toString());
+        if (uri.path.contains('enhance/player/url')) {
+          return '{"data":[{"id":123,"url":"https://example.com/wy.mp3",'
+              '"code":200}]}';
+        }
         return '{"result":{"songs":[{"id":123,"name":"歌",'
             '"artists":[{"name":"歌手"}],"album":{"picUrl":""}}]}}';
       },
@@ -100,7 +104,35 @@ void main() {
     final source = await client.playSource(
       const DramaSiteEpisode(videoId: '123', title: '歌'),
     );
-    expect(source.url, 'https://music.163.com/song/media/outer/url?id=123.mp3');
+    // 官方外链 outer/url 现跳 404 网页，不能再用。
+    expect(source.url, 'https://example.com/wy.mp3');
+    expect(urls.last, contains('enhance/player/url'));
+  });
+
+  test('网易云无版权按歌名酷我同名兜底', () async {
+    final client = BuiltinMusicClient(
+      builtinMusicNeteaseId,
+      fetcher: (uri, headers) async {
+        if (uri.path.contains('enhance/player/url')) {
+          return '{"data":[{"id":297710,"url":null,"code":404}]}';
+        }
+        if (uri.host.contains('search.kuwo.cn')) {
+          return "{'abslist':[{'ARTIST':'王心凌','MUSICRID':'MUSIC_345',"
+              "'SONGNAME':'爱你','web_albumpic_short':''},"
+              "{'ARTIST':'别人','MUSICRID':'MUSIC_999',"
+              "'SONGNAME':'爱你了','web_albumpic_short':''}]}";
+        }
+        if (uri.host.contains('antiserver')) {
+          expect(uri.queryParameters['response'], 'url');
+          return 'https://example.com/aini.mp3';
+        }
+        return '{}';
+      },
+    );
+    final source = await client.playSource(
+      const DramaSiteEpisode(videoId: '297710', title: '爱你'),
+    );
+    expect(source.url, 'https://example.com/aini.mp3');
   });
 
   test('酷我播放地址解析纯文本兜底', () {
