@@ -17,7 +17,9 @@ import java.util.concurrent.Executors
 /**
  * 外部打开接收（导入核查第二卷）：用户在电报/文件管理器里点开
  * .py/.json/.idjplugin/.sql 等文件、选了本 App 打开时，Manifest 的
- * ACTION_VIEW 关联把 intent 交到 MainActivity，本插件负责接住它：
+ * ACTION_VIEW 关联把 intent 交到 MainActivity；把 .py 分享给本 App
+ * 时走 ACTION_SEND（2026-12-16 用户令外部分享打开自动进站置顶，
+ * 文件在 EXTRA_STREAM 里）。两路都由本插件接住：
  * content URI 流式拷进 cacheDir（**保留原始文件名**，Dart 侧判型与
  * 报错都要用原名），file URI 直接用原路径不拷贝；拷好后把
  * {name, path, ownedCopy} 存为待处理项，并经通道
@@ -57,7 +59,7 @@ class ExternalIntakePlugin : FlutterPlugin, ActivityAware,
         binding.addOnNewIntentListener(this)
         // 冷启动入口：拉起 App 的那个 VIEW intent 在 Activity 的
         // 启动 intent 里，引擎装配时先接住它。
-        binding.activity.intent?.let { handleViewIntent(it) }
+        binding.activity.intent?.let { handleExternalIntent(it) }
     }
 
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) =
@@ -79,7 +81,7 @@ class ExternalIntakePlugin : FlutterPlugin, ActivityAware,
         // App 已在运行时再点开一个文件：singleTop 把新 intent
         // 送到这里，同路接住。返回 false 不拦截，Flutter 侧
         // 自己的 intent 处理（如果有）照常。
-        handleViewIntent(intent)
+        handleExternalIntent(intent)
         return false
     }
 
@@ -112,11 +114,16 @@ class ExternalIntakePlugin : FlutterPlugin, ActivityAware,
         }
     }
 
-    private fun handleViewIntent(intent: Intent) {
-        if (intent.action != Intent.ACTION_VIEW) return
+    private fun handleExternalIntent(intent: Intent) {
+        // 点开打开走 ACTION_VIEW（文件在 data），分享进来走
+        // ACTION_SEND（文件在 EXTRA_STREAM）；其余 intent 不接。
+        val uri = when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_SEND -> streamUri(intent)
+            else -> return
+        } ?: return
         if (intent === lastHandledIntent) return
         lastHandledIntent = intent
-        val uri = intent.data ?: return
         ioExecutor.execute {
             val prepared = runCatching { prepareFile(uri) }
             mainHandler.post {
@@ -137,6 +144,20 @@ class ExternalIntakePlugin : FlutterPlugin, ActivityAware,
                 runCatching { channel.invokeMethod("onExternalFile", payload) }
             }
         }
+    }
+
+    /** 分享 intent 里的文件 URI：EXTRA_STREAM（个别发送方只放
+     *  ClipData，兜底取第一项）。 */
+    @Suppress("DEPRECATION")
+    private fun streamUri(intent: Intent): Uri? {
+        val stream = if (android.os.Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+        }
+        if (stream != null) return stream
+        val clip = intent.clipData
+        return if (clip != null && clip.itemCount > 0) clip.getItemAt(0).uri else null
     }
 
     /** 把 intent 的文件准备成本地路径：file URI 用原路径，

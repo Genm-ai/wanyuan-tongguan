@@ -1,14 +1,19 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/services.dart';
 
 import '../actress/actress_db_import.dart';
 import '../actress/actress_db_source.dart';
 import '../actress/import_job_service.dart';
 import 'enc_plugin_store.dart';
+import 'file_text_picker.dart';
 import 'hope_plugin.dart';
 import 'idj_plugin_store.dart';
 import 'local_file_import.dart';
+import 'site_category.dart';
+import 'site_recycle_bin.dart';
 import 'site_library.dart';
 import 'source_registry.dart';
 import 'sql_text_stream.dart' show importFailureZh;
@@ -30,6 +35,13 @@ import 'sql_text_stream.dart' show importFailureZh;
 ///   不硬塞（第一卷登记的后续项）；
 /// - 文本链认不出的内容 → 保留原名＋中文报错（importFailureZh
 ///   清洗），不改名、不露英文原文。
+///
+/// py 站点特例（2026-12-16 用户令「py文件外部分享打开 自动打开
+/// 该py站点并在站点列表置顶」）：外部打开/分享进来的 py 导入
+/// 成功后，该站置顶到站点列表最前（摘同名隐藏、移出回收站），
+/// 结果带 openSiteId/openSiteName，呈现层直接打开该站浏览页，
+/// 不再只弹「导入完成」等用户自己去站点列表里找。其余格式
+/// 保持原口径（结果框告知）。
 
 /// 外部文件分流到的现行导入链。
 enum ExternalIntakeRoute {
@@ -94,6 +106,8 @@ class ExternalIntakeResult {
     required this.ok,
     required this.message,
     this.siteIds = const [],
+    this.openSiteId,
+    this.openSiteName,
   });
 
   final String fileName;
@@ -102,6 +116,17 @@ class ExternalIntakeResult {
 
   /// 文本链成功时新登记的站 id（其余链为空）。
   final List<String> siteIds;
+
+  /// 导入成功后要自动打开的站（外部 py 站专用）：非空时呈现层
+  /// 直接进该站浏览页、不弹结果框；其余格式恒为 null。
+  final String? openSiteId;
+
+  /// [openSiteId] 的站名（浏览页标题）。
+  final String? openSiteName;
+
+  /// 是不是「导入完直接打开该站」的结果（呈现层分流判定）。
+  bool get shouldAutoOpenSite =>
+      ok && openSiteId != null && openSiteId!.isNotEmpty;
 }
 
 /// 原生接收通道：待处理文件的推送（onExternalFile）与启动兜底
@@ -199,7 +224,46 @@ class ExternalFileIntakeService {
 
   /// 文本链：与站源管理页批量导入同一条——单文件成一批，
   /// 判型/登记/失败口径全复用，结果取批里唯一一条。
+  /// py 站导入成功后置顶＋回传自动打开目标（见文件头特例）；
+  /// 判型先在这里认一次只为分清是不是 py，认不出不拦——导入链
+  /// 自己会给出中文失败结果。
   Future<ExternalIntakeResult> _importText(String name, List<int> bytes) async {
+    var isPy = false;
+    String? pyText;
+    try {
+      final text = decodePickedText(bytes);
+      isPy = classifyLocalImportFile(name, text) == LocalImportKind.py;
+      if (isPy) pyText = text;
+    } catch (_) {}
+    if (isPy && pyText != null) {
+      // 同名同内容已导过：不重复登记堆重复站，直接置顶打开
+      // 已有那站（内容哈希口径与 addPyImport 落盘一致：trim 后
+      // sha256）。内容变了才走下面正常导入登记新站。
+      final registry = SourceRegistry.instance;
+      await registry.load();
+      final base = _fileBase(name);
+      final hash = sha256.convert(utf8.encode(pyText.trim())).toString();
+      SourceEntry? existing;
+      for (final entry in registry.custom) {
+        if (entry.kind == SourceKind.pyImport &&
+            entry.name == base &&
+            entry.extra['contentHash'] == hash) {
+          existing = entry;
+        }
+      }
+      if (existing != null) {
+        await SiteGridLayoutStore.pinSitesToTop([existing.id]);
+        await SiteRecycleBin.instance.restore([existing.id]);
+        return ExternalIntakeResult(
+          fileName: name,
+          ok: true,
+          message: '已置顶：${existing.name}',
+          siteIds: [existing.id],
+          openSiteId: existing.id,
+          openSiteName: existing.name,
+        );
+      }
+    }
     final batch = await LocalFileImportService.instance.importPickedFiles([
       (name: name, bytes: bytes, error: null),
     ]);
@@ -212,6 +276,20 @@ class ExternalFileIntakeService {
       );
     }
     final sites = result.sites.map((s) => '${s.name}（${s.zone}）').join('、');
+    if (isPy && result.siteIds.isNotEmpty) {
+      // 置顶到站点列表最前；同 id 若曾被卸载进回收站/同名隐藏，
+      // 一并恢复显示——刚外部打开的站必须在列表顶上看得见。
+      await SiteGridLayoutStore.pinSitesToTop(result.siteIds);
+      await SiteRecycleBin.instance.restore(result.siteIds);
+      return ExternalIntakeResult(
+        fileName: name,
+        ok: true,
+        message: sites.isEmpty ? '已导入并置顶' : '已导入并置顶：$sites',
+        siteIds: result.siteIds,
+        openSiteId: result.siteIds.first,
+        openSiteName: result.sites.isEmpty ? name : result.sites.first.name,
+      );
+    }
     return ExternalIntakeResult(
       fileName: name,
       ok: true,
@@ -260,8 +338,7 @@ class ExternalFileIntakeService {
             '${result.skipped > 0 ? '（${result.skipped} 个试加载失败已跳过）' : ''}'
             '：$names',
         siteIds: [
-          for (final manifest in result.installed)
-            'hope_plugin:${manifest.id}',
+          for (final manifest in result.installed) 'hope_plugin:${manifest.id}',
         ],
       );
     } catch (e) {
@@ -345,5 +422,13 @@ class ExternalFileIntakeService {
       ok: false,
       message: state.error ?? '数据库导入失败',
     );
+  }
+
+  /// 文件名去目录、去扩展名（与本地导入链默认站名同口径）：
+  /// 同名同内容复用判定按这个名字对登记表。
+  String _fileBase(String name) {
+    final base = name.split('/').last.split('\\').last;
+    final dot = base.lastIndexOf('.');
+    return dot > 0 ? base.substring(0, dot) : base;
   }
 }

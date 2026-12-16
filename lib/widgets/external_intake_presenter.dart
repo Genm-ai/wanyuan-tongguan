@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../pages/site_browse_page.dart';
 import '../services/external_file_intake.dart';
 import 'package:fqapp/widgets/xp/xp_dialog.dart';
 import 'xp/xp_window_kit.dart';
@@ -10,6 +11,8 @@ import 'xp/xp_window_kit.dart';
 /// 文件（冷启动兜底取＋运行中推送两路）排队逐个交给
 /// [ExternalFileIntakeService] 分流落账，并给用户一次中文结果
 /// （进度框＋结果框，与切站弹窗导入流同款深色框面）。
+/// py 站例外（2026-12-16 用户令）：导入成功直接打开该站浏览页
+/// （站已在服务层置顶到站点列表最前），不弹结果框拦路。
 ///
 /// 去重口径收在这里一处：同一个本地路径在本进程里只处理一次
 /// （冷启动时推送与兜底取可能拿到同一份），处理完通知原生侧
@@ -114,6 +117,20 @@ class ExternalIntakePresenter {
       }
     }
     if (!context.mounted) return;
+    if (result.shouldAutoOpenSite) {
+      // 外部 py 站：导完直接进该站（分类/列表），返回后站点
+      // 列表里它已置顶。通用浏览页与站源管理「浏览」同页，
+      // 小说/漫画/听书 py 点卡照常分流进阅读器。
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => SiteBrowsePage(
+            siteId: result.openSiteId!,
+            siteName: result.openSiteName ?? result.fileName,
+          ),
+        ),
+      );
+      return;
+    }
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => XpAlertDialog(

@@ -334,6 +334,25 @@ class SiteGridLayout {
     return [for (final entry in decorated) entry.value];
   }
 
+  /// 置顶（2026-12-16 用户令 py 文件外部分享打开自动打开该站
+  /// 并在站点列表置顶）：把 [ids] 挪到全局顺序最前面（保持传入
+  /// 相对序、去重），并摘掉一键整理同名隐藏——刚外部打开的站
+  /// 不许被旧隐藏记录吞掉。sorted() 最后套在健康/检测排序之后，
+  /// 置顶站在所在区/组内恒排第一，不被检测分档压下去。
+  void pinToTop(List<String> ids) {
+    final pinned = <String>[];
+    for (final id in ids) {
+      if (id.isEmpty || pinned.contains(id)) continue;
+      pinned.add(id);
+    }
+    if (pinned.isEmpty) return;
+    final pinnedSet = pinned.toSet();
+    order
+      ..removeWhere(pinnedSet.contains)
+      ..insertAll(0, pinned);
+    hiddenDuplicates.removeAll(pinnedSet);
+  }
+
   /// 拖动落位：把 [zoneIds] 的新顺序并回全局顺序
   /// （只替换这些 id 在全局表中的位置序列，其余不动）。
   void applyZoneOrder(List<String> zoneIds) {
@@ -489,5 +508,14 @@ class SiteGridLayoutStore {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_key, jsonEncode(layout.toJson()));
     } catch (_) {}
+  }
+
+  /// 把 [ids] 置顶并落盘（外部打开 py 站用）：读现行布局、
+  /// pinToTop、写回，手动改区与既有拖动顺序其余部分不动。
+  static Future<void> pinSitesToTop(List<String> ids) async {
+    if (ids.isEmpty) return;
+    final layout = await load();
+    layout.pinToTop(ids);
+    await save(layout);
   }
 }

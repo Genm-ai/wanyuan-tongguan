@@ -101,6 +101,21 @@
                 <data android:mimeType="application/x-gzip"/>
                 <data android:mimeType="application/java-archive"/>
             </intent-filter>
+            <!-- 外部分享 py 站点（2026-12-16 用户令「py文件外部
+                 分享打开 自动打开该py站点并在站点列表置顶」）：
+                 在电报/文件管理器里把 .py 分享给本 App 时出现在
+                 分享列表里，EXTRA_STREAM 由 ExternalIntakePlugin
+                 同路接住，导入后置顶并自动打开该站。MIME 只收
+                 py 常见口径（text/plain 与 octet-stream 是电报等
+                 发送方给 .py 的实际类型），不抢图片/视频分享。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="text/plain"/>
+                <data android:mimeType="text/x-python"/>
+                <data android:mimeType="application/x-python"/>
+                <data android:mimeType="application/octet-stream"/>
+            </intent-filter>
         </activity>
         <!-- 软件内更新（B8）：把应用支持目录里的新版安装包以 content URI
              交给系统安装器，authority 与 AppUpdatePlugin 里拼的一致。 -->
