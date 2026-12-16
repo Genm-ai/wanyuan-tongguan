@@ -58,7 +58,7 @@ void main() {
   test('音乐页签双版导航都可达', () {
     expect(kBottomNavHmysOrder, contains('music'));
     expect(kBottomNavFormalOrder, contains('music'));
-    expect(bottomNavGroupFor('music')?.id, 'reading');
+    expect(bottomNavGroupFor('music')?.id, 'media');
     expect(kHmysTabPickerIds, contains('music'));
     expect(TestNavCore.tabIds, contains('music'));
     expect(bottomNavTabDef('music').label, '音乐');

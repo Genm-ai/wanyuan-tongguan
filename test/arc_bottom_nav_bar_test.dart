@@ -13,10 +13,10 @@ void main() {
       'actress',
       'cloud',
       'live',
+      'music',
       'novel',
       'comic',
       'listen',
-      'music',
       'library',
     ]);
     expect(arcNavLabel('film'), '点播');
@@ -295,8 +295,8 @@ void main() {
     }
     expect(find.text('page:drama'), findsOneWidget);
     expect(pickedLog, containsAll(['film', 'cloud', 'library']));
-    // 再向右滑两位反向转：顶心退到音乐。
-    await gesture.moveBy(const Offset(140, 0));
+    // 再向右滑五位反向转：顶心退到音乐（多媒体组尾）。
+    await gesture.moveBy(const Offset(335, 0));
     await tester.pump();
     expect(pickedLog.last, 'music');
     expect(find.text('page:music'), findsOneWidget);

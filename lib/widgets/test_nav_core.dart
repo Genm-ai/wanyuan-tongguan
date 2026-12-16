@@ -31,10 +31,10 @@ class TestNavCore extends ChangeNotifier {
     'actress',
     'cloud',
     'live',
+    'music',
     'novel',
     'comic',
     'listen',
-    'music',
     'library',
   ];
 
@@ -51,10 +51,10 @@ class TestNavCore extends ChangeNotifier {
     'actress': Color(0xFFFF7AC6),
     'cloud': Color(0xFF38C8D8),
     'live': Color(0xFFFF7043),
+    'music': Color(0xFFFFC53D),
     'novel': Color(0xFF9B7BFF),
     'comic': Color(0xFF4CD07D),
     'listen': Color(0xFF26C6A2),
-    'music': Color(0xFFFFC53D),
     'library': Color(0xFFD9A45B),
     'mine': Color(0xFF9FB4CC),
   };

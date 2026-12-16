@@ -7,14 +7,16 @@ import 'package:fqapp/pages/drama_page.dart';
 import 'package:fqapp/widgets/drama_big_play_button.dart';
 
 void main() {
-  test('分组定版：多媒体含短剧点播演员库网盘，阅读含小说漫画听书音乐', () {
+  test('分组定版：多媒体含短剧点播演员库网盘音乐，阅读含小说漫画听书', () {
     final media = kBottomNavGroups[0];
     final reading = kBottomNavGroups[1];
     expect(media.label, '多媒体');
-    expect(media.tabIds, containsAll(['drama', 'film', 'actress', 'cloud']));
+    expect(media.tabIds, containsAll(['drama', 'film', 'actress', 'cloud', 'music']));
     expect(media.labelOverrides['film'], '点播');
     expect(reading.label, '阅读');
-    expect(reading.tabIds, containsAll(['novel', 'comic', 'listen', 'music']));
+    expect(reading.tabIds, containsAll(['novel', 'comic', 'listen']));
+    expect(reading.tabIds, isNot(contains('music')));
+    expect(bottomNavGroupFor('music')?.id, 'media');
     expect(kHmysTabPickerIds, containsAll(['home', 'mine', 'actress']));
     expect(bottomNavGroupFor('cloud')?.id, 'media');
     expect(bottomNavGroupFor('novel')?.id, 'reading');
@@ -64,7 +66,7 @@ void main() {
     expect(find.text('返回'), findsNothing);
   });
 
-  testWidgets('进多媒体底栏跟着变：短剧点播演员库网盘，组内切页保持，返回回主底栏',
+  testWidgets('进多媒体底栏跟着变：短剧点播演员库网盘音乐，组内切页保持，返回回主底栏',
       (tester) async {
     String? picked;
     await tester.pumpWidget(host(onPicked: (id) => picked = id));
@@ -74,7 +76,7 @@ void main() {
     await tester.tap(find.byKey(const Key('grouped_nav_group_media')));
     await tester.pumpAndSettle();
     expect(picked, 'drama');
-    for (final label in ['返回', '短剧', '点播', '演员库', '网盘']) {
+    for (final label in ['返回', '短剧', '点播', '演员库', '网盘', '音乐']) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
     expect(find.text('多媒体'), findsNothing);
@@ -122,6 +124,8 @@ void main() {
     for (final label in ['返回', '小说', '漫画', '听书']) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
+    // 音乐已移到多媒体，阅读组里不再出现。
+    expect(find.text('音乐'), findsNothing);
     await tester.tap(find.byKey(const Key('grouped_nav_listen')));
     await tester.pumpAndSettle();
     expect(picked, 'listen');
