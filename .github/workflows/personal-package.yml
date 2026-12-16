@@ -8,6 +8,10 @@ name: personal-package
 # 仓库 Secret 须配：AUTH_WORKER_URL（鉴权服务地址）、
 # INTERNAL_SECRET（与鉴权服务同值）、TG_BOT_TOKEN（鉴权机器人
 # 令牌）、TG_API_ID、TG_API_HASH（本地 Bot API 发 >50MB 文件）。
+# 可选 RELEASE_PAT（有 repo 权限的令牌）：配了优先用它取草稿
+# 基础包；没配用 github.token，靠下面 contents: write 权限看
+# 草稿（草稿 Release 只有 push 权限可见，contents: read 看不到，
+# 且按 tag 的 release 接口对草稿恒 404——140 吐包全失败定根）。
 
 on:
   workflow_dispatch:
@@ -18,7 +22,9 @@ on:
         type: string
 
 permissions:
-  contents: read
+  # write 不是为了写仓：草稿 Release 只对 push 权限可见，
+  # read 时列 releases 也看不到草稿基础包。
+  contents: write
 
 concurrency:
   group: personal-package-${{ inputs.task_id }}
@@ -35,7 +41,7 @@ jobs:
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       TG_API_ID: ${{ secrets.TG_API_ID }}
       TG_API_HASH: ${{ secrets.TG_API_HASH }}
-      GH_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ secrets.RELEASE_PAT || github.token }}
     steps:
       - uses: actions/checkout@v4
 
@@ -62,20 +68,87 @@ jobs:
       - name: 取预构建基础包（草稿不发布）
         run: |
           set -euo pipefail
-          gh release download "$JOB_TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern "$JOB_APK_NAME" --output base.apk
+          # 草稿 Release 按 tag 取恒 404（gh release download 同样），
+          # 必须列 releases 按 draft+tag 找，再走 asset API 下载。
+          python3 - <<'PY'
+          import json, os, urllib.request
+          token = os.environ['GH_TOKEN']
+          repo = os.environ['GITHUB_REPOSITORY']
+          tag = os.environ['JOB_TAG']
+          apk = os.environ['JOB_APK_NAME']
+          found = None
+          seen = []
+          for page in range(1, 6):
+              req = urllib.request.Request(
+                  f'https://api.github.com/repos/{repo}/releases'
+                  f'?per_page=100&page={page}',
+                  headers={'Authorization': f'Bearer {token}',
+                           'Accept': 'application/vnd.github+json',
+                           'X-GitHub-Api-Version': '2022-11-28'})
+              rels = json.load(urllib.request.urlopen(req, timeout=60))
+              if not rels:
+                  break
+              for rel in rels:
+                  if rel.get('tag_name') != tag:
+                      continue
+                  seen.append((bool(rel.get('draft')),
+                               [a['name'] for a in rel.get('assets', [])]))
+                  for asset in rel.get('assets', []):
+                      if asset['name'] == apk and (
+                              found is None or rel.get('draft')):
+                          found = (asset['id'], asset['size'],
+                                   bool(rel.get('draft')))
+              if found and found[2]:
+                  break
+          assert found, (f'同 tag Release 里找不到基础包 {tag}/{apk}，'
+                         f'同 tag 的 (draft, assets)={seen}；seen 为空说明'
+                         '令牌看不到草稿（权限不够或草稿不存在）')
+          with open('asset.env', 'w') as f:
+              f.write(f'BASE_ASSET_ID={found[0]}\n')
+              f.write(f'BASE_ASSET_SIZE={found[1]}\n')
+          print(f'基础包定位 tag={tag} draft={found[2]} '
+                f'asset_id={found[0]} size={found[1]}')
+          PY
+          . ./asset.env
+          curl -sSL --fail \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/octet-stream' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$BASE_ASSET_ID" \
+            -o base.apk
+          actual="$(stat -c%s base.apk)"
+          [ "$actual" = "$BASE_ASSET_SIZE" ] || {
+            echo "::error::基础包大小不一致 下载=$actual asset=$BASE_ASSET_SIZE"
+            exit 1
+          }
+          [ "$(head -c2 base.apk)" = "PK" ] || {
+            echo "::error::基础包不是 APK/ZIP（头两字节非 PK）"
+            exit 1
+          }
           ls -l base.apk
 
       - name: 云构建最后一步注入鉴权生成个人包
         run: |
           set -euo pipefail
           node scripts/inject_package_auth.mjs base.apk "$JOB_APK_NAME" payload.txt
-          apksigner="$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1 || true)"
-          if [ -n "$apksigner" ]; then
-            "$apksigner" verify --verbose "$JOB_APK_NAME" | head -8
-          else
-            echo "::warning::runner 无 apksigner，注入回读已验，签名验跳过"
-          fi
+          # 硬闸：apksigner verify + 落盘回读断言，不过不吐包
+          # （本步失败后面发文件步不跑，失败步明示用户）。
+          apksigner=""
+          for sdk in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" \
+              /usr/local/lib/android/sdk; do
+            [ -n "$sdk" ] || continue
+            apksigner="$(ls "$sdk"/build-tools/*/apksigner 2>/dev/null \
+              | sort -V | tail -1 || true)"
+            [ -n "$apksigner" ] && break
+          done
+          [ -n "$apksigner" ] || {
+            echo "::error::runner 无 apksigner，验不过不吐包"
+            exit 1
+          }
+          "$apksigner" verify --verbose "$JOB_APK_NAME" > verify.txt
+          head -8 verify.txt
+          grep -q '^Verifies' verify.txt
+          node scripts/check_package_inject.mjs --readback \
+            "$JOB_APK_NAME" payload.txt "$apksigner"
 
       - name: 机器人发安装包文件本体
         run: |
