@@ -378,7 +378,11 @@ test('/api/panel：验签后回绑定/站点/动态最新 Release 并缓存', as
   assert.equal(data.bound, false);
   assert.ok(data.sites.length >= 3);
   assert.equal(data.release.tag, 'v2026.12.96');
-  assert.equal(data.release.apk.url, 'https://github.com/hoyittvggfh45/wanyuan-tongguan/releases/download/v2026.12.96/app.apk');
+  // 不发布口径：面板只回包名/大小，绝不下发安装包直链/发布页。
+  assert.equal(data.release.apk.name, 'hongmeng-2026.12.96.apk');
+  assert.equal(data.release.apk.url, undefined);
+  assert.equal(data.release.page_url, null);
+  assert.ok(!JSON.stringify(data.release).includes('releases/download'));
   assert.equal(data.release.sha256, 'abc123');
   assert.equal(data.release.dynamic, true);
 
@@ -1230,7 +1234,7 @@ test('群里呼唤：鸿蒙群 /menu@机器人 回菜单，别群/@别机器人/
   assert.match(sent.at(-1).payload.text, /鸿蒙群菜单/);
 });
 
-test('发新版群通知：新 tag 发一次防重复，文案明示老版本装最新版', async () => {
+test('发新版群通知：新 tag 发一次防重复，不带下载/发布页链接只走机器人私发', async () => {
   const { env } = await makeEnv();
   const now = 1_700_000_000;
   const sent = [];
@@ -1242,10 +1246,17 @@ test('发新版群通知：新 tag 发一次防重复，文案明示老版本装
     (m) => /新版本 v2026\.12\.96/.test(m.payload.text || ''));
   assert.equal(notices().length, 1);
   assert.equal(String(notices()[0].payload.chat_id), '-1004456248152');
-  assert.match(notices()[0].payload.text, /老版本鉴权进不去的：装最新版/);
-  assert.match(notices()[0].payload.text, /面板自动注册/);
+  assert.match(notices()[0].payload.text, /私聊机器人领取个人版/);
+  assert.match(notices()[0].payload.text, /不公开发布、不发下载链接/);
   assert.match(JSON.stringify(notices()[0].payload.reply_markup),
     /打开面板下载/);
+  // 群通知/面板/latest 绝不下发安装包直链与发布页链接。
+  assert.ok(!JSON.stringify(notices()[0].payload)
+    .includes('releases/download'));
+  assert.ok(!JSON.stringify(notices()[0].payload)
+    .includes('releases/tag'));
+  assert.ok(!JSON.stringify(notices()[0].payload)
+    .includes('直接下载安装包'));
   // 同一版再打开面板//check 不重复发。
   await handleRequest(req('/api/panel', { initData }), env, deps);
   env.TG_AUTH.map.set('device:device-1234567890abcdef', JSON.stringify({
@@ -1259,7 +1270,14 @@ test('发新版群通知：新 tag 发一次防重复，文案明示老版本装
     device_id: 'device-1234567890abcdef',
   }), env, deps)).json();
   assert.equal(chk.latest.tag, 'v2026.12.96');
+  assert.equal(chk.latest.apk_url, null);
+  assert.equal(chk.latest.page_url, null);
   assert.equal(notices().length, 1);
+  // 已发出的 /dl/pkg 下载令牌一律失效（链接路撤销）。
+  const dl = await handleRequest(
+    new Request('https://auth.example/dl/pkg?t=whatever'), env, deps);
+  assert.equal(dl.status, 410);
+  assert.equal((await dl.json()).reason, 'dl_link_revoked');
 });
 
 test('段德收反馈：私聊/群里/面板收存+回执+管理员清单+限流+群外不收', async () => {

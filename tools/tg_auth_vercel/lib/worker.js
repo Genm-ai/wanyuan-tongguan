@@ -1761,11 +1761,29 @@ export function releaseNotesExcerpt(body, tag) {
 /// 软件」入口（2026-12-14 用户令）。拉不到回 null，壳不显不锁。
 function latestSummary(release) {
   if (!release?.tag) return null;
+  // 不发布口径（2026-12-16 用户令下载链接都被发出去了还怎么
+  // 鉴权）：最新版摘要绝不带安装包直链/发布页链接，壳点更新
+  // 只去机器人面板私聊领取，机器人注入后私发文件本体。
   return {
     tag: release.tag,
-    page_url: release.page_url,
-    apk_url: release.apk?.url ?? null,
+    page_url: null,
+    apk_url: null,
     published_at: release.published_at ?? null,
+  };
+}
+
+/// 面板回的 release 同口径脱链：只留版本/包名/大小/要点，
+/// 安装包直链与发布页链接一律不下发到客户端。
+function publicReleaseView(release) {
+  if (!release) return release;
+  return {
+    ...release,
+    page_url: null,
+    sha256_url: null,
+    apk: release.apk
+      ? { name: release.apk.name, size: release.apk.size ?? null }
+      : null,
+    assets: undefined,
   };
 }
 
@@ -1797,16 +1815,16 @@ async function maybeNotifyRelease(env, fetchImpl, now, release) {
     ];
     if (release.notes) lines.push('', '更新要点：', release.notes);
     lines.push('',
-      '老版本鉴权进不去的：装最新版后打开机器人面板自动注册，' +
-      '不用再输旧注册 ID；已绑定的覆盖安装即可，数据不丢。',
-      '点下面「打开面板下载」进软件下载页签，或直接下载安装包。');
+      '老版本鉴权进不去的：私聊机器人领取个人版，机器人把鉴权' +
+      '注入安装包后私发文件本体，装完自动绑定不用输注册 ID；' +
+      '已绑定的覆盖安装即可，数据不丢。',
+      '不公开发布、不发下载链接：点下面「打开面板下载」或私聊' +
+      '机器人选版本领取，一人一包勿转发。');
+    // 群通知绝不带安装包直链/发布页按钮（2026-12-16 用户令
+    // 说了不发布还往群里发下载链接）：只留机器人入口。
     const rows = [[
       { text: '打开面板下载', url: `https://t.me/${botUsernameOf(env)}?start=panel` },
     ]];
-    if (release.apk?.url) {
-      rows[0].push({ text: '直接下载安装包', url: release.apk.url });
-    }
-    rows.push([{ text: '打开发布页', url: release.page_url }]);
     await tgApi(env, 'sendMessage', {
       chat_id: chatId,
       text: lines.join('\n'),
@@ -3947,12 +3965,10 @@ async function handleRequestInner(request, env, deps = {}) {
 
   if (request.method === 'GET') {
     if (url.pathname === '/dl/pkg') {
-      const dl = await verifySignedPayload(
-        env, url.searchParams.get('t') ?? '', now);
-      if (!dl || dl.kind !== 'dl' || !dl.package_token) {
-        return json({ ok: false, reason: 'invalid_dl_token' }, 403);
-      }
-      return personalApkResponse(env, dl, now, fetchImpl);
+      // 下载链接路已撤销（2026-12-16 用户令：下载链接都被发出
+      // 去了还怎么鉴权）：此前发出的全部下载令牌一律失效，
+      // 不再验签下发；领取只走机器人注入后私发文件本体。
+      return json({ ok: false, reason: 'dl_link_revoked' }, 410);
     }
     if (url.pathname === '/panel') {
       // 不缓存：旧页面残留曾致自动注册/身份逻辑不生效，用户关掉
@@ -4378,7 +4394,7 @@ async function handleRequestInner(request, env, deps = {}) {
       sites: siteHall(env),
       // 站点列表用户令等更新：大厅先留接口/占位，不编站点数据。
       sites_pending: true,
-      release,
+      release: publicReleaseView(release),
       lines,
       level: levelProgress(stats.points),
       tasks: tasksView(prof, today, ckNow.signed_today),
@@ -5172,14 +5188,6 @@ export const PANEL_HTML = `<!DOCTYPE html>
         </div>
         <button class="btn small" onclick="show('sites')">打开</button>
       </div>
-      <div class="app-row">
-        <div class="app-ic">📦</div>
-        <div style="flex:1;min-width:0">
-          <div class="app-name">发布页<span class="tag">通用</span></div>
-          <div class="app-desc">历史版本与更新说明</div>
-        </div>
-        <a class="btn small" id="dl-page" href="#" target="_blank" rel="noopener">打开</a>
-      </div>
     </div>
     <div class="card">
       <div class="row"><span>最新版本</span><b id="dl-tag">读取中…</b></div>
@@ -5587,7 +5595,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
     renderFollow(d);
     if (d.theme) applyTheme(d.theme);
     var r = d.release;
-    document.getElementById('dl-tag').textContent = r.tag || '动态读取失败，看发布页';
+    document.getElementById('dl-tag').textContent = r.tag || '动态读取失败，私聊机器人领取';
     document.getElementById('dl-date').textContent =
       r.published_at ? r.published_at.slice(0, 10) : '-';
     document.getElementById('dl-apk').textContent =
@@ -5598,8 +5606,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
       r.notes ? '更新要点：\\n' + r.notes : '';
     document.getElementById('dl-sha').textContent =
       r.sha256 ? 'SHA-256：' + r.sha256 : '';
-    // 兜底只许直达安装包，绝不拿发布页冒充下载（点了打开网页）。
-    document.getElementById('dl-page').href = r.page_url;
+    // 不发布口径：面板不给发布页/安装包链接，只走机器人私发。
   }).catch(function () {
     panelDone = true;
     diag.serverReason = 'network'; renderDiag();
