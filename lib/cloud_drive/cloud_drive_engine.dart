@@ -1588,24 +1588,41 @@ class CloudDriveEngine {
     // 推广文件（html/chm/url/txt 等）不进列表（文件夹已在上面单列）；
     // 其余文件一律成卡；疑似广告过滤只对真视频文件生效。
     final visible = <CloudDriveFile>[];
+    final softSignalVideos = <CloudDriveFile>[];
     for (final file in rest) {
       if (!isListableDriveFile(file)) continue;
       // 确定性广告（2026-12-11 xuu62.com.mp4 / vip1129 报障、
-      // mp4 小于 80MB / 时长 ≤30 秒硬口径）：关键词、品牌域名、
-      // 裸域名文件、小 mp4、短 mp4，不进目录列表；与 _folderDetail
-      // 同一过滤。
-      if (panNameHasAdKeyword(file.name) ||
-          panNameHasAdBrandDomain(file.name) ||
-          panNameIsAdDomainFile(file.name) ||
-          panFileIsSmallOrShortMp4Ad(file)) {
-        hiddenAds++;
+      // mp4 小于 80MB / 时长 ≤30 秒硬口径）：关键词、小 mp4、
+      // 短 mp4 是硬信号，永远不进目录列表。品牌域名/裸域名/
+      // 疑似广告评分是软信号（2026-12-16 网盘刮了没有 mp4
+      // 不能播放）：刮好的番号夹正片名常是站点域名＋乱码尾
+      // 巴，无条件滤掉点开下钻就是空夹；本页没有严格正片视
+      // 频时放出软信号视频兜底，与刮削闸/文件夹详情同一口径
+      // （panIsPlayableVideoFile）。
+      if (file.kind == CloudFileKind.video) {
+        if (panIsPlayableVideoFile(file,
+            showSuspectedAds: _showSuspectedAds())) {
+          visible.add(file);
+        } else if (panIsPlayableVideoFile(file, codeAncestor: true)) {
+          softSignalVideos.add(file);
+          hiddenAds++;
+        } else {
+          hiddenAds++;
+        }
         continue;
       }
-      if (isSuspectedAdVideo(file) && !_showSuspectedAds()) {
+      if (panNameHasAdKeyword(file.name) ||
+          panNameHasAdBrandDomain(file.name) ||
+          panNameIsAdDomainFile(file.name)) {
         hiddenAds++;
         continue;
       }
       visible.add(file);
+    }
+    if (!visible.any((f) => f.kind == CloudFileKind.video) &&
+        softSignalVideos.isNotEmpty) {
+      visible.addAll(softSignalVideos);
+      hiddenAds -= softSignalVideos.length;
     }
     // VOB 分段：同一目录里只要有 VOB，就归成一个“DVD 正片”条目，
     // IFO/BUP 元数据文件不再单独成卡；没有 VOB 时 IFO/BUP 保持原样。
@@ -2119,11 +2136,18 @@ class CloudDriveEngine {
     // 只看第一页、不下钻子夹，明明有视频也报「文件夹里没有
     // 视频」。广度下钻 3 层、每夹翻 5 页、最多列 20 个夹。
     final videos = <CloudDriveFile>[];
+    // 软信号档（域名噪声名/疑似广告）：严格档为空才启用
+    // （2026-12-16 网盘刮了没有 mp4 不能播放）——刮削闸在
+    // 番号夹里认这类名为正片，详情无条件滤掉就零集报「文件
+    // 夹里没有视频」。硬广告（关键词/小短 mp4/推广件）两档
+    // 都不进。与目录列表/刮削闸同一口径。
+    final softSignalVideos = <CloudDriveFile>[];
     final queue = <({CloudDriveFile folder, int depth})>[
       (folder: folder, depth: 0),
     ];
     final visited = <String>{};
     String? firstError;
+    var incomplete = false;
     while (queue.isNotEmpty && visited.length < 20) {
       final current = queue.removeAt(0);
       if (!visited.add(current.folder.id)) continue;
@@ -2150,30 +2174,37 @@ class CloudDriveEngine {
           if (child.isFolder) {
             if (current.depth < 3) {
               queue.add((folder: child, depth: current.depth + 1));
+            } else {
+              incomplete = true;
             }
             continue;
           }
-          if (child.kind != CloudFileKind.video) continue;
-          if (!isListableDriveFile(child)) continue;
-          // 确定性广告不进剧集（关键词/品牌域名/裸域名/小短
-          // mp4）；疑似广告按开关藏显。
-          if (panNameHasAdKeyword(child.name) ||
-              panNameHasAdBrandDomain(child.name) ||
-              panNameIsAdDomainFile(child.name) ||
-              panFileIsSmallOrShortMp4Ad(child)) {
-            continue;
+          if (panIsPlayableVideoFile(child,
+              showSuspectedAds: _showSuspectedAds())) {
+            if (!videos.any((v) => v.id == child.id)) videos.add(child);
+          } else if (panIsPlayableVideoFile(child, codeAncestor: true)) {
+            if (!softSignalVideos.any((v) => v.id == child.id)) {
+              softSignalVideos.add(child);
+            }
           }
-          if (isSuspectedAdVideo(child) && !_showSuspectedAds()) continue;
-          if (!videos.any((v) => v.id == child.id)) videos.add(child);
         }
         if (!page.hasMore) break;
+        if (pageNo == 5) incomplete = true;
       }
+    }
+    if (queue.isNotEmpty) incomplete = true;
+    if (videos.isEmpty && softSignalVideos.isNotEmpty) {
+      videos.addAll(softSignalVideos);
     }
     if (videos.isEmpty) {
       return DramaDetail(
         drama,
         const [],
-        warning: firstError == null ? '文件夹里没有视频' : '文件夹内容取不到：$firstError',
+        warning: firstError != null
+            ? '文件夹内容取不到：$firstError'
+            : incomplete
+                ? '文件夹内容没列完，暂时没找到视频，请稍后重试'
+                : '文件夹里没有视频',
       );
     }
     // 正片抢第一集：最大文件体积碾压其余（≥2 倍）时提到

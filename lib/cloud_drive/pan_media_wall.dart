@@ -399,7 +399,8 @@ bool _isDeterministicAdRecord(PanScrapeCacheRecord record) =>
 /// - 确定性广告（关键词/品牌域名/裸域名文件/mp4 小于 80MB/
 ///   mp4 时长 ≤30 秒）进广告组；同钥匙去重时广告记录不顶正片；
 /// - 影视分组只收视频类：广告类扩展名（txt/html/apk/exe）
-///   进广告组，其它已知非视频类（字幕/音频/图片等）进其他组；
+///   进广告组，音频/图片进其他组，字幕/压缩包等不可播的
+///   已知非视频记录不挂卡；
 /// - hero／最近更新按 atMs 倒序；组内同一口径倒序。
 PanMediaWallData buildPanMediaWall({
   required Map<String, PanScrapeCacheRecord> records,
@@ -561,23 +562,14 @@ PanMediaWallData buildPanMediaWall({
       continue;
     }
     if (panIsKnownNonVideoFile(record.fileName)) {
-      // 影视分组只收视频类（2026-12-11）：字幕/音频/图片等已知
-      // 非视频类不是广告、也不是影片，进其他组。字幕附件与音频
-      // 自有去处（字幕按文件名配对挂播、音频走听书/音频区），
-      // 不删文件。无扩展名（文件夹、裸名文件）走原口径，不动。
-      if (record.meta == null) {
-        // 非视频负记录（旧版把图片当影视刮的存量）进其他组，
-        // 不再挂未识别（12.92）。
-        positives.add(
-          toEntry(
-            itemKey,
-            providerId,
-            itemId,
-            record,
-            panMediaWallOtherGroupId,
-          ),
-        );
-      } else {
+      // 影视分组只收视频类（2026-12-11）：已知非视频类不是广
+      // 告、也不是影片。音频/图片点开能播/能看，进其他组；
+      // 字幕/压缩包/文档等点开没有 mp4 不能播（2026-12-16
+      // 用户报网盘刮了没有 mp4 不能播放），存量记录不再挂卡
+      // （文件本身不动，字幕照常按文件名配对挂播）。无扩展名
+      // （文件夹、裸名文件）走原口径，不动。
+      final kind = kindFromExtension(record.fileName);
+      if (kind == CloudFileKind.audio || kind == CloudFileKind.image) {
         positives.add(
           toEntry(
             itemKey,

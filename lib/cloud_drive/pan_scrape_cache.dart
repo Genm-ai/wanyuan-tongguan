@@ -196,6 +196,16 @@ class PanScrapePrefsCache implements PanScrapeCache {
 
   static const String storageKey = 'fanren_pan_scrape_cache_v1';
 
+  static PanScrapePrefsCache? _shared;
+
+  /// 进程级共享实例（队列/多媒体页/详情页共用同一份）：
+  /// 各拿一份新实例会各载一份快照、写盘互相覆盖（详情页
+  /// 清无视频刮削卡时尤其不能拿旧快照盖掉队列刚刮的记录）。
+  /// [maxEntries] 只在首次创建时生效，与队列 sharedCacheFor
+  /// 原口径一致。
+  static PanScrapePrefsCache shared({int maxEntries = 0}) =>
+      _shared ??= PanScrapePrefsCache(maxEntries: maxEntries);
+
   final Future<SharedPreferences> Function() _prefsProvider;
   final int maxEntries;
   final int Function() _nowMs;

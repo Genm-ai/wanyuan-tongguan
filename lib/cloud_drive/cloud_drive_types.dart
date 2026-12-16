@@ -144,7 +144,8 @@ class CloudDriveFile {
 /// 扩展名 → 类型映射（小写比较，不带点）。
 const _videoExtensions = <String>{
   'mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'm4v',
-  'ts', 'm2ts', 'rmvb', 'rm', '3gp', 'mpg', 'mpeg', 'f4v',
+  'ts', 'm2ts', 'mts', 'm2t', 'rmvb', 'rm', '3gp', '3gpp',
+  'mpg', 'mpeg', 'f4v', 'ogv', 'divx', 'vro',
   'vob', 'asf', 'm3u8',
   // strm 是流地址指针文件（内容第一行是 http(s) 地址，播放时展开），
   // iso 是光盘镜像（只走 mpv）；两者都按可播视频识别。
@@ -630,4 +631,36 @@ bool isSuspectedAdVideo(CloudDriveFile file) {
     sizeBytes: file.sizeBytes,
     durationSeconds: file.durationSeconds,
   ).suspected;
+}
+
+/// 一个网盘文件算不算可播正片（刮削文件夹闸、文件夹详情、
+/// 目录列表三处共用唯一口径，2026-12-16 网盘刮了没有 mp4
+/// 不能播放定根）：此前三处各写一份过滤，刮削闸认的正片
+/// （番号夹内域名噪声名、疑似广告）在详情/目录被无条件滤
+/// 掉，刮好的文件夹点开零集报「文件夹里没有视频」。
+///
+/// 硬信号永远不算正片：非视频、推广扩展名、广告关键词、
+/// 小/短 mp4。软信号（品牌域名/裸域名/疑似广告评分）只在
+/// 归属不明确时否决：[codeAncestor] 为真（祖先夹带番号，
+/// 正片名常是站点域名＋乱码尾巴）或用户开了显示疑似广告
+/// （[showSuspectedAds]，只放行疑似评分这一档）时不否决。
+bool panIsPlayableVideoFile(
+  CloudDriveFile file, {
+  bool codeAncestor = false,
+  bool showSuspectedAds = false,
+}) {
+  if (file.isFolder || file.kind != CloudFileKind.video) return false;
+  if (!isListableDriveFile(file)) return false;
+  if (panNameHasAdKeyword(file.name) || panFileIsSmallOrShortMp4Ad(file)) {
+    return false;
+  }
+  if (!codeAncestor &&
+      (panNameHasAdBrandDomain(file.name) ||
+          panNameIsAdDomainFile(file.name))) {
+    return false;
+  }
+  if (!codeAncestor && !showSuspectedAds && isSuspectedAdVideo(file)) {
+    return false;
+  }
+  return true;
 }

@@ -58,5 +58,44 @@ void main() {
         isFalse,
       );
     });
+
+    // 2026-12-16 网盘刮了没有 mp4 不能播放：刮削闸与详情/
+    // 目录共用 panIsPlayableVideoFile，闸认的正片详情也认。
+    test('域名噪声名正片：严格档不算、番号夹档算，闸口径一致', () {
+      final noise = _file(
+        'hhd800.com@498DDHP123.mp4',
+        sizeBytes: 2 * 1024 * 1024 * 1024,
+      );
+      expect(panIsPlayableVideoFile(noise), isFalse);
+      expect(panIsPlayableVideoFile(noise, codeAncestor: true), isTrue);
+      expect(
+        panFolderHasPlayableVideo([noise], folderName: 'SNOS-472'),
+        isTrue,
+      );
+      expect(panFolderHasPlayableVideo([noise]), isFalse);
+    });
+
+    test('硬广告两档都不算：广告关键词/小 mp4/非视频', () {
+      final keyword = _file(
+        '棋牌推广.mp4',
+        sizeBytes: 2 * 1024 * 1024 * 1024,
+      );
+      final small = _file('SNOS-472.mp4', sizeBytes: 5 * 1024 * 1024);
+      final image = _file('SNOS-472.jpg');
+      for (final f in [keyword, small, image]) {
+        expect(panIsPlayableVideoFile(f), isFalse, reason: f.name);
+        expect(
+          panIsPlayableVideoFile(f, codeAncestor: true),
+          isFalse,
+          reason: f.name,
+        );
+      }
+    });
+
+    test('mts 等扩展名认视频正片', () {
+      final mts = _file('SNOS-472.mts', sizeBytes: 2 * 1024 * 1024 * 1024);
+      expect(mts.kind, CloudFileKind.video);
+      expect(panIsPlayableVideoFile(mts), isTrue);
+    });
   });
 }

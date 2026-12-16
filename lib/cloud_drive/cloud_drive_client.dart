@@ -296,18 +296,44 @@ class CloudDriveContentClient implements DramaSiteContentClient {
     final drama = _dramaFor(seriesId);
     final result = await _gateway.detail(drama);
     // 刮削文件夹位置带进详情：无视频自动离线保存到这个文件
-    // 夹路径，落盘即在原文件夹马上可播。
+    // 夹路径，落盘即在原文件夹马上可播。刮削记录条目键是
+    // `<网盘>|<网盘>:<文件id>`（2026-12-16 定根：此前拿
+    // seriesId 本形与裸文件 id 查，恒查不到，文件夹位置从
+    // 没带进详情，无视频自动离线落不到原文件夹）。
     PanScrapeCacheRecord? scrapeRecord;
+    String? scrapeItemKey;
     try {
-      final cache = PanScrapePrefsCache();
-      scrapeRecord =
-          await cache.byItem(seriesId) ??
-          await cache.byItem(CloudDriveEngine.fileIdOf(seriesId));
+      final cache = PanScrapePrefsCache.shared();
+      for (final key in [
+        '$providerId|$seriesId',
+        seriesId,
+        CloudDriveEngine.fileIdOf(seriesId),
+      ]) {
+        scrapeRecord = await cache.byItem(key);
+        if (scrapeRecord != null) {
+          scrapeItemKey = key;
+          break;
+        }
+      }
+      // 存量无视频文件夹卡自愈：详情现列确认夹里真没有视频
+      // （列完真空才报这一句，没列完/取数失败不清）就清掉刮
+      // 削记录，墙不再挂不能播的卡；文件本身不动。正在找的
+      // 在线线路/磁力补位与自动离线照常走（extra 位置在下）。
+      if (scrapeRecord != null &&
+          scrapeItemKey != null &&
+          result.episodes.isEmpty &&
+          result.warning == '文件夹里没有视频') {
+        await cache.remove(scrapeItemKey);
+      }
     } catch (_) {}
     final detailDrama = result.drama;
     final synopsisParts = <String>[
       if (detailDrama.description.isNotEmpty) detailDrama.description,
       if (result.warning.isNotEmpty) result.warning,
+      if (scrapeRecord != null &&
+          result.episodes.isEmpty &&
+          result.warning == '文件夹里没有视频')
+        '这张刮削卡已从刮削库移除（文件夹里没有可播视频），正在找在线线路与磁力，找到后自动离线到原文件夹。',
     ];
     return DramaSiteDetail(
       id: detailDrama.id,
@@ -320,10 +346,27 @@ class CloudDriveContentClient implements DramaSiteContentClient {
         // 是哪个网盘在播（HEYZO-2821 实报）。
         'vod_play_from': providerDisplayName,
         'source': providerDisplayName,
-        if ((scrapeRecord?.folderId ?? '').isNotEmpty)
-          'folder_id': scrapeRecord!.folderId,
-        if ((scrapeRecord?.folderPath ?? '').isNotEmpty)
-          'folder_path': scrapeRecord!.folderPath,
+        // 自动离线落点：文件夹记录的 folderId 是父夹，落点给
+        // 文件夹本身（2026-12-16：此前错指父夹，离线落盘不
+        // 在原文件夹）；文件记录认所在文件夹。
+        if (scrapeRecord != null &&
+            (scrapeRecord.isFolder ||
+                scrapeRecord.folderId.isNotEmpty))
+          'folder_id': scrapeRecord.isFolder
+              ? CloudDriveEngine.fileIdOf(seriesId)
+              : scrapeRecord.folderId,
+        if (scrapeRecord != null &&
+            (scrapeRecord.folderPath.isNotEmpty ||
+                (scrapeRecord.isFolder &&
+                    scrapeRecord.fileName.isNotEmpty)))
+          'folder_path': scrapeRecord.isFolder &&
+                  scrapeRecord.fileName.isNotEmpty
+              ? [
+                  if (scrapeRecord.folderPath.isNotEmpty)
+                    scrapeRecord.folderPath,
+                  scrapeRecord.fileName,
+                ].join('/')
+              : scrapeRecord.folderPath,
         if (result.tags.isNotEmpty)
           '标签': result.tags.map((tag) => tag.name).join(' · '),
       },

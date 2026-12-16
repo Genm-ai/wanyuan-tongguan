@@ -72,20 +72,11 @@ bool panFolderHasPlayableVideo(
 }) {
   final hasCodeAncestor =
       panAncestorCodeIdentity(folderName, folderPath) != null;
-  for (final file in files) {
-    if (file.isFolder || file.kind != CloudFileKind.video) continue;
-    if (panNameHasAdKeyword(file.name) || panFileIsSmallOrShortMp4Ad(file)) {
-      continue;
-    }
-    if (!hasCodeAncestor &&
-        (panNameHasAdBrandDomain(file.name) ||
-            panNameIsAdDomainFile(file.name) ||
-            isSuspectedAdVideo(file))) {
-      continue;
-    }
-    return true;
-  }
-  return false;
+  // 与文件夹详情/目录列表共用同一可播判定（panIsPlayableVideoFile）：
+  // 闸认的正片详情必须也列得出来，不许刮好点开零集。
+  return files.any(
+    (file) => panIsPlayableVideoFile(file, codeAncestor: hasCodeAncestor),
+  );
 }
 
 /// 识别代际戳（2026-12-11 女优名文件夹仍未识别批）：
@@ -1066,13 +1057,12 @@ class PanScrapeAutoQueue {
   /// 首次创建时把缓存的退出刷盘登记进 FairMemoryService：
   /// KILL 广播／桌面退出前把 trailing 写落盘（写节流把
   /// 122 次全表重写压到几次，尾写不刷盘就可能丢在杀进程时）。
-  static PanScrapeCache? _sharedCache;
   static bool _sharedCacheFlushRegistered = false;
   static PanScrapeCache sharedCacheFor(PanScrapeSettings settings) {
-    final cache = _sharedCache ??= PanScrapePrefsCache(
+    final cache = PanScrapePrefsCache.shared(
       maxEntries: settings.maxCacheEntries,
     );
-    if (!_sharedCacheFlushRegistered && cache is PanScrapePrefsCache) {
+    if (!_sharedCacheFlushRegistered) {
       _sharedCacheFlushRegistered = true;
       FairMemoryService.instance.registerFlushHandler(cache.flush);
     }

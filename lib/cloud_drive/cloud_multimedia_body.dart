@@ -622,6 +622,12 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
     if (panAutoAdExtensions.contains(fileExtension(entry.item.title))) {
       return;
     }
+    // 已知非视频文件（图片/字幕/音频/压缩包等）不刮：自动队
+    // 列入队筛早就跳过，本页补数此前漏了这一道，浏览文件夹
+    // 就把封面图/字幕按番号刮成作品卡上墙，点开没有 mp4
+    // 不能播（2026-12-16 用户报）。无扩展名/未知扩展名不拦
+    // （可能是无扩展名正片），与自动队列同口径。
+    if (panIsKnownNonVideoFile(entry.item.title)) return;
     final identity = panIdentify(entry.item.title);
     final PanScrapeOutcome outcome;
     if ((!_scrapeSettings.autoScrape ||
@@ -944,6 +950,13 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
   /// 墙上长按强刮：身份由稳定钥匙重建（缓存里没有原始
   /// 文件名），刮完重组墙并按既有口径报结果。
   Future<void> _rescrapeWallEntry(PanMediaWallEntry entry) async {
+    // 存量非视频记录（旧版把字幕/图片刮上墙）不重刮：重刮只
+    // 会再写一条没有 mp4 的卡。提示后留墙面，记录由组墙口径
+    // 不再挂卡（见 pan_media_wall）。
+    if (!entry.isFolder && panIsKnownNonVideoFile(entry.fileName)) {
+      _showWallNotice('这条是字幕/图片等非视频文件，不刮削成作品');
+      return;
+    }
     final outcome = await _service.scrape(
       panIdentityFromStableKey(entry.identityKey, meta: entry.meta),
       itemKey: entry.itemKey,
