@@ -22,6 +22,64 @@ const builtinTtsEngineLabel = '自带在线朗读（无需系统引擎）';
 
 typedef BuiltinTtsSynthesizer = Future<Uint8List> Function(String text);
 
+/// 小说朗读风格。标准沿用原晓晓女声；真人/说书是新增的两种男声演绎，
+/// 选了就走自带在线音色（系统引擎换不了音色性格），需要联网。
+enum NovelNarrationStyle {
+  standard(
+    id: 'standard',
+    label: '标准朗读',
+    description: '晓晓女声，照原样朗读',
+    voice: 'zh-CN-XiaoxiaoNeural',
+    pitchPercent: 0,
+    rateFactor: 1,
+    volumePercent: 0,
+  ),
+  lifelike(
+    id: 'lifelike',
+    label: '真人朗读',
+    description: '云希男声，自然口语感，像真人念书',
+    voice: 'zh-CN-YunxiNeural',
+    pitchPercent: -2,
+    rateFactor: 0.98,
+    volumePercent: 0,
+  ),
+  storytelling(
+    id: 'storytelling',
+    label: '说书朗读',
+    description: '云扬男声，降调放慢、句间停顿，说书腔',
+    voice: 'zh-CN-YunyangNeural',
+    pitchPercent: -10,
+    rateFactor: 0.9,
+    volumePercent: 5,
+  );
+
+  const NovelNarrationStyle({
+    required this.id,
+    required this.label,
+    required this.description,
+    required this.voice,
+    required this.pitchPercent,
+    required this.rateFactor,
+    required this.volumePercent,
+  });
+
+  final String id;
+  final String label;
+  final String description;
+  final String voice;
+  final int pitchPercent;
+  final double rateFactor;
+  final int volumePercent;
+
+  /// 真人/说书靠在线音色演绎，系统引擎给不了，选了恒走自带引擎。
+  bool get usesBuiltinVoice => this != NovelNarrationStyle.standard;
+
+  static NovelNarrationStyle fromId(String? id) => values.firstWhere(
+    (style) => style.id == id,
+    orElse: () => NovelNarrationStyle.standard,
+  );
+}
+
 /// 一句合成音频的播放器。播完 [play] 才完成；[stop] 让在途 [play] 提前结束。
 abstract class BuiltinTtsPlayer {
   Future<void> play(Uint8List mp3);
@@ -187,13 +245,16 @@ class BuiltinTtsEngine {
   }
 }
 
-/// Edge 在线合成（zh-CN-XiaoxiaoNeural）：逐句一条 WebSocket，收 mp3。
+/// Edge 在线合成：逐句一条 WebSocket，收 mp3。音色随朗读风格走
+/// （标准晓晓 / 真人云希 / 说书云扬）。
 class EdgeTtsSynthesizer {
   static const _trustedToken = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
-  static const _voice = 'zh-CN-XiaoxiaoNeural';
 
   /// 语速倍率（0.5–3），合成时换算成 SSML rate 百分比。
   double rate = 1;
+
+  /// 当前朗读风格，initialize 时按用户偏好写入。
+  NovelNarrationStyle style = NovelNarrationStyle.standard;
 
   Future<Uint8List> call(String text) async {
     final uri = Uri.parse(
@@ -234,7 +295,12 @@ class EdgeTtsSynthesizer {
     try {
       socket.add(edgeConfigMessage(DateTime.now().toUtc()));
       socket.add(
-        edgeSsmlMessage(text, rate: rate, now: DateTime.now().toUtc()),
+        edgeSsmlMessage(
+          text,
+          rate: rate,
+          style: style,
+          now: DateTime.now().toUtc(),
+        ),
       );
       await done.future.timeout(const Duration(seconds: 30));
     } finally {
@@ -294,6 +360,7 @@ String edgeConfigMessage(DateTime utcNow) =>
 String edgeSsmlMessage(
   String text, {
   required double rate,
+  NovelNarrationStyle style = NovelNarrationStyle.standard,
   required DateTime now,
 }) {
   final random = Random.secure();
@@ -301,8 +368,9 @@ String edgeSsmlMessage(
     32,
     (_) => '0123456789abcdef'[random.nextInt(16)],
   ).join();
-  final percent = ((rate - 1) * 100).round().clamp(-50, 100);
+  final percent = ((rate * style.rateFactor - 1) * 100).round().clamp(-50, 100);
   final rateText = percent >= 0 ? '+$percent%' : '$percent%';
+  String signed(int v) => v >= 0 ? '+$v%' : '$v%';
   final escaped = text
       .replaceAll(RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F]'), '')
       .replaceAll('&', '&amp;')
@@ -310,13 +378,27 @@ String edgeSsmlMessage(
       .replaceAll('>', '&gt;')
       .replaceAll('"', '&quot;')
       .replaceAll("'", '&apos;');
+  // 说书腔：句读后留气口。break 是标准 SSML，Edge 合成认；标准/真人
+  // 不加，免得逐句合成里停顿叠停顿拖慢。
+  final body = style == NovelNarrationStyle.storytelling
+      ? escaped
+            .replaceAllMapped(
+              RegExp(r'([。！？；…])'),
+              (m) => "${m[1]}<break time='280ms'/>",
+            )
+            .replaceAllMapped(
+              RegExp(r'([，、：])'),
+              (m) => "${m[1]}<break time='140ms'/>",
+            )
+      : escaped;
   return 'X-RequestId:$requestId\r\n'
       'Content-Type:application/ssml+xml\r\n'
       'X-Timestamp:${_edgeTimestamp(now)}Z\r\n'
       'Path:ssml\r\n\r\n'
       "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' "
-      "xml:lang='en-US'><voice name='${EdgeTtsSynthesizer._voice}'>"
-      "<prosody pitch='+0Hz' rate='$rateText' volume='+0%'>$escaped</prosody>"
+      "xml:lang='zh-CN'><voice name='${style.voice}'>"
+      "<prosody pitch='${signed(style.pitchPercent)}' rate='$rateText' "
+      "volume='${signed(style.volumePercent)}'>$body</prosody>"
       '</voice></speak>';
 }
 

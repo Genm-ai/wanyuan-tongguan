@@ -92,7 +92,11 @@ class SystemTts {
 
   static Future<int> initialize(SystemTtsPreferences prefs) async {
     _builtinSynthesizer.rate = prefs.rate;
-    if (prefs.engine == builtinTtsEnginePackage) {
+    _builtinSynthesizer.style = prefs.style;
+    // 真人/说书是自带在线音色的演绎，系统引擎换不了音色：选了这两种
+    // 风格恒走自带引擎，不受引擎下拉选择影响。
+    if (prefs.style.usesBuiltinVoice ||
+        prefs.engine == builtinTtsEnginePackage) {
       _usingBuiltin = true;
       return _builtin.initialize();
     }
@@ -158,9 +162,27 @@ class SystemTts {
 }
 
 class SystemTtsPreferences {
-  const SystemTtsPreferences({this.engine, this.rate = 1});
+  const SystemTtsPreferences({
+    this.engine,
+    this.rate = 1,
+    this.style = NovelNarrationStyle.standard,
+  });
   final String? engine;
   final double rate;
+
+  /// 朗读风格：标准 / 真人朗读 / 说书朗读。
+  final NovelNarrationStyle style;
+
+  SystemTtsPreferences copyWith({
+    String? engine,
+    bool clearEngine = false,
+    double? rate,
+    NovelNarrationStyle? style,
+  }) => SystemTtsPreferences(
+    engine: clearEngine ? null : (engine ?? this.engine),
+    rate: rate ?? this.rate,
+    style: style ?? this.style,
+  );
 
   static Future<SystemTtsPreferences> load() async {
     final sp = await SharedPreferences.getInstance();
@@ -168,6 +190,7 @@ class SystemTtsPreferences {
     return SystemTtsPreferences(
       engine: sp.getString('system_tts_engine'),
       rate: rate.isFinite ? rate.clamp(0.5, 3) : 1,
+      style: NovelNarrationStyle.fromId(sp.getString('system_tts_style')),
     );
   }
 
@@ -179,6 +202,7 @@ class SystemTtsPreferences {
       await sp.setString('system_tts_engine', engine!);
     }
     await sp.setDouble('system_tts_rate', rate);
+    await sp.setString('system_tts_style', style.id);
   }
 }
 

@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/builtin_tts.dart';
 import 'package:fqapp/services/native_player.dart';
 import 'package:fqapp/services/system_tts.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class _FakePlayer implements BuiltinTtsPlayer {
   _FakePlayer(this.played);
@@ -167,6 +168,76 @@ void main() {
 
     final maxLength = await SystemTts.initialize(const SystemTtsPreferences());
     expect(maxLength, 300);
+    await SystemTts.shutdown();
+  });
+
+  test('真人/说书朗读 SSML 换音色调韵律，说书句读加停顿', () {
+    final lifelike = edgeSsmlMessage(
+      '他推开门，走了进去。',
+      rate: 1,
+      style: NovelNarrationStyle.lifelike,
+      now: DateTime.utc(2026, 12, 16),
+    );
+    expect(lifelike, contains('zh-CN-YunxiNeural'));
+    expect(lifelike, contains("pitch='-2%'"));
+    expect(lifelike, isNot(contains('<break')));
+
+    final story = edgeSsmlMessage(
+      '话说天下大势，分久必合。',
+      rate: 1,
+      style: NovelNarrationStyle.storytelling,
+      now: DateTime.utc(2026, 12, 16),
+    );
+    expect(story, contains('zh-CN-YunyangNeural'));
+    expect(story, contains("pitch='-10%'"));
+    // 说书默认放慢：rate 1 × 0.9 → -10%。
+    expect(story, contains("rate='-10%'"));
+    expect(story, contains("，<break time='140ms'/>"));
+    expect(story, contains("。<break time='280ms'/>"));
+    // 标准仍是晓晓、无停顿标签。
+    final standard = edgeSsmlMessage(
+      '照常念。',
+      rate: 1,
+      now: DateTime.utc(2026, 12, 16),
+    );
+    expect(standard, contains('zh-CN-XiaoxiaoNeural'));
+    expect(standard, isNot(contains('<break')));
+  });
+
+  test('朗读风格偏好落盘往返，坏值回落标准', () async {
+    SharedPreferences.setMockInitialValues({});
+    await const SystemTtsPreferences(
+      style: NovelNarrationStyle.storytelling,
+    ).save();
+    expect(
+      (await SystemTtsPreferences.load()).style,
+      NovelNarrationStyle.storytelling,
+    );
+    SharedPreferences.setMockInitialValues({'system_tts_style': '不存在'});
+    expect(
+      (await SystemTtsPreferences.load()).style,
+      NovelNarrationStyle.standard,
+    );
+  });
+
+  test('选真人/说书恒走自带引擎，不碰系统引擎通道', () async {
+    const channel = MethodChannel('fqapp/system_tts');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var nativeCalls = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      nativeCalls++;
+      throw PlatformException(code: 'no_engine');
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final maxLength = await SystemTts.initialize(
+      const SystemTtsPreferences(
+        engine: 'com.example.tts',
+        style: NovelNarrationStyle.lifelike,
+      ),
+    );
+    expect(maxLength, 300);
+    expect(nativeCalls, 0);
     await SystemTts.shutdown();
   });
 }

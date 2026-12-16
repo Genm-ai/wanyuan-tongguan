@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../services/audio_floating_routes.dart';
+import '../services/builtin_tts.dart';
 import '../services/system_tts.dart';
 import '../widgets/home/home_design.dart';
 import '../widgets/series_detail/moyi_detail_theme.dart';
@@ -158,6 +159,7 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
                             ),
                           ),
                         ),
+                      _stylePicker(palette),
                       _enginePicker(selectedMissing, defaultLabel),
                       _ratePicker(palette),
                     ],
@@ -165,7 +167,9 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
                   const SizedBox(height: 12),
                   _bodyText(
                     palette,
-                    '引擎和语速修改在关闭当前系统朗读、重新开始后生效。'
+                    '朗读风格、引擎和语速修改在关闭当前朗读、重新开始后生效。'
+                    '真人朗读和说书朗读用自带在线音色，需要联网；'
+                    '标准朗读按上面选的引擎念。'
                     '部分引擎暂停后会从当前短句重读。',
                   ),
                 ],
@@ -189,6 +193,43 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
     text,
     style: TextStyle(fontSize: 13, height: 1.6, color: moyiMutedOnDark),
   );
+
+  /// 朗读风格：标准 / 真人朗读 / 说书朗读。真人、说书走自带在线音色。
+  Widget _stylePicker(HomePalette palette) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            '朗读风格',
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w600,
+              color: Colors.white,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final style in NovelNarrationStyle.values)
+                ChoiceChip(
+                  label: Text(style.label),
+                  selected: _prefs.style == style,
+                  onSelected: _saving
+                      ? null
+                      : (_) => _save(_prefs.copyWith(style: style)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          _bodyText(palette, _prefs.style.description),
+        ],
+      ),
+    );
+  }
 
   Widget _enginePicker(bool selectedMissing, String? defaultLabel) {
     return Padding(
@@ -216,9 +257,9 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
             : (value) {
                 if (value == null) return;
                 _save(
-                  SystemTtsPreferences(
+                  _prefs.copyWith(
                     engine: value.isEmpty ? null : value,
-                    rate: _prefs.rate,
+                    clearEngine: value.isEmpty,
                   ),
                 );
               },
@@ -249,10 +290,7 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
             onChanged: _saving
                 ? null
                 : (value) => setState(() {
-                    _prefs = SystemTtsPreferences(
-                      engine: _prefs.engine,
-                      rate: value,
-                    );
+                    _prefs = _prefs.copyWith(rate: value);
                   }),
             onChangeEnd: _saving
                 ? null
