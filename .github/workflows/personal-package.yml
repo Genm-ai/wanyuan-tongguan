@@ -1,0 +1,126 @@
+name: personal-package
+
+# 云端动态构建最后一步（2026-12-16 用户令）：基础包构建到最后
+# 一步停住（草稿 Release 不公开发布、不发频道）；用户私聊机器人
+# 领取时机器人先绑定鉴权 ID，再派发本工作流，把鉴权推云构建
+# 最后一步注入生成个人安装包，机器人把文件本体私发本人，不发链接。
+# 鉴权 payload 不进 inputs：凭 INTERNAL_SECRET 向鉴权服务拉任务。
+# 仓库 Secret 须配：AUTH_WORKER_URL（鉴权服务地址）、
+# INTERNAL_SECRET（与鉴权服务同值）、TG_BOT_TOKEN（鉴权机器人
+# 令牌）、TG_API_ID、TG_API_HASH（本地 Bot API 发 >50MB 文件）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: 机器人生成任务号
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: personal-package-${{ inputs.task_id }}
+  cancel-in-progress: false
+
+jobs:
+  inject-and-send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TASK_ID: ${{ inputs.task_id }}
+      AUTH_WORKER_URL: ${{ secrets.AUTH_WORKER_URL }}
+      INTERNAL_SECRET: ${{ secrets.INTERNAL_SECRET }}
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+      TG_API_ID: ${{ secrets.TG_API_ID }}
+      TG_API_HASH: ${{ secrets.TG_API_HASH }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 拉云构建任务（鉴权已绑定用户）
+        run: |
+          set -euo pipefail
+          curl -sS -X POST "$AUTH_WORKER_URL/internal/build-job" \
+            -H "x-internal-secret: $INTERNAL_SECRET" \
+            -H 'content-type: application/json' \
+            -d "{\"task_id\":\"$TASK_ID\"}" > job.json
+          python3 - <<'PY'
+          import json, os
+          data = json.load(open('job.json'))
+          job = data.get('job')
+          assert job, f"任务拉取失败: {data}"
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              for k in ('chat_id', 'tag', 'apk_name'):
+                  f.write(f"JOB_{k.upper()}={job[k]}\n")
+          open('payload.txt', 'w').write(job['payload_text'])
+          open('caption.txt', 'w').write(job.get('caption') or '')
+          print('任务', job['task_id'], job['tag'], job['device'], job['arch'])
+          PY
+
+      - name: 取预构建基础包（草稿不发布）
+        run: |
+          set -euo pipefail
+          gh release download "$JOB_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$JOB_APK_NAME" --output base.apk
+          ls -l base.apk
+
+      - name: 云构建最后一步注入鉴权生成个人包
+        run: |
+          set -euo pipefail
+          node scripts/inject_package_auth.mjs base.apk "$JOB_APK_NAME" payload.txt
+          apksigner="$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -n "$apksigner" ]; then
+            "$apksigner" verify --verbose "$JOB_APK_NAME" | head -8
+          else
+            echo "::warning::runner 无 apksigner，注入回读已验，签名验跳过"
+          fi
+
+      - name: 机器人发安装包文件本体
+        run: |
+          set -euo pipefail
+          workdir="$(mktemp -d)"
+          cp "$JOB_APK_NAME" "$workdir/$JOB_APK_NAME"
+          docker run -d --name tg-bot-api -p 8081:8081 \
+            -e TELEGRAM_API_ID="$TG_API_ID" \
+            -e TELEGRAM_API_HASH="$TG_API_HASH" \
+            -v "$workdir:/data" \
+            aiogram/telegram-bot-api:latest \
+            --local --http-port=8081 --dir=/data >/dev/null
+          for _ in $(seq 1 30); do
+            if curl -sS "http://localhost:8081/bot${TG_BOT_TOKEN}/getMe" \
+                | grep -q '"ok":true'; then break; fi
+            sleep 2
+          done
+          resp="$(curl -sS -X POST \
+            "http://localhost:8081/bot${TG_BOT_TOKEN}/sendDocument" \
+            --data-urlencode "chat_id=${JOB_CHAT_ID}" \
+            --data-urlencode "document=file:///data/${JOB_APK_NAME}" \
+            --data-urlencode "caption=$(head -c 1000 caption.txt)")"
+          docker rm -f tg-bot-api >/dev/null 2>&1 || true
+          echo "发文件回执：$(printf '%s' "$resp" | head -c 300)"
+          printf '%s' "$resp" | grep -q '"ok":true'
+
+      - name: 回执清任务
+        if: success()
+        run: |
+          curl -sS -X POST "$AUTH_WORKER_URL/internal/build-done" \
+            -H "x-internal-secret: $INTERNAL_SECRET" \
+            -H 'content-type: application/json' \
+            -d "{\"task_id\":\"$TASK_ID\",\"ok\":true}" || true
+
+      - name: 失败明示用户不发普通包
+        if: failure()
+        run: |
+          curl -sS -X POST "$AUTH_WORKER_URL/internal/build-done" \
+            -H "x-internal-secret: $INTERNAL_SECRET" \
+            -H 'content-type: application/json' \
+            -d "{\"task_id\":\"$TASK_ID\",\"ok\":false}" || true
+          if [ -n "${JOB_CHAT_ID:-}" ] && [ -n "$TG_BOT_TOKEN" ]; then
+            curl -sS -X POST \
+              "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${JOB_CHAT_ID}" \
+              --data-urlencode "text=个人版本云构建最后一步失败，没发普通包。稍后再点「软件下载」重新生成。" \
+              >/dev/null || true
+          fi

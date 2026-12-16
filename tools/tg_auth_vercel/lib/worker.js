@@ -420,7 +420,77 @@ async function issuePackageTokens(env, tgId, release, now, fetchImpl) {
     apk_name: apkName, package_token: packageToken, pkg_exp: exp,
     exp: now() + DL_TOKEN_TTL_SECONDS,
   });
-  return { package_token: packageToken, dl_token: dlToken, exp };
+  return { package_token: packageToken, dl_token: dlToken, nonce, pkg_exp: exp };
+}
+
+// ---------------------------------------------------------------------------
+// 云端动态构建最后一步（2026-12-16 用户令）：已修复更新完的版本先
+// 云端构建到最后一步停住——基础包只进草稿 Release 不公开发布、
+// 不发频道；等用户私聊机器人领取时，先把鉴权 ID 绑定用户，再由
+// 机器人把鉴权推云构建（GitHub Actions personal-package.yml）最后
+// 一步注入生成个人安装包，云端用本地 Bot API 把文件本体私发本人，
+// 不发下载链接。任务存 KV buildjob:<task_id>，云端凭
+// INTERNAL_SECRET 拉任务（鉴权 payload 不进 workflow inputs，
+// 不在 Actions 页面露面），发完回 /internal/build-done 清任务。
+// 派发需 env.GH_BUILD_TOKEN（Actions 写 + 草稿 Release 读）；
+// 没配/派发失败明示生成失败，绝不退链接/普通包（不能漏）。
+const BUILD_JOB_TTL_SECONDS = 2 * 3600;
+
+async function createPersonalBuildJob(env, fetchImpl, now, tgId, chatId, rel, taskId) {
+  if (!env.GH_BUILD_TOKEN) throw new Error('build_dispatch_unconfigured');
+  // 先绑定鉴权 ID 到用户：签个人令牌（nonce 一次性、绑 TG 号）。
+  const tokens = await issuePackageTokens(env, tgId, rel, now, fetchImpl);
+  const payloadText = JSON.stringify({
+    v: 1,
+    token: tokens.package_token,
+    tg: tgId,
+    ver: rel.tag ?? null,
+    exp: tokens.pkg_exp ?? (now() + PACKAGE_TOKEN_TTL_SECONDS),
+  });
+  const job = {
+    task_id: taskId,
+    tg_id: tgId,
+    chat_id: chatId,
+    tag: rel.tag,
+    device: rel.device ?? 'phone',
+    arch: rel.arch ?? 'arm64-v8a',
+    apk_name: rel.apk?.name ?? 'hongmeng.apk',
+    apk_url: rel.apk?.url ?? null,
+    payload_text: payloadText,
+    caption: `鸿蒙视界 ${rel.tag} · ${dlDeviceLabel(rel.device)} · ${rel.arch}\n` +
+      '个人版本：你的鉴权已注入安装包，一人一包勿转发，转发装不上你的账号。' +
+      packageShellNote(rel.tag) +
+      (rel.notes ? `\n\n更新要点：\n${rel.notes}` : ''),
+    created_at: now(),
+    exp: now() + BUILD_JOB_TTL_SECONDS,
+  };
+  const wrote = await safePut(env, `buildjob:${taskId}`,
+    JSON.stringify(job), { expirationTtl: BUILD_JOB_TTL_SECONDS });
+  if (!wrote) throw new Error('build_job_store_failed');
+  const repo = env.BUILD_REPO || env.RELEASE_REPO || DEFAULT_RELEASE_REPO;
+  const res = await fetchImpl(
+    `https://api.github.com/repos/${repo}/actions/workflows/` +
+      'personal-package.yml/dispatches',
+    {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${env.GH_BUILD_TOKEN}`,
+        accept: 'application/vnd.github+json',
+        'x-github-api-version': '2022-11-28',
+        'user-agent': 'hongmeng-tg-auth-worker',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        ref: env.BUILD_REF || 'main',
+        inputs: { task_id: taskId },
+      }),
+    },
+  );
+  if (res.status !== 204) {
+    await safeDelete(env, `buildjob:${taskId}`);
+    throw new Error(`build_dispatch_failed: ${res.status}`);
+  }
+  return job;
 }
 
 /// 验服务端签名令牌（凭证/个人包/下载链接同格式 body.sig，
@@ -1812,6 +1882,18 @@ export async function latestRelease(env, fetchImpl, now) {
     }
   }
   try {
+    if (env.GH_BUILD_TOKEN) {
+      // 最新版停草稿不发布时 releases/latest 读不到：带令牌读
+      // 列表第一条带 APK 的（含草稿）作最新版。
+      const list = await releaseList(env, fetchImpl, now);
+      if (list.length) {
+        const first = list[0];
+        const data = { ...first, dynamic: true,
+          sha256: null, sha256_url: null };
+        releaseMemCache.set(env.TG_AUTH, { at: now(), data });
+        return data;
+      }
+    }
     const res = await fetchImpl(
       `https://api.github.com/repos/${repo}/releases/latest`,
       {
@@ -1913,6 +1995,7 @@ function parseReleaseItem(rel, repo) {
     page_url: rel.html_url ??
       `https://github.com/${repo}/releases/latest`,
     notes: releaseNotesExcerpt(rel.body, rel.tag_name),
+    draft: !!rel.draft,
     apks,
     apk: apks[0] ?? null,
   };
@@ -1931,13 +2014,17 @@ async function releaseList(env, fetchImpl, now) {
         headers: {
           'user-agent': 'hongmeng-tg-auth-worker',
           accept: 'application/vnd.github+json',
+          // 云动态构建基础包停草稿不发布：带构建令牌才读得到
+          // 草稿版本供机器人选择；没令牌只读公开版。
+          ...(env.GH_BUILD_TOKEN
+            ? { authorization: `Bearer ${env.GH_BUILD_TOKEN}` } : {}),
         },
       },
     );
     if (res.status === 200) {
       const arr = await res.json();
       if (Array.isArray(arr)) {
-        const list = arr.filter((r) => !r.draft)
+        const list = arr.filter((r) => env.GH_BUILD_TOKEN || !r.draft)
           .map((r) => parseReleaseItem(r, repo))
           .filter((r) => r.tag && r.apks.length)
           .slice(0, 8);
@@ -2872,10 +2959,10 @@ function packageShellNote(tag) {
 const DL_GEN_STEPS = [
   '检查用户与任务队列',
   '校验基础版本',
-  '生成个人版本',
+  '绑定鉴权 ID',
+  '推云构建最后一步',
+  '云端注入个人标识',
   '整理安装文件',
-  '完成正式签名',
-  '写入个人标识',
   '检查安装包完整性',
 ];
 const DL_GEN_DELAYS_MS = [14000, 1100, 1100, 1100, 1100, 1100, 5000];
@@ -2918,7 +3005,7 @@ async function runDownloadGeneration(env, fetchImpl, now, tgId, chatId, rel) {
   };
   const run = (async () => {
     // 真活（签个人令牌）在队列步内做，队列步等满节奏再打勾。
-    const issued = issuePackageTokens(env, tgId, rel, now, fetchImpl)
+    const issued = createPersonalBuildJob(env, fetchImpl, now, tgId, chatId, rel, taskId)
       .then((v) => ({ v }), (e) => ({ e }));
     let tokens = null;
     for (let i = 0; i < DL_GEN_STEPS.length; i++) {
@@ -2932,26 +3019,22 @@ async function runDownloadGeneration(env, fetchImpl, now, tgId, chatId, rel) {
             '稍后再点「软件下载」重新生成。');
           return;
         }
-        tokens = res.v;
+        tokens = res.v; // build job 已派发云构建
       }
       await edit(i + 1);
     }
-    const origin = new URL(panelUrlOf(env)).origin;
-    const url = `${origin}/dl/pkg?t=${encodeURIComponent(tokens.dl_token)}`;
+    // 不发下载链接：云构建最后一步注入后，机器人把安装包文件
+    // 本体私发到本私聊（personal-package.yml 本地 Bot API 发文件）。
     await tgApi(env, 'sendMessage', {
       chat_id: chatId,
-      text: `✅ 个人版本已生成：鸿蒙视界 ${rel.tag} · ${dlDeviceLabel(rel.device)} · ${rel.arch}\n` +
-        '✓ 检查用户与任务队列\n✓ 校验基础版本\n✓ 生成个人版本\n' +
-        '✓ 整理安装文件\n✓ 完成正式签名（签名不失效）\n' +
-        '✓ 写入个人标识（你的鉴权已注入安装包）\n' +
-        '✓ 检查安装包完整性\n\n' +
-        '点下面按钮下载安装。下载链接 2 小时有效，' +
-        '过期重新点「软件下载」生成；个人包勿转发，转发装不上你的账号。' +
+      text: `✅ 鉴权已绑定并推云构建最后一步：鸿蒙视界 ${rel.tag} · ${dlDeviceLabel(rel.device)} · ${rel.arch}\n` +
+        '✓ 检查用户与任务队列\n✓ 校验基础版本\n✓ 绑定鉴权 ID\n' +
+        '✓ 推云构建最后一步\n' +
+        '… 云端注入个人标识生成安装包（正式签名不失效）\n\n' +
+        '机器人马上把安装包文件发到本私聊，请等文件消息，' +
+        '不用点任何链接。个人包勿转发，转发装不上你的账号。' +
         packageShellNote(rel.tag) +
         (rel.notes ? `\n\n更新要点：\n${rel.notes}` : ''),
-      reply_markup: { inline_keyboard: [[
-        { text: '下载个人版安装包', url },
-      ]] },
     }, fetchImpl);
     await safeDelete(env, `dl:sel:${tgId}`);
   })();
@@ -3899,6 +3982,33 @@ async function handleRequestInner(request, env, deps = {}) {
     body = await request.json();
   } catch (_) {
     return json({ error: 'bad_json' }, 400);
+  }
+
+  // 云构建最后一步拉任务/回执（personal-package.yml）：只认
+  // INTERNAL_SECRET。任务含鉴权 payload，只给云构建，不进
+  // workflow inputs。发完 build-done 清任务防重放。
+  if (url.pathname === '/internal/build-job' ||
+      url.pathname === '/internal/build-done') {
+    if (!env.INTERNAL_SECRET ||
+        request.headers.get('x-internal-secret') !== env.INTERNAL_SECRET) {
+      return json({ error: 'forbidden' }, 403);
+    }
+    const taskId = String(body.task_id ?? '');
+    if (!/^[0-9a-f]{8}$/.test(taskId)) {
+      return json({ error: 'bad_task' }, 400);
+    }
+    if (url.pathname === '/internal/build-done') {
+      await safeDelete(env, `buildjob:${taskId}`);
+      return json({ ok: true });
+    }
+    const raw = await safeGet(env, `buildjob:${taskId}`);
+    if (!raw) return json({ error: 'job_not_found' }, 404);
+    const job = JSON.parse(raw);
+    if (!(job.exp > now())) {
+      await safeDelete(env, `buildjob:${taskId}`);
+      return json({ error: 'job_expired' }, 410);
+    }
+    return json({ ok: true, job });
   }
 
   // CF 侧内部签名端点（Vercel 版代理调用）：只签名不写 KV。

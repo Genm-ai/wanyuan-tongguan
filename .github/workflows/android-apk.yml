@@ -750,6 +750,13 @@ jobs:
             apk_name="hmfq-${GITHUB_REF_NAME}-arm64.apk"
             release_title="鸿蒙视界 ${GITHUB_REF_NAME}"
           fi
+          # 云端动态构建停最后一步(2026-12-16用户令):鉴权版基础包
+          # 只进草稿Release不公开发布,等用户私聊机器人领取时机器人
+          # 绑定鉴权ID推云构建最后一步注入再发文件;测试版私有仓照旧。
+          draft_flag=""
+          if [ "${GITHUB_REPOSITORY##*/}" != "hongmeng-yingshi" ] && [ "$HMYS_TEST_VAR" != "1" ]; then
+            draft_flag="--draft"
+          fi
           cp "build/ci-artifacts/app-arm64-v8a-release.apk" "$release_dir/$apk_name"
           cp build/ci-artifacts/build-info.txt "$release_dir/"
           (cd "$release_dir" && sha256sum "$apk_name" > "$apk_name.sha256")
@@ -772,9 +779,10 @@ jobs:
               "$release_dir/$apk_name" "$release_dir/$apk_name.sha256" \
               "$release_dir/build-info.txt"
             gh release edit "$GITHUB_REF_NAME" \
-              --title "$release_title" --notes-file "$notes_file"
+              --title "$release_title" --notes-file "$notes_file" \
+              $draft_flag
           else
-            gh release create "$GITHUB_REF_NAME" \
+            gh release create "$GITHUB_REF_NAME" $draft_flag \
               --title "$release_title" \
               --notes-file "$notes_file" \
               "$release_dir/$apk_name" "$release_dir/$apk_name.sha256" \
@@ -787,11 +795,10 @@ jobs:
       # 配 TG_API_ID/TG_API_HASH 走本地 Bot API 发文件本体，只配
       # TG_CHANNEL_BOT_TOKEN 先发版本消息+链接，没配只警告不打
       # 失败构建。机器人须频道管理员。
+      # 不发布最后一步(2026-12-16用户令云端动态构建):基础包停
+      # 草稿,频道不再发安装包/链接;用户领取走机器人注入发文件。
       - name: Publish build to Telegram channel
-        if: >-
-          github.ref_type == 'tag' &&
-          steps.signing.outputs.has_release_signing == 'true' &&
-          github.repository != 'hoyittvggfh45/hongmeng-yingshi'
+        if: false
         env:
           TG_CHANNEL_BOT_TOKEN: ${{ secrets.TG_CHANNEL_BOT_TOKEN }}
           TG_API_ID: ${{ secrets.TG_API_ID }}

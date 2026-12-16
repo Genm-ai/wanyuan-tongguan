@@ -47,6 +47,10 @@ const hook = (body) => req('/bot', body, { 'x-telegram-bot-api-secret-token': 'h
 function makeFetch({ memberStatus = 'member', sent = [] } = {}) {
   let nextMessageId = 1000;
   return async (url, init = {}) => {
+    if (url.includes('actions/workflows/personal-package.yml/dispatches')) {
+      sent.push({ url, payload: JSON.parse(init.body) });
+      return { status: 204, json: async () => ({}) };
+    }
     if (url.includes('api.github.com')) {
       if (url.includes('per_page')) {
         const rel = (tag, assets) => ({
@@ -2080,8 +2084,10 @@ test('个人包注入：签名块加对、尺寸与 CD 偏移修正、可解析�
   assert.deepEqual(streamed, injected);
 });
 
-test('个人版全链：机器人同意→下载链接→注入包→首启 claim 免输入绑定', async () => {
+test('个人版全链：同意→绑鉴权推云构建→云端注入→首启 claim 免输入', async () => {
   const { env } = await makeEnv();
+  env.GH_BUILD_TOKEN = 'test-gh-build';
+  env.INTERNAL_SECRET = 'internal-secret';
   const sent = [];
   const apk = fakeApkBytes();
   const baseFetch = makeFetch({ sent });
@@ -2139,9 +2145,8 @@ test('个人版全链：机器人同意→下载链接→注入包→首启 clai
   assert.ok(progress, '应先发正在准备进度消息');
   assert.match(progress.text, /… 检查用户与任务队列/);
   assert.match(progress.text, /任务： [0-9a-f]{8}/);
-  assert.ok(!sent.some((m) => m.payload.reply_markup?.inline_keyboard
-    ?.flat().some((b) => b.url?.includes('/dl/pkg?t='))),
-  '生成跑完前不许先发下载按钮（不能瞬间全生成）');
+  assert.ok(!sent.some((m) => JSON.stringify(m.payload).includes('/dl/pkg')),
+  '不发下载链接');
   await Promise.all(bgTasks);
   // 节奏照录屏：队列步最长、中间约 1 秒一步、完整性步次长。
   assert.deepEqual(genDelays, [14000, 1100, 1100, 1100, 1100, 1100, 5000]);
@@ -2149,23 +2154,38 @@ test('个人版全链：机器人同意→下载链接→注入包→首启 clai
     .map((m) => m.payload.text);
   assert.equal(edits.length, 7, '七步逐步编辑同一条进度消息');
   assert.match(edits[0], /✓ 检查用户与任务队列\n… 校验基础版本/);
-  assert.match(edits[5], /✓ 写入个人标识\n… 检查安装包完整性/);
+  assert.match(edits[5], /✓ 整理安装文件\n… 检查安装包完整性/);
   assert.match(edits[6], /✓ 检查安装包完整性/);
   assert.ok(!edits[6].includes('…'), '最后一步全打勾无进行中');
-  const btn = sent.map((m) => m.payload.reply_markup?.inline_keyboard)
-    .filter(Boolean).flat(2).find((b) => b.url?.includes('/dl/pkg?t='));
-  assert.ok(btn, '应私发个人版下载链接');
+  const dispatch = sent.find((m) =>
+    m.url.includes('personal-package.yml/dispatches'));
+  assert.ok(dispatch, '应派发云构建最后一步');
+  const taskId = dispatch.payload.inputs.task_id;
+  assert.match(taskId, /^[0-9a-f]{8}$/);
+  assert.ok(!sent.some((m) => JSON.stringify(m.payload).includes('/dl/pkg')),
+    '全程不发下载链接，机器人发文件本体');
   // 机器人回复带生成步骤与更新要点。
   const texts = sent.map((m) => m.payload.text ?? '').join('\n');
   assert.match(texts, /正在准备个人版本/);
-  assert.match(texts, /写入个人标识/);
+  assert.match(texts, /绑定鉴权 ID/);
+  assert.match(texts, /机器人马上把安装包文件发到本私聊/);
   assert.match(texts, /检查安装包完整性/);
 
-  // 打开链接 → 注入个人标识的 APK。
-  const dlRes = await handleRequest(get(new URL(btn.url).pathname +
-    new URL(btn.url).search), env, deps);
-  assert.equal(dlRes.status, 200);
-  const personal = new Uint8Array(await dlRes.arrayBuffer());
+  // 云构建凭内部密钥拉任务（无密钥拒），注入生成个人包。
+  const noSecret = await handleRequest(
+    req('/internal/build-job', { task_id: taskId }), env, deps);
+  assert.equal(noSecret.status, 403);
+  const jobRes = await (await handleRequest(
+    req('/internal/build-job', { task_id: taskId },
+      { 'x-internal-secret': 'internal-secret' }), env, deps)).json();
+  assert.equal(jobRes.ok, true);
+  assert.equal(jobRes.job.chat_id, 42);
+  const personal = injectPackageAuth(apk, jobRes.job.payload_text);
+  const done = await (await handleRequest(
+    req('/internal/build-done', { task_id: taskId, ok: true },
+      { 'x-internal-secret': 'internal-secret' }), env, deps)).json();
+  assert.equal(done.ok, true);
+  assert.equal(await env.TG_AUTH.get(`buildjob:${taskId}`), null);
   const plan = parseApkSigningBlock(personal, personal.length);
   assert.ok(plan.existing);
   const ident = JSON.parse(new TextDecoder().decode(personal.subarray(
