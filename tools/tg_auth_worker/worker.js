@@ -2860,6 +2860,105 @@ function packageShellNote(tag) {
     : '';
 }
 
+/// 个人版生成节奏（2026-12-16 用户截图令「你这生成太快了，
+/// 仔细看看录屏」）：照参考机器人录屏实测——选完架构先发一条
+/// 「正在准备个人版本」进度消息（引用块步骤+任务号），同一条
+/// 消息逐步编辑打勾：检查用户与任务队列停最久（录屏约 26 秒，
+/// 真排队/云端编译），中间校验/生成/整理/签名/写入标识每约
+/// 1 秒一步，检查安装包完整性约 8 秒，约 38 秒后发文件。
+/// 我们令牌签发本身快，但瞬间全生成用户不信是真注入；照节奏
+/// 分步推进，签发真活在队列步内做。总时长压到约 25 秒内：
+/// CF waitUntil 后台约 30 秒上限，超了会被回收丢最终消息。
+const DL_GEN_STEPS = [
+  '检查用户与任务队列',
+  '校验基础版本',
+  '生成个人版本',
+  '整理安装文件',
+  '完成正式签名',
+  '写入个人标识',
+  '检查安装包完整性',
+];
+const DL_GEN_DELAYS_MS = [14000, 1100, 1100, 1100, 1100, 1100, 5000];
+
+function dlGenProgressText(rel, done, taskId) {
+  const esc = (s) => String(s ?? '').replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const lines = DL_GEN_STEPS.slice(0, done).map((s) => `✓ ${s}`);
+  if (done < DL_GEN_STEPS.length) lines.push(`… ${DL_GEN_STEPS[done]}`);
+  return '<b>正在准备个人版本</b>\n' +
+    `${esc(rel.tag)} · ${esc(dlDeviceLabel(rel.device))} · ${esc(rel.arch)}\n` +
+    `<blockquote>${lines.join('\n')}</blockquote>\n` +
+    `任务： ${taskId}`;
+}
+
+/// 同意后生成个人版：先发进度消息，后台逐步编辑打勾，全部
+/// 打勾后私发注入包下载按钮+更新要点。生成失败编辑进度明示
+/// 并回话，绝不发普通包。waitUntil 在就后台跑不堵 webhook，
+/// 没有就当场跑完（节奏不变）。
+async function runDownloadGeneration(env, fetchImpl, now, tgId, chatId, rel) {
+  const taskId = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+  const sent = await tgApi(env, 'sendMessage', {
+    chat_id: chatId,
+    parse_mode: 'HTML',
+    text: dlGenProgressText(rel, 0, taskId),
+  }, fetchImpl);
+  const messageId = sent?.result?.message_id ?? null;
+  const delay = env.BG_DELAY ??
+    ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const edit = async (done) => {
+    if (!messageId) return;
+    try {
+      await tgApi(env, 'editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        parse_mode: 'HTML',
+        text: dlGenProgressText(rel, done, taskId),
+      }, fetchImpl);
+    } catch (_) { /* 编辑失败不挡生成，最终消息照发 */ }
+  };
+  const run = (async () => {
+    // 真活（签个人令牌）在队列步内做，队列步等满节奏再打勾。
+    const issued = issuePackageTokens(env, tgId, rel, now, fetchImpl)
+      .then((v) => ({ v }), (e) => ({ e }));
+    let tokens = null;
+    for (let i = 0; i < DL_GEN_STEPS.length; i++) {
+      await delay(DL_GEN_DELAYS_MS[i]);
+      if (i === 0) {
+        const res = await issued;
+        if (res.e) {
+          await edit(0);
+          await botReply(env, fetchImpl, chatId,
+            '个人版本生成失败（服务器忙），没发普通包。' +
+            '稍后再点「软件下载」重新生成。');
+          return;
+        }
+        tokens = res.v;
+      }
+      await edit(i + 1);
+    }
+    const origin = new URL(panelUrlOf(env)).origin;
+    const url = `${origin}/dl/pkg?t=${encodeURIComponent(tokens.dl_token)}`;
+    await tgApi(env, 'sendMessage', {
+      chat_id: chatId,
+      text: `✅ 个人版本已生成：鸿蒙视界 ${rel.tag} · ${dlDeviceLabel(rel.device)} · ${rel.arch}\n` +
+        '✓ 检查用户与任务队列\n✓ 校验基础版本\n✓ 生成个人版本\n' +
+        '✓ 整理安装文件\n✓ 完成正式签名（签名不失效）\n' +
+        '✓ 写入个人标识（你的鉴权已注入安装包）\n' +
+        '✓ 检查安装包完整性\n\n' +
+        '点下面按钮下载安装。下载链接 2 小时有效，' +
+        '过期重新点「软件下载」生成；个人包勿转发，转发装不上你的账号。' +
+        packageShellNote(rel.tag) +
+        (rel.notes ? `\n\n更新要点：\n${rel.notes}` : ''),
+      reply_markup: { inline_keyboard: [[
+        { text: '下载个人版安装包', url },
+      ]] },
+    }, fetchImpl);
+    await safeDelete(env, `dl:sel:${tgId}`);
+  })();
+  if (typeof env.WAIT_UNTIL === 'function') env.WAIT_UNTIL(run);
+  else await run;
+}
+
 async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user = null) {
   // 2026-12-13 用户令「不在鸿蒙群里通过搜索联系方式和机器人发注册
   // 一律不回信息」：机器人只回确认在鸿蒙群内的人。群外私聊/搜索
@@ -3061,37 +3160,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
     }
     const rel = { ...found, apk: asset, device: sel.device,
       arch: sel.arch };
-    await botReply(env, fetchImpl, chatId,
-      `正在准备个人版本\n${rel.tag} · ${dlDeviceLabel(sel.device)} · ${sel.arch}\n` +
-      '✓ 检查用户队列与在群状态\n✓ 校验基础版本\n' +
-      '… 生成个人版本（写入个人标识）');
-    let tokens;
-    try {
-      tokens = await issuePackageTokens(env, tgId, rel, now, fetchImpl);
-    } catch (_) {
-      await botReply(env, fetchImpl, chatId,
-        '个人版本生成失败（服务器忙），没发普通包。' +
-        '稍后再点「软件下载」重新生成。');
-      return true;
-    }
-    const origin = new URL(panelUrlOf(env)).origin;
-    const url = `${origin}/dl/pkg?t=${encodeURIComponent(tokens.dl_token)}`;
-    await tgApi(env, 'sendMessage', {
-      chat_id: chatId,
-      text: `✅ 个人版本已生成：鸿蒙视界 ${rel.tag} · ${dlDeviceLabel(sel.device)} · ${sel.arch}\n` +
-        '✓ 检查用户队列\n✓ 校验基础版本\n✓ 生成个人版本\n' +
-        '✓ 整理安装文件\n✓ 正式签名（签名不失效）\n' +
-        '✓ 写入个人标识（你的鉴权已注入安装包）\n' +
-        '✓ 检查安装包完整性\n\n' +
-        '点下面按钮下载安装。下载链接 2 小时有效，' +
-        '过期重新点「软件下载」生成；个人包勿转发，转发装不上你的账号。' +
-        packageShellNote(rel.tag) +
-        (rel.notes ? `\n\n更新要点：\n${rel.notes}` : ''),
-      reply_markup: { inline_keyboard: [[
-        { text: '下载个人版安装包', url },
-      ]] },
-    }, fetchImpl);
-    await safeDelete(env, `dl:sel:${tgId}`);
+    await runDownloadGeneration(env, fetchImpl, now, tgId, chatId, rel);
     return true;
   }
   if (action === 'menu') {

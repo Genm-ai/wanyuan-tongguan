@@ -45,6 +45,7 @@ const hook = (body) => req('/bot', body, { 'x-telegram-bot-api-secret-token': 'h
 // fetch mock：getChatMember 按 memberStatus 回，sendMessage 记录，
 // GitHub release 回固定最新版。
 function makeFetch({ memberStatus = 'member', sent = [] } = {}) {
+  let nextMessageId = 1000;
   return async (url, init = {}) => {
     if (url.includes('api.github.com')) {
       if (url.includes('per_page')) {
@@ -95,7 +96,8 @@ function makeFetch({ memberStatus = 'member', sent = [] } = {}) {
     if (url.endsWith('/getChatMember')) {
       return { json: async () => ({ ok: true, result: { status: memberStatus, user: { id: 42, first_name: '张三', username: 'zhangsan' } } }) };
     }
-    return { json: async () => ({ ok: true, result: {} }) };
+    return { json: async () => ({ ok: true,
+      result: { message_id: ++nextMessageId } }) };
   };
 }
 
@@ -2103,7 +2105,12 @@ test('个人版全链：机器人同意→下载链接→注入包→首启 clai
     }
     return baseFetch(url, init);
   };
-  const deps = { fetch: fetchImpl, now: () => 1_700_000_000 };
+  // 生成节奏：假延时只记录不真等，后台任务收集后手动等完。
+  const genDelays = [];
+  const bgTasks = [];
+  const deps = { fetch: fetchImpl, now: () => 1_700_000_000,
+    delay: async (ms) => { genDelays.push(ms); },
+    waitUntil: (p) => { bgTasks.push(p); } };
 
   // 照截图视频三步选择：选版本 → 选手机/电视 → 选架构 → 须知。
   const cb = async (data) => handleRequest(hook({
@@ -2124,8 +2131,27 @@ test('个人版全链：机器人同意→下载链接→注入包→首启 clai
   await cb('dl_arch:arm64-v8a');
   assert.match(lastMsg().text, /下载须知/);
   assert.match(lastMsg().text, /v2026\.12\.96 · 手机版 · arm64-v8a/);
-  // 点同意 → 私发个人版下载按钮。
+  // 点同意 → 先发进度消息，后台逐步编辑打勾，跑完才私发按钮。
   await cb('dl_agree');
+  const progress = sent.filter((m) => m.url.endsWith('/sendMessage'))
+    .map((m) => m.payload)
+    .find((p) => p.text?.includes('正在准备个人版本'));
+  assert.ok(progress, '应先发正在准备进度消息');
+  assert.match(progress.text, /… 检查用户与任务队列/);
+  assert.match(progress.text, /任务： [0-9a-f]{8}/);
+  assert.ok(!sent.some((m) => m.payload.reply_markup?.inline_keyboard
+    ?.flat().some((b) => b.url?.includes('/dl/pkg?t='))),
+  '生成跑完前不许先发下载按钮（不能瞬间全生成）');
+  await Promise.all(bgTasks);
+  // 节奏照录屏：队列步最长、中间约 1 秒一步、完整性步次长。
+  assert.deepEqual(genDelays, [14000, 1100, 1100, 1100, 1100, 1100, 5000]);
+  const edits = sent.filter((m) => m.url.endsWith('/editMessageText'))
+    .map((m) => m.payload.text);
+  assert.equal(edits.length, 7, '七步逐步编辑同一条进度消息');
+  assert.match(edits[0], /✓ 检查用户与任务队列\n… 校验基础版本/);
+  assert.match(edits[5], /✓ 写入个人标识\n… 检查安装包完整性/);
+  assert.match(edits[6], /✓ 检查安装包完整性/);
+  assert.ok(!edits[6].includes('…'), '最后一步全打勾无进行中');
   const btn = sent.map((m) => m.payload.reply_markup?.inline_keyboard)
     .filter(Boolean).flat(2).find((b) => b.url?.includes('/dl/pkg?t='));
   assert.ok(btn, '应私发个人版下载链接');
