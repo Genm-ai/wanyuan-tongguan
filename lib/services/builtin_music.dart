@@ -171,6 +171,77 @@ String parseKuwoPlayUrl(String body) {
   return text.startsWith('http') ? text.split(RegExp(r'\s')).first : '';
 }
 
+/// 内置源歌词原文（LRC）。网易云走官方歌词接口、酷我走
+/// 移动页歌词接口，洛雪条目 id 带 kw:/wy: 前缀同路。
+/// 取不到回空串，播放页不显示歌词区，不编造歌词。
+Future<String> fetchBuiltinMusicLyrics(
+  String siteId,
+  String itemId, {
+  BuiltinMusicFetcher? fetcher,
+}) async {
+  final fetch = fetcher ?? BuiltinMusicClient._defaultFetch;
+  var platform = siteId;
+  var id = itemId.trim();
+  if (id.startsWith('kw:')) {
+    platform = builtinMusicKuwoId;
+    id = id.substring(3);
+  } else if (id.startsWith('wy:')) {
+    platform = builtinMusicNeteaseId;
+    id = id.substring(3);
+  }
+  if (id.isEmpty) return '';
+  try {
+    if (platform == builtinMusicNeteaseId) {
+      final uri = Uri.parse(
+        'https://music.163.com/api/song/lyric',
+      ).replace(queryParameters: {'id': id, 'lv': '1', 'kv': '1', 'tv': '-1'});
+      final decoded = jsonDecode(
+        await fetch(uri, const {
+          'User-Agent': BuiltinMusicClient._ua,
+          'Referer': 'https://music.163.com/',
+        }),
+      );
+      if (decoded is Map) {
+        final lrc = decoded['lrc'];
+        if (lrc is Map) return '${lrc['lyric'] ?? ''}';
+      }
+      return '';
+    }
+    if (platform == builtinMusicKuwoId || isLxMusicSite(platform)) {
+      final uri = Uri.parse(
+        'https://m.kuwo.cn/newh5/singles/songinfoandlrc',
+      ).replace(queryParameters: {'musicId': id});
+      final decoded = jsonDecode(
+        await fetch(uri, const {
+          'User-Agent': BuiltinMusicClient._ua,
+          'Referer': 'https://m.kuwo.cn/',
+        }),
+      );
+      if (decoded is Map) {
+        final data = decoded['data'];
+        if (data is Map && data['lrclist'] is List) {
+          final buffer = StringBuffer();
+          for (final row in data['lrclist'] as List) {
+            if (row is! Map) continue;
+            final seconds = double.tryParse('${row['time'] ?? ''}') ?? -1;
+            final text = '${row['lineLyric'] ?? ''}'.trim();
+            if (seconds < 0 || text.isEmpty) continue;
+            final total = (seconds * 1000).round();
+            final mm = (total ~/ 60000).toString().padLeft(2, '0');
+            final ss = ((total % 60000) ~/ 1000).toString().padLeft(2, '0');
+            final ms = (total % 1000).toString().padLeft(3, '0');
+            buffer.writeln('[$mm:$ss.$ms]$text');
+          }
+          return buffer.toString();
+        }
+      }
+    }
+  } catch (_) {
+    return '';
+  }
+  return '';
+}
+
 class BuiltinMusicClient extends DramaSiteContentClient {
   BuiltinMusicClient(
     this.siteId, {
@@ -290,14 +361,15 @@ class BuiltinMusicClient extends DramaSiteContentClient {
     var url = '';
     try {
       final uri =
-          Uri.parse('https://music.163.com/api/song/enhance/player/url/v1')
-              .replace(
-                queryParameters: {
-                  'ids': '[$id]',
-                  'level': 'standard',
-                  'encodeType': 'mp3',
-                },
-              );
+          Uri.parse(
+            'https://music.163.com/api/song/enhance/player/url/v1',
+          ).replace(
+            queryParameters: {
+              'ids': '[$id]',
+              'level': 'standard',
+              'encodeType': 'mp3',
+            },
+          );
       url = parseNeteasePlayUrl(await _fetcher(uri, _headers));
     } catch (_) {
       url = '';

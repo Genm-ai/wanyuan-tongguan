@@ -5,9 +5,6 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
-import '../models/audio_extra.dart';
-import '../models/audio_time_track.dart';
-import '../models/chapter_media.dart';
 import '../models/media_item.dart';
 import '../services/builtin_music.dart';
 import '../services/drama_site_content.dart';
@@ -15,10 +12,11 @@ import '../services/drama_sites.dart';
 import '../services/drama_site_play.dart';
 import '../services/local_media_proxy.dart';
 import '../services/music_library_store.dart';
+import '../services/music_player.dart';
 import '../services/poster_cache.dart';
 import '../services/shell_proxy_url.dart';
 import '../services/source_registry.dart';
-import 'audio_page.dart';
+import 'music_player_page.dart';
 import 'player_page.dart';
 import 'source_management_page.dart';
 
@@ -28,12 +26,12 @@ import 'source_management_page.dart';
 /// 麦动是 Android TV 横屏点歌台；这里按它的点歌组织方式
 /// 自研竖屏版：顶部搜索、音乐源/分类切换、点歌列表、已点
 /// 队列（顶歌/调整/删除/清空）、收藏、本地歌曲导入。歌曲
-/// 来自内置音乐源（酷我/网易云，纯 Dart 随热补丁下发）、
-/// 用户已安装的音乐源（ContentType.music）与本地文件，
-/// 不内置麦动的第三方曲库与取歌协议，代码也
-/// 不搬上游。站点歌曲播放走既有站内详情取流链（代理头/
-/// 鉴权不绕），本地音频进听书播放器队列、本地 KTV 视频进
-/// 视频播放器队列，下一首/上一首照常。
+/// 来自内置音乐源（酷我/网易云/洛雪，纯 Dart 随热补丁
+/// 下发）、用户已安装的音乐源（ContentType.music）与本地
+/// 文件，不内置麦动的第三方曲库与取歌协议，代码也不搬
+/// 上游。点歌进音乐自带播放器（底部播放条+全屏播放页，
+/// 上下首/暂停/进度/播放模式齐），不再进听书界面
+/// （2026-12-16 用户令）；本地 KTV 视频仍进视频播放器。
 typedef MusicEntriesLoader = Future<List<SourceEntry>> Function();
 typedef MusicClientResolver =
     Future<DramaSiteContentClient?> Function(String siteId);
@@ -51,6 +49,7 @@ class MusicPage extends StatefulWidget {
     this.store,
     this.localPicker,
     this.trackOpener,
+    this.playerController,
   });
 
   /// 测试注入缝；生产走登记表/本地文件选择/既有播放链。
@@ -59,6 +58,9 @@ class MusicPage extends StatefulWidget {
   final MusicLibraryStore? store;
   final MusicLocalPicker? localPicker;
   final MusicTrackOpener? trackOpener;
+
+  /// 测试注入缝；生产自建，取流走内置源/站点现取、本地直达。
+  final MusicPlayerController? playerController;
 
   @override
   State<MusicPage> createState() => _MusicPageState();
@@ -85,14 +87,41 @@ class _MusicPageState extends State<MusicPage> {
 
   MusicLibraryStore get _store => widget.store ?? MusicLibraryStore.instance;
 
+  late final MusicPlayerController _player =
+      widget.playerController ??
+      MusicPlayerController(resolver: _resolveTrackUrl);
+
+  Future<String> _resolveTrackUrl(MusicTrack track) async {
+    if (track.isLocal) return Uri.file(track.localPath).toString();
+    final client = await _clientFor(track.siteId);
+    if (client == null) throw StateError('该音乐源当前不可用');
+    // 与内置听书同路过头信息代理：直链带 Referer/UA 时原生
+    // 播放器不带头直取会 403；酷我/洛雪直链不带头表，
+    // _proxyIfNeeded 空头表原样放行直达播放器。
+    final source = await engineAudioSourceOf(
+      client,
+      track.siteId,
+      track.itemId,
+      Chapter(itemId: track.itemId, title: track.title, volumeName: '音乐'),
+    );
+    return source.url;
+  }
+
   @override
   void initState() {
     super.initState();
+    _player.addListener(_onPlayerChanged);
     unawaited(_load());
+  }
+
+  void _onPlayerChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    _player.removeListener(_onPlayerChanged);
+    if (widget.playerController == null) _player.dispose();
     _searchController.dispose();
     super.dispose();
   }
@@ -428,151 +457,84 @@ class _MusicPageState extends State<MusicPage> {
         name.endsWith('.m2ts');
   }
 
+  /// 点歌进音乐自带播放器（2026-12-16 用户令不再进听书
+  /// 界面）：当前列表整队入播放队列，底部播放条常驻，
+  /// 点播放条进全屏播放页；本地 KTV 视频仍走视频播放器。
   Future<void> _openTrack(MusicTrack track, {List<MusicTrack>? queue}) async {
     final opener = widget.trackOpener;
     if (opener != null) {
       await opener(context, track);
       return;
     }
-    if (!track.isLocal && isBuiltinMusicSite(track.siteId)) {
-      await _openBuiltinTrack(track, queue: queue);
+    if (track.isLocal && _isVideoLocal(track)) {
+      await _openLocalVideo(track, queue: queue);
       return;
     }
-    if (!track.isLocal) {
-      await openDramaSiteItem(
-        context,
-        track.siteId,
-        DramaSiteItem(
-          id: track.itemId,
-          title: track.title,
-          cover: track.cover,
-          remark: track.subtitle,
-          picHeaders: track.coverHeaders,
-          category: '音乐',
-        ),
-        categoryName: '音乐',
-      );
-      return;
-    }
-    final pool = queue ?? _library.localTracks;
-    final sameKind = [
+    final pool = queue ?? _tracks;
+    final playable = [
       for (final item in pool)
-        if (item.isLocal && _isVideoLocal(item) == _isVideoLocal(track)) item,
+        if (!(item.isLocal && _isVideoLocal(item))) item,
     ];
-    final tracks = sameKind.isEmpty ? [track] : sameKind;
+    final tracks = playable.any((item) => item.key == track.key)
+        ? playable
+        : [track, ...playable];
     final start = tracks.indexWhere((item) => item.key == track.key);
+    await _player.playQueue(tracks, start < 0 ? 0 : start);
+    if (!mounted) return;
+    if (_player.error != null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(_player.error!)));
+    }
+  }
+
+  Future<void> _openLocalVideo(
+    MusicTrack track, {
+    List<MusicTrack>? queue,
+  }) async {
+    final pool = queue ?? _library.localTracks;
+    final tracks = [
+      for (final item in pool)
+        if (item.isLocal && _isVideoLocal(item)) item,
+    ];
+    final list = tracks.isEmpty ? [track] : tracks;
+    final start = list.indexWhere((item) => item.key == track.key);
     final chapters = [
-      for (final item in tracks)
+      for (final item in list)
         Chapter(itemId: item.key, title: item.title, volumeName: '音乐'),
     ];
-    if (_isVideoLocal(track)) {
-      await Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => PlayerPage(
-            bookId: 'music-local-video',
-            kind: 'video',
-            title: track.title,
-            eps: chapters,
-            startIndex: start < 0 ? 0 : start,
-            contentLoader: (chapter) async {
-              final item = tracks.firstWhere(
-                (candidate) => candidate.key == chapter.itemId,
-                orElse: () => track,
-              );
-              return <String, dynamic>{
-                'video_url': Uri.file(item.localPath).toString(),
-              };
-            },
-          ),
-        ),
-      );
-      return;
-    }
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => AudioPage(
-          bookId: 'music-local-audio',
+        builder: (_) => PlayerPage(
+          bookId: 'music-local-video',
+          kind: 'video',
           title: track.title,
-          cover: track.cover,
-          coverHeaders: track.coverHeaders,
-          chapters: chapters,
+          eps: chapters,
           startIndex: start < 0 ? 0 : start,
-          resumeSession: false,
-          sourceLoader: (itemId, {toneId}) async {
-            final item = tracks.firstWhere(
-              (candidate) => candidate.key == itemId,
+          contentLoader: (chapter) async {
+            final item = list.firstWhere(
+              (candidate) => candidate.key == chapter.itemId,
               orElse: () => track,
             );
-            return AudioSource(
-              itemId: itemId,
-              url: Uri.file(item.localPath).toString(),
-              toneId: toneId ?? '0',
-            );
+            return <String, dynamic>{
+              'video_url': Uri.file(item.localPath).toString(),
+            };
           },
-          voicesLoader: () async => const [AudioVoice(id: '0', label: '原声')],
-          extrasLoader: (_) async => const AudioExtras(),
-          subtitleLoader: (_, _) async => SubtitleTrack.empty,
-          timePointLoader: (_, _) async => AudioTimeTrack.empty,
-          directoryLoader: (_) async => chapters,
         ),
       ),
     );
   }
 
-  /// 内置源歌曲进听书播放器队列（上一首/下一首照常），
-  /// 不走视频详情页；取流在切歌时现取，不预取整队。
-  Future<void> _openBuiltinTrack(
-    MusicTrack track, {
-    List<MusicTrack>? queue,
-  }) async {
-    final pool = queue ?? _tracks;
-    final sameSite = [
-      for (final item in pool)
-        if (item.siteId == track.siteId && item.itemId.isNotEmpty) item,
-    ];
-    final tracks = sameSite.isEmpty ? [track] : sameSite;
-    final start = tracks.indexWhere((item) => item.key == track.key);
-    final chapters = [
-      for (final item in tracks)
-        Chapter(itemId: item.key, title: item.title, volumeName: '音乐'),
-    ];
-    await Navigator.of(context).push(
+  void _openPlayerPage() {
+    Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => AudioPage(
-          bookId: 'music-builtin-${track.siteId}',
-          title: track.title,
-          cover: track.cover,
-          coverHeaders: track.coverHeaders,
-          chapters: chapters,
-          startIndex: start < 0 ? 0 : start,
-          resumeSession: false,
-          sourceLoader: (itemId, {toneId}) async {
-            final item = tracks.firstWhere(
-              (candidate) => candidate.key == itemId,
-              orElse: () => track,
-            );
-            final client = await _clientFor(item.siteId);
-            if (client == null) throw StateError('该音乐源当前不可用');
-            // 与内置听书同路过头信息代理：直链带 Referer/UA
-            // 时原生播放器不带头直取会 403 播放出错，此前音乐
-            // 把 source.headers 整表丢掉。
-            final source = await engineAudioSourceOf(
-              client,
-              item.siteId,
-              item.itemId,
-              Chapter(itemId: item.itemId, title: item.title, volumeName: '音乐'),
-            );
-            return AudioSource(
-              itemId: itemId,
-              url: source.url,
-              toneId: toneId ?? '0',
-            );
-          },
-          voicesLoader: () async => const [AudioVoice(id: '0', label: '原声')],
-          extrasLoader: (_) async => const AudioExtras(),
-          subtitleLoader: (_, _) async => SubtitleTrack.empty,
-          timePointLoader: (_, _) async => AudioTimeTrack.empty,
-          directoryLoader: (_) async => chapters,
+        builder: (_) => MusicPlayerPage(
+          controller: _player,
+          lyricsLoader: (track) => track.isLocal
+              ? Future.value('')
+              : fetchBuiltinMusicLyrics(track.siteId, track.itemId),
+          isFavorite: _library.isFavorite,
+          onToggleFavorite: _toggleFavorite,
         ),
       ),
     );
@@ -595,6 +557,97 @@ class _MusicPageState extends State<MusicPage> {
               _categoryStrip(scheme),
             _sectionStrip(scheme),
             Expanded(child: _body(scheme)),
+            if (_player.hasTrack) _playbackBar(scheme),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 底部自带播放条（麦动竖屏点歌台口径）：封面/歌名/
+  /// 暂停/下一首，点条进全屏播放页，进度细线贴条顶。
+  Widget _playbackBar(ColorScheme scheme) {
+    final track = _player.current!;
+    final duration = _player.duration;
+    final fraction = duration.inMilliseconds <= 0
+        ? 0.0
+        : (_player.position.inMilliseconds / duration.inMilliseconds).clamp(
+            0.0,
+            1.0,
+          );
+    return Material(
+      color: scheme.surfaceContainerHighest,
+      child: InkWell(
+        key: const ValueKey('music_playback_bar'),
+        onTap: _openPlayerPage,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            LinearProgressIndicator(
+              value: fraction,
+              minHeight: 2,
+              backgroundColor: scheme.surfaceContainerHighest,
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
+              child: Row(
+                children: [
+                  _cover(scheme, track),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          track.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w800),
+                        ),
+                        Text(
+                          _player.error ??
+                              (track.subtitle.isNotEmpty
+                                  ? track.subtitle
+                                  : track.sourceLabel),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: _player.error != null
+                                ? scheme.error
+                                : scheme.onSurfaceVariant,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    key: const ValueKey('music_bar_toggle'),
+                    tooltip: _player.playing ? '暂停' : '播放',
+                    onPressed: _player.loading
+                        ? null
+                        : () => unawaited(_player.toggle()),
+                    icon: _player.loading
+                        ? const SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(strokeWidth: 2.5),
+                          )
+                        : Icon(
+                            _player.playing
+                                ? LucideIcons.pause
+                                : LucideIcons.play,
+                          ),
+                  ),
+                  IconButton(
+                    key: const ValueKey('music_bar_next'),
+                    tooltip: '下一首',
+                    onPressed: () => unawaited(_player.next()),
+                    icon: const Icon(LucideIcons.skip_forward),
+                  ),
+                ],
+              ),
+            ),
           ],
         ),
       ),
@@ -609,7 +662,7 @@ class _MusicPageState extends State<MusicPage> {
         children: [
           Row(
             children: [
-              Icon(LucideIcons.mic, color: scheme.primary, size: 26),
+              Icon(LucideIcons.disc_3, color: scheme.primary, size: 28),
               const SizedBox(width: 8),
               const Text(
                 '音乐',
@@ -896,7 +949,11 @@ class _MusicPageState extends State<MusicPage> {
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
       itemCount: tracks.length,
-      itemBuilder: (context, index) => _trackRow(scheme, tracks[index]),
+      itemBuilder: (context, index) => _trackRow(
+        scheme,
+        tracks[index],
+        onPlay: () => _openTrack(tracks[index], queue: tracks),
+      ),
     );
   }
 
@@ -913,7 +970,7 @@ class _MusicPageState extends State<MusicPage> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(LucideIcons.mic, size: 44, color: scheme.primary),
+            Icon(LucideIcons.disc_3, size: 48, color: scheme.primary),
             const SizedBox(height: 14),
             Text(
               title,
@@ -943,7 +1000,7 @@ class _MusicPageState extends State<MusicPage> {
         color: scheme.primaryContainer,
         borderRadius: BorderRadius.circular(12),
       ),
-      child: Icon(LucideIcons.audio_lines, color: scheme.primary),
+      child: Icon(LucideIcons.disc_3, color: scheme.primary),
     );
     if (track.cover.isEmpty) return fallback;
     final resolved = resolveCoverUrl(
@@ -975,7 +1032,9 @@ class _MusicPageState extends State<MusicPage> {
   }) {
     final favorite = _library.isFavorite(track);
     final queued = _library.isQueued(track);
+    final isCurrent = _player.isCurrent(track);
     return Card(
+      color: isCurrent ? scheme.primaryContainer.withValues(alpha: 0.55) : null,
       margin: const EdgeInsets.only(bottom: 10),
       child: Padding(
         padding: const EdgeInsets.all(10),
@@ -1076,8 +1135,13 @@ class _MusicPageState extends State<MusicPage> {
             FilledButton.tonalIcon(
               key: ValueKey('music_play_${track.key}'),
               onPressed: onPlay ?? () => _openTrack(track),
-              icon: const Icon(LucideIcons.play, size: 17),
-              label: const Text('播放'),
+              icon: Icon(
+                isCurrent && _player.playing
+                    ? LucideIcons.audio_lines
+                    : LucideIcons.play,
+                size: 17,
+              ),
+              label: Text(isCurrent ? '播放中' : '播放'),
             ),
           ],
         ),

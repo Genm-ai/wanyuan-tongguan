@@ -56,7 +56,7 @@ BottomNavTabDef bottomNavTabDef(
     ),
     'music' => const BottomNavTabDef(
       id: 'music',
-      icon: LucideIcons.audio_lines,
+      icon: LucideIcons.disc_3,
       label: '音乐',
     ),
     'drama' => const BottomNavTabDef(
