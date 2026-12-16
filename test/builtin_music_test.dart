@@ -56,8 +56,14 @@ void main() {
       builtinMusicKuwoId,
       fetcher: (uri, headers) async {
         urls.add(uri.toString());
+        if (uri.host.contains('antiserver')) {
+          // response=res 回 mp3 字节流、response=url 才回直链
+          // 文本；写错参数酷我点歌恒播放出错（2026-12-16 报）。
+          expect(uri.queryParameters['response'], 'url');
+          return 'https://example.com/a.mp3';
+        }
         if (uri.path.contains('playUrl')) {
-          return '{"code":200,"data":{"url":"https://example.com/a.mp3"}}';
+          return '{"success":false,"message":"The request is illegal!"}';
         }
         return "{'abslist':[{'ARTIST':'歌手','MUSICRID':'MUSIC_42',"
             "'SONGNAME':'歌','web_albumpic_short':''}]}";
@@ -77,10 +83,20 @@ void main() {
   });
 
   test('网易云取流为官方外链', () async {
+    final urls = <String>[];
     final client = BuiltinMusicClient(
       builtinMusicNeteaseId,
-      fetcher: (uri, headers) async => '{}',
+      fetcher: (uri, headers) async {
+        urls.add(uri.toString());
+        return '{"result":{"songs":[{"id":123,"name":"歌",'
+            '"artists":[{"name":"歌手"}],"album":{"picUrl":""}}]}}';
+      },
     );
+    final found = await client.search('歌');
+    expect(found.single.id, '123');
+    // /web 端点现回加密字符串，明文搜索走 /api/search/get。
+    expect(urls.single, contains('/api/search/get?'));
+    expect(urls.single, isNot(contains('/api/search/get/web')));
     final source = await client.playSource(
       const DramaSiteEpisode(videoId: '123', title: '歌'),
     );

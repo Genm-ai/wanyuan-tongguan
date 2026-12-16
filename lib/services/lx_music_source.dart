@@ -687,7 +687,19 @@ class LxMusicClient extends DramaSiteContentClient {
             musicInfo: musicInfo,
             evalFn: _evalFn,
           );
-          return DramaPlaySource(url: url, headers: const {});
+          // 带平台 Referer/UA，播放路过头信息代理带上，
+          // 防直链防盗链拒原生播放器的无头请求。
+          return DramaPlaySource(
+            url: url,
+            headers: {
+              'User-Agent':
+                  'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
+                  '(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',
+              'Referer': platform == 'wy'
+                  ? 'https://music.163.com/'
+                  : 'https://www.kuwo.cn/',
+            },
+          );
         } catch (error) {
           lastError = error;
         }

@@ -224,13 +224,13 @@ class BuiltinMusicClient extends DramaSiteContentClient {
       );
       return parseKuwoSearch(await _fetcher(uri, _headers));
     }
-    final uri = Uri.parse('https://music.163.com/api/search/get/web').replace(
+    // /api/search/get/web 现回加密字符串 result（2026-12-16
+    // 真网实测），明文端点是 /api/search/get。
+    final uri = Uri.parse('https://music.163.com/api/search/get').replace(
       queryParameters: {
-        'csrf_token': '',
         's': keyword,
         'type': '1',
         'offset': '${pn * 30}',
-        'total': 'true',
         'limit': '30',
       },
     );
@@ -269,27 +269,31 @@ class BuiltinMusicClient extends DramaSiteContentClient {
         headers: _headers,
       );
     }
-    final uri = Uri.parse('https://www.kuwo.cn/api/v1/www/music/playUrl')
-        .replace(
-          queryParameters: {'mid': id, 'type': 'music', 'httpsStatus': '1'},
-        );
+    // 转换接口 response=url 回纯文本 https 直链（2026-12-16
+    // 真网实测 Range 206、无 Referer 可播）；response=res 回
+    // 的是 mp3 字节流本身，按文本解析恒为空——此前写 res，
+    // 酷我点歌恒「取不到播放地址」报播放出错。网页 playUrl
+    // 接口无 csrf 恒回 illegal，只作兜底。
     var url = '';
     try {
-      url = parseKuwoPlayUrl(await _fetcher(uri, _headers));
-    } catch (_) {
-      url = '';
-    }
-    if (url.isEmpty) {
-      // 老转换接口兜底：回纯文本直链。
-      final fallback = Uri.parse('http://antiserver.kuwo.cn/anti.s').replace(
+      final convert = Uri.parse('http://antiserver.kuwo.cn/anti.s').replace(
         queryParameters: {
           'format': 'mp3',
           'rid': 'MUSIC_$id',
           'type': 'convert_url',
-          'response': 'res',
+          'response': 'url',
         },
       );
-      url = parseKuwoPlayUrl(await _fetcher(fallback, _headers));
+      url = parseKuwoPlayUrl(await _fetcher(convert, _headers));
+    } catch (_) {
+      url = '';
+    }
+    if (url.isEmpty) {
+      final uri = Uri.parse('https://www.kuwo.cn/api/v1/www/music/playUrl')
+          .replace(
+            queryParameters: {'mid': id, 'type': 'music', 'httpsStatus': '1'},
+          );
+      url = parseKuwoPlayUrl(await _fetcher(uri, _headers));
     }
     if (url.isEmpty) throw StateError('这首歌取不到播放地址');
     return DramaPlaySource(url: url, headers: _headers);

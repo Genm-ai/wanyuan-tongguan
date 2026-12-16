@@ -553,8 +553,14 @@ class _MusicPageState extends State<MusicPage> {
             );
             final client = await _clientFor(item.siteId);
             if (client == null) throw StateError('该音乐源当前不可用');
-            final source = await client.playSource(
-              DramaSiteEpisode(videoId: item.itemId, title: item.title),
+            // 与内置听书同路过头信息代理：直链带 Referer/UA
+            // 时原生播放器不带头直取会 403 播放出错，此前音乐
+            // 把 source.headers 整表丢掉。
+            final source = await engineAudioSourceOf(
+              client,
+              item.siteId,
+              item.itemId,
+              Chapter(itemId: item.itemId, title: item.title, volumeName: '音乐'),
             );
             return AudioSource(
               itemId: itemId,
