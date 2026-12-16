@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'drama_playback.dart';
 import 'drama_site_content.dart';
 import 'drama_sites.dart';
+import 'lx_music_source.dart';
 import 'source_registry.dart';
 
 /// 内置音乐源（2026-12-16 用户令「内置打补丁」：音乐页只有
@@ -16,7 +17,9 @@ import 'source_registry.dart';
 /// 接口：酷我搜索接口 + 网页播放地址接口、网易云搜索接口
 /// + 官方外链播放地址。分类用热词目录（热歌/新歌/经典/
 /// 抖音热歌/粤语/英文），目录与搜索同走搜索接口翻页。
-/// 取不到播放地址时如实抛错，不编造链接。
+/// 取不到播放地址时如实抛错，不编造链接。另有洛雪音源
+/// （用户 2026-12-16 发脚本地址令接入）：搜索/目录同走
+/// 酷我+网易云，播放经洛雪脚本取链，见 lx_music_source.dart。
 const String builtinMusicKuwoId = 'builtin_music_kuwo';
 const String builtinMusicNeteaseId = 'builtin_music_netease';
 
@@ -35,10 +38,13 @@ const List<SourceEntry> builtinMusicEntries = [
     detail: '内置音乐源',
     extra: {'contentType': 'music', 'builtin': true},
   ),
+  lxMusicEntry,
 ];
 
 bool isBuiltinMusicSite(String siteId) =>
-    siteId == builtinMusicKuwoId || siteId == builtinMusicNeteaseId;
+    siteId == builtinMusicKuwoId ||
+    siteId == builtinMusicNeteaseId ||
+    isLxMusicSite(siteId);
 
 typedef BuiltinMusicFetcher =
     Future<String> Function(Uri uri, Map<String, String> headers);
@@ -48,6 +54,7 @@ DramaSiteContentClient? builtinMusicClientFor(
   BuiltinMusicFetcher? fetcher,
 }) {
   if (!isBuiltinMusicSite(siteId)) return null;
+  if (isLxMusicSite(siteId)) return LxMusicClient(fetcher: fetcher);
   return BuiltinMusicClient(siteId, fetcher: fetcher);
 }
 

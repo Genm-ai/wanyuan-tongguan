@@ -4,11 +4,11 @@ import 'package:fqapp/services/drama_site_content.dart';
 import 'package:fqapp/services/source_registry.dart';
 
 void main() {
-  test('内置音乐源恒两家且类型为音乐', () {
-    expect(builtinMusicEntries.length, 2);
+  test('内置音乐源恒三家且类型为音乐', () {
+    expect(builtinMusicEntries.length, 3);
     expect(
       builtinMusicEntries.map((e) => e.name),
-      containsAll(['酷我音乐', '网易云音乐']),
+      containsAll(['酷我音乐', '网易云音乐', '洛雪音源']),
     );
     for (final entry in builtinMusicEntries) {
       expect(entry.contentType, ContentType.music);
