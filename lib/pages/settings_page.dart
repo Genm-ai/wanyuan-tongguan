@@ -42,7 +42,6 @@ import 'cached_books_page.dart';
 import 'cached_dramas_page.dart';
 import 'content_filter_page.dart';
 import 'hongguo_device_page.dart';
-import '../auth/tg_group_auth_page.dart';
 import 'hongguo_login_page.dart';
 import 'hongguo_route_status_page.dart';
 import 'library_backup_page.dart';
@@ -196,15 +195,10 @@ class SettingsPage extends StatelessWidget {
               MaterialPageRoute(builder: (_) => const HongguoLoginPage()),
             ),
           ),
-          SettingsItem(
-            icon: LucideIcons.shield_check,
-            title: 'TG 鉴权',
-            subtitle: '绑定 TG 号，在鸿蒙群内解锁内置源',
-            onTap: (context, _) => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const TgGroupAuthPage()),
-            ),
-          ),
+          // TG 鉴权入口已删（2026-12-16 用户令 app 内那个 tg 鉴权
+          // 删掉不要显示出来）：鉴权走机器人分发个人包注入免输入，
+          // 设置里不再显示 TG 鉴权。后台鉴权门与未验证全屏页保留，
+          // 只摘显示入口，不动鉴权机制。
           SettingsItem(
             icon: LucideIcons.smartphone,
             title: '红果设备身份',

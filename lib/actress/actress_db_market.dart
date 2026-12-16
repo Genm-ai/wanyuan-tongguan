@@ -369,7 +369,8 @@ class ActressDbMarketImport {
         authAllowedForTest ??
         await TgGroupAuth.instance.guardRuntime('actress_db_online');
     if (!allowed) {
-      throw StateError('未通过 TG 鉴权，不能在线导入/更新数据库，请先完成鉴权绑定');
+      // 2026-12-16 用户令 app 内 tg 鉴权不要显示：报错文案不带 TG。
+      throw StateError('未通过鉴权，不能在线导入/更新数据库');
     }
   }
 

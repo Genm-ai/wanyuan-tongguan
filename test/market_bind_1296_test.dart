@@ -112,7 +112,7 @@ void main() {
         isA<StateError>().having(
           (e) => e.message,
           'message',
-          contains('未通过 TG 鉴权'),
+          contains('未通过鉴权'),
         ),
       ),
     );

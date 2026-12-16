@@ -10,6 +10,9 @@ import 'package:fqapp/services/app_theme.dart';
 /// 只有「红果账号」一项。本测试钉死这一状态，防止后续同步/搬运把 TG
 /// 登入入口、登入页或登入态带回设置面。实查账见工地 REPORT.md
 /// （xiuxian_tg_login_remove_20261130）。
+/// 2026-12-16 用户令 app 内那个 tg 鉴权删掉不要显示出来：设置账号分类
+/// 的「TG 鉴权」入口同摘（鉴权走机器人个人包注入免输入，后台鉴权门
+/// 保留），本守卫一并钉死 TG 鉴权不回设置面。
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -27,6 +30,11 @@ void main() {
   });
 
   Future<void> pumpSettings(WidgetTester tester) async {
+    // 设置首页是双列网格分类卡：给足高度让全部分类一次可见，
+    // 不靠滚动找「账号」（旧 ListView 拖法在网格版恒找不到）。
+    tester.view.physicalSize = const Size(800, 2600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
     await tester.pumpWidget(
       MaterialApp(
         theme: AppTheme.createTheme(Brightness.light),
@@ -42,7 +50,10 @@ void main() {
         lower.contains('telegram') ||
         lower.contains('tg 登录') ||
         lower.contains('tg登入') ||
-        lower.contains('tg 登入');
+        lower.contains('tg 登入') ||
+        lower.contains('tg 鉴权') ||
+        lower.contains('tg鉴权') ||
+        lower.contains('绑定 tg');
   }
 
   List<String> visibleTexts(WidgetTester tester) {
@@ -52,31 +63,24 @@ void main() {
         .toList();
   }
 
-  testWidgets('设置首页全部分类无电报/TG 登入字样', (tester) async {
+  testWidgets('设置首页全部分类无电报/TG 登入与 TG 鉴权字样', (tester) async {
     await pumpSettings(tester);
 
-    // 首页是可滚动分类列表：逐段下滚收集全部可见文案再断言。
-    final seen = <String>{};
-    for (var i = 0; i < 12; i++) {
-      seen.addAll(visibleTexts(tester));
-      await tester.drag(find.byType(ListView).first, const Offset(0, -300));
-      await tester.pumpAndSettle();
-    }
-    seen.addAll(visibleTexts(tester));
+    final seen = visibleTexts(tester).toSet();
 
     expect(seen.any((t) => t == '账号'), isTrue, reason: '账号分类应在设置首页');
     final offenders = seen.where(isTgLoginText).toList();
     expect(offenders, isEmpty, reason: '设置首页出现电报/TG 登入字样: $offenders');
   });
 
-  testWidgets('账号分类只有红果账号一项，无电报/TG 登入入口', (tester) async {
+  testWidgets('账号分类无电报/TG 登入与 TG 鉴权入口', (tester) async {
     await pumpSettings(tester);
 
-    await tester.scrollUntilVisible(find.text('账号'), 200);
     await tester.tap(find.text('账号'));
     await tester.pumpAndSettle();
 
     expect(find.text('红果账号'), findsOneWidget);
+    expect(find.text('TG 鉴权'), findsNothing);
     final texts = visibleTexts(tester);
     final offenders = texts.where(isTgLoginText).toList();
     expect(offenders, isEmpty, reason: '账号分类出现电报/TG 登入字样: $offenders');
