@@ -103,6 +103,7 @@ const GROUP_ID_CACHE_MS = 10 * 60 * 1000;
 const groupIdCache = new WeakMap();
 const memberCache = new WeakMap();
 const releaseMemCache = new WeakMap();
+const releaseListMemCache = new WeakMap();
 const notifiedMemCache = new WeakMap();
 const INITDATA_MAX_AGE_SECONDS = 24 * 3600;
 // 面板直达 Vercel（2026-12-13 用户报面板 1027）：CF 额度满时
@@ -388,6 +389,8 @@ async function issuePackageTokens(env, tgId, release, now, fetchImpl) {
   const ver = release?.tag ?? null;
   const apkUrl = release?.apk?.url ?? null;
   const apkName = release?.apk?.name ?? 'hongmeng.apk';
+  const device = release?.device ?? 'phone';
+  const arch = release?.arch ?? 'arm64-v8a';
   if (env.SIGN_PROXY_URL && env.INTERNAL_SECRET) {
     const res = await fetchImpl(env.SIGN_PROXY_URL, {
       method: 'POST',
@@ -398,7 +401,7 @@ async function issuePackageTokens(env, tgId, release, now, fetchImpl) {
       },
       body: JSON.stringify({
         kind: 'pkg_sign', tg_id: tgId, ver, apk_url: apkUrl,
-        apk_name: apkName,
+        apk_name: apkName, device, arch,
       }),
     });
     const data = await res.json().catch(() => null);
@@ -410,10 +413,10 @@ async function issuePackageTokens(env, tgId, release, now, fetchImpl) {
   const nonce = randomNonce();
   const exp = now() + PACKAGE_TOKEN_TTL_SECONDS;
   const packageToken = await signCredential(env, {
-    kind: 'pkg', tg_id: tgId, nonce, ver, exp,
+    kind: 'pkg', tg_id: tgId, nonce, ver, device, arch, exp,
   });
   const dlToken = await signCredential(env, {
-    kind: 'dl', tg_id: tgId, nonce, ver, apk_url: apkUrl,
+    kind: 'dl', tg_id: tgId, nonce, ver, device, arch, apk_url: apkUrl,
     apk_name: apkName, package_token: packageToken, pkg_exp: exp,
     exp: now() + DL_TOKEN_TTL_SECONDS,
   });
@@ -1862,6 +1865,124 @@ export async function latestRelease(env, fetchImpl, now) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 下载选择（2026-12-16 用户令照截图视频可选择）：机器人私聊依次
+// 选版本 → 选手机/电视 → 选架构 → 下载须知同意 → 生成注入个人
+// 包。版本与安装包全从 GitHub Release 列表真读（资产名判设备/
+// 架构），没包的组合明示暂无、绝不拿别的包冒充（不能漏）。
+// 选择状态存 KV dl:sel:<tg_id>，30 分钟过期重选。
+// ---------------------------------------------------------------------------
+const DL_SEL_TTL_SECONDS = 30 * 60;
+const DL_DEVICES = [
+  { id: 'phone', label: '手机版' },
+  { id: 'tv', label: '电视版' },
+];
+const DL_ARCHES = ['arm64-v8a', 'armeabi-v7a', 'x86_64'];
+const dlDeviceLabel = (id) =>
+  DL_DEVICES.find((d) => d.id === id)?.label ?? '手机版';
+
+/// 资产名判设备/架构：名带 tv/leanback 是电视版，其余手机版；
+/// 架构认 arm64-v8a/armeabi-v7a/x86_64/universal，名里没写架构
+/// 的按现行唯一构建 arm64-v8a（只出 v8a 单架构）。
+function classifyApkAsset(name) {
+  const n = String(name ?? '').toLowerCase();
+  const device = /(^|[-_.])tv([-_.]|$)|television|leanback/.test(n)
+    ? 'tv' : 'phone';
+  let arch = 'arm64-v8a';
+  if (/armeabi|arm[-_]?v7/.test(n)) arch = 'armeabi-v7a';
+  else if (/x86[-_]64/.test(n)) arch = 'x86_64';
+  else if (/universal|[-_.]all[-_.]/.test(n)) arch = 'universal';
+  return { device, arch };
+}
+
+function parseReleaseItem(rel, repo) {
+  const assets = Array.isArray(rel.assets) ? rel.assets : [];
+  const apks = assets
+    .filter((a) => /\.apk$/i.test(a.name ?? ''))
+    .map((a) => ({
+      name: a.name,
+      url: a.browser_download_url,
+      size: a.size ?? null,
+      ...classifyApkAsset(a.name),
+    }));
+  return {
+    repo,
+    tag: rel.tag_name ?? null,
+    name: rel.name ?? null,
+    published_at: rel.published_at ?? null,
+    page_url: rel.html_url ??
+      `https://github.com/${repo}/releases/latest`,
+    notes: releaseNotesExcerpt(rel.body, rel.tag_name),
+    apks,
+    apk: apks[0] ?? null,
+  };
+}
+
+/// 可选版本列表（最近 8 个带 APK 的 Release，内存缓存防限流）；
+/// 列表拉不到退回最新版一条，选择照走不假装有旧版。
+async function releaseList(env, fetchImpl, now) {
+  const mem = releaseListMemCache.get(env.TG_AUTH);
+  if (mem && now() - mem.at < RELEASE_CACHE_SECONDS) return mem.data;
+  const repo = env.RELEASE_REPO || DEFAULT_RELEASE_REPO;
+  try {
+    const res = await fetchImpl(
+      `https://api.github.com/repos/${repo}/releases?per_page=10`,
+      {
+        headers: {
+          'user-agent': 'hongmeng-tg-auth-worker',
+          accept: 'application/vnd.github+json',
+        },
+      },
+    );
+    if (res.status === 200) {
+      const arr = await res.json();
+      if (Array.isArray(arr)) {
+        const list = arr.filter((r) => !r.draft)
+          .map((r) => parseReleaseItem(r, repo))
+          .filter((r) => r.tag && r.apks.length)
+          .slice(0, 8);
+        if (list.length) {
+          releaseListMemCache.set(env.TG_AUTH, { at: now(), data: list });
+          return list;
+        }
+      }
+    }
+  } catch (_) { /* 落到最新版兜底 */ }
+  const latest = await latestRelease(env, fetchImpl, now);
+  if (!latest?.tag || !latest.apk?.url) return [];
+  return [{
+    ...latest,
+    apks: [{ ...latest.apk, ...classifyApkAsset(latest.apk.name) }],
+  }];
+}
+
+async function getDownloadSel(env, tgId, now) {
+  const raw = await safeGet(env, `dl:sel:${tgId}`);
+  if (!raw) return null;
+  try {
+    const sel = JSON.parse(raw);
+    return sel && sel.exp > now() ? sel : null;
+  } catch (_) { return null; }
+}
+
+async function putDownloadSel(env, tgId, now, patch) {
+  const sel = {
+    ...(await getDownloadSel(env, tgId, now) ?? {}),
+    ...patch,
+    exp: now() + DL_SEL_TTL_SECONDS,
+  };
+  await safePut(env, `dl:sel:${tgId}`, JSON.stringify(sel),
+    { expirationTtl: DL_SEL_TTL_SECONDS });
+  return sel;
+}
+
+/// 选的组合对应的真资产；universal 包通吃架构，其余须全对上。
+function findSelAsset(release, sel) {
+  if (!release || !sel?.device || !sel?.arch) return null;
+  return release.apks.find((a) => a.device === sel.device &&
+    (a.arch === sel.arch || a.arch === 'universal')) ?? null;
+}
+
 // 站点大厅口径：env.SITES_JSON 可覆盖（[{name,desc,url?}]），
 // 未配时给壳内分区清单（不编造站址），接口状态/线路测速面板实测。
 function siteHall(env) {
@@ -2617,19 +2738,90 @@ async function directRegReply(env, fetchImpl, now, tgId,
   };
 }
 
-/// 个人版下载须知（机器人私发）：私聊点「软件下载」与面板点
-/// 「下载个人版」同一条路——面板只触发，须知/同意/生成/私发
-/// 全在机器人私聊里走，面板不弹下载框、不直接下包（用户
-/// 2026-12-16 截图令：面板弹 TG 下载文件框这样不行，照参考
-/// 视频机器人回复带须知/生成步骤/更新要点并私发个人包）。
-async function sendDownloadNotice(env, fetchImpl, now, tgId) {
+/// 下载选择第一步：选版本。私聊点「软件下载」与面板点
+/// 「下载个人版」同一条路——面板只触发，选择/须知/同意/生成/
+/// 私发全在机器人私聊里走，面板不弹下载框（用户 2026-12-16
+/// 截图令照视频可选择：选版本、选手机/电视、选架构）。
+async function startDownloadSelection(env, fetchImpl, now, tgId) {
   const rel = await latestRelease(env, fetchImpl, now);
   await maybeNotifyRelease(env, fetchImpl, now, rel);
+  const list = await releaseList(env, fetchImpl, now);
+  if (!list.length) {
+    const sent = await tgApi(env, 'sendMessage', {
+      chat_id: tgId,
+      text: '暂时拿不到可下载的版本，稍后再点「软件下载」重试。',
+    }, fetchImpl);
+    return { rel, sent };
+  }
+  const rows = list.map((r, i) => [{
+    text: `${i === 0 ? '最新版 ' : ''}${r.tag}` +
+      (r.published_at ? `（${String(r.published_at).slice(0, 10)}）` : ''),
+    callback_data: `dl_ver:${r.tag}`,
+  }]);
+  const sent = await tgApi(env, 'sendMessage', {
+    chat_id: tgId,
+    text: '选择要下载的版本：\n' +
+      '选完再选手机/电视和架构，机器人把你的鉴权注入安装包私发给你，' +
+      '一人一包、安装打开自动绑定免输入。',
+    reply_markup: { inline_keyboard: rows },
+  }, fetchImpl);
+  return { rel: list[0], sent };
+}
+
+/// 选择第二步：选手机/电视（该版没包的明示暂无）。
+async function sendDeviceSelection(env, fetchImpl, now, tgId, sel) {
+  const list = await releaseList(env, fetchImpl, now);
+  const release = list.find((r) => r.tag === sel?.tag);
+  if (!release) {
+    await botReply(env, fetchImpl, tgId,
+      '这个版本已经下架或选择过期了，重新选版本。');
+    return startDownloadSelection(env, fetchImpl, now, tgId);
+  }
+  const rows = DL_DEVICES.map((d) => [{
+    text: `${d.label}${release.apks.some((a) => a.device === d.id)
+      ? '' : '（暂无）'}`,
+    callback_data: `dl_dev:${d.id}`,
+  }]);
+  rows.push([{ text: '↩ 重新选版本', callback_data: 'dl_back_ver' }]);
+  await tgApi(env, 'sendMessage', {
+    chat_id: tgId,
+    text: `已选版本 ${release.tag}\n选择设备类型：`,
+    reply_markup: { inline_keyboard: rows },
+  }, fetchImpl);
+  return { rel: release };
+}
+
+/// 选择第三步：选架构（该设备没包的架构明示暂无）。
+async function sendArchSelection(env, fetchImpl, now, tgId, sel) {
+  const list = await releaseList(env, fetchImpl, now);
+  const release = list.find((r) => r.tag === sel?.tag);
+  if (!release) return startDownloadSelection(env, fetchImpl, now, tgId);
+  const rows = DL_ARCHES.map((arch) => [{
+    text: `${arch}${findSelAsset(release, { ...sel, arch })
+      ? '' : '（暂无）'}`,
+    callback_data: `dl_arch:${arch}`,
+  }]);
+  rows.push([
+    { text: '↩ 重选设备', callback_data: 'dl_back_dev' },
+    { text: '↩ 重新选版本', callback_data: 'dl_back_ver' },
+  ]);
+  await tgApi(env, 'sendMessage', {
+    chat_id: tgId,
+    text: `已选 ${release.tag} · ${dlDeviceLabel(sel.device)}\n选择架构：`,
+    reply_markup: { inline_keyboard: rows },
+  }, fetchImpl);
+  return { rel: release };
+}
+
+
+/// 个人版下载须知（机器人私发）：选完版本/设备/架构且组合有真
+/// 包才发须知，同意后生成注入个人包。
+async function sendDownloadNotice(env, fetchImpl, now, tgId, sel, release) {
   const bound = await boundRecord(env, tgId);
   const sent = await tgApi(env, 'sendMessage', {
     chat_id: tgId,
     text: '下载须知\n' +
-      `鸿蒙视界 ${rel.tag ?? '最新版'} · 手机版 · arm64-v8a\n` +
+      `鸿蒙视界 ${release.tag} · ${dlDeviceLabel(sel.device)} · ${sel.arch}\n` +
       '个人版本采用云端授权注入：生成时把你本人的鉴权写入安装包，' +
       '一人一包、鉴权 ID 各不相同，安装打开自动绑定，免输入注册 ID。' +
       '该机制仅为了防止被大量分发。\n\n' +
@@ -2647,11 +2839,13 @@ async function sendDownloadNotice(env, fetchImpl, now, tgId) {
     reply_markup: { inline_keyboard: [[
       { text: '同意，下载个人版', callback_data: 'dl_agree' },
       { text: '拒绝', callback_data: 'dl_refuse' },
+    ], [
+      { text: '↩ 重新选择', callback_data: 'dl_back_ver' },
     ], ...(bound ? [[
       { text: '换设备重新绑定', callback_data: 'reg_confirm' },
     ]] : [])] },
   }, fetchImpl);
-  return { rel, sent };
+  return { rel: release, sent };
 }
 
 /// 139 及以前旧壳读不了包内个人标识（壳侧读标识随下一整包），
@@ -2777,32 +2971,98 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
     }
     return true;
   }
-  if (action === 'download') {
-    // 个人版分发：须知私发本人，同意后机器人私发注入个人包。
-    await sendDownloadNotice(env, fetchImpl, now, tgId);
+  if (action === 'download' || action === 'dl_back_ver') {
+    // 个人版分发：先选版本/设备/架构，须知同意后私发注入个人包。
+    await startDownloadSelection(env, fetchImpl, now, tgId);
     if (fromGroup) {
       await tgApi(env, 'sendMessage', {
         chat_id: originChat,
-        text: `个人版下载须知已私发给你，打开与 @${botUsernameOf(env)} 的私聊确认下载。`,
+        text: `个人版下载选择已私发给你，打开与 @${botUsernameOf(env)} 的私聊选版本下载。`,
       }, fetchImpl);
     }
     return true;
   }
+  if (action.startsWith('dl_ver:')) {
+    const sel = await putDownloadSel(env, tgId, now,
+      { tag: action.slice(7), device: null, arch: null });
+    await sendDeviceSelection(env, fetchImpl, now, tgId, sel);
+    return true;
+  }
+  if (action === 'dl_back_dev') {
+    const sel = await getDownloadSel(env, tgId, now);
+    if (!sel?.tag) await startDownloadSelection(env, fetchImpl, now, tgId);
+    else await sendDeviceSelection(env, fetchImpl, now, tgId, sel);
+    return true;
+  }
+  if (action.startsWith('dl_dev:')) {
+    const device = action.slice(7);
+    if (!DL_DEVICES.some((d) => d.id === device)) return true;
+    const cur = await getDownloadSel(env, tgId, now);
+    if (!cur?.tag) {
+      await startDownloadSelection(env, fetchImpl, now, tgId);
+      return true;
+    }
+    const sel = await putDownloadSel(env, tgId, now,
+      { device, arch: null });
+    await sendArchSelection(env, fetchImpl, now, tgId, sel);
+    return true;
+  }
+  if (action.startsWith('dl_arch:')) {
+    const arch = action.slice(8);
+    if (!DL_ARCHES.includes(arch)) return true;
+    const cur = await getDownloadSel(env, tgId, now);
+    if (!cur?.tag || !cur?.device) {
+      await startDownloadSelection(env, fetchImpl, now, tgId);
+      return true;
+    }
+    const sel = await putDownloadSel(env, tgId, now, { arch });
+    const list = await releaseList(env, fetchImpl, now);
+    const release = list.find((r) => r.tag === sel.tag);
+    if (!release || !findSelAsset(release, sel)) {
+      // 不能漏：没这个组合的包就明示暂无，不发别的包冒充。
+      await tgApi(env, 'sendMessage', {
+        chat_id: chatId,
+        text: `${sel.tag} · ${dlDeviceLabel(sel.device)} · ${arch} ` +
+          '暂时没有这个组合的安装包，没生成个人版。换个设备/架构或版本再选。',
+        reply_markup: { inline_keyboard: [[
+          { text: '↩ 重选架构', callback_data: `dl_dev:${sel.device}` },
+          { text: '↩ 重新选版本', callback_data: 'dl_back_ver' },
+        ]] },
+      }, fetchImpl);
+      return true;
+    }
+    await sendDownloadNotice(env, fetchImpl, now, tgId, sel, release);
+    return true;
+  }
   if (action === 'dl_refuse') {
+    await safeDelete(env, `dl:sel:${tgId}`);
     await botReply(env, fetchImpl, chatId,
       '已取消下载。需要时点底部「📦 软件下载」重新开始。');
     return true;
   }
   if (action === 'dl_agree') {
-    const rel = await latestRelease(env, fetchImpl, now);
-    if (!rel.apk?.url) {
-      // 不能漏：拿不到基础包就不发包，绝不退普通包/发布页。
+    const sel = await getDownloadSel(env, tgId, now);
+    if (!sel?.tag || !sel?.device || !sel?.arch) {
       await botReply(env, fetchImpl, chatId,
-        '暂时拿不到最新版安装包，个人版没生成。稍后再点「软件下载」重试。');
+        '下载选择已过期，重新选版本、设备和架构。');
+      await startDownloadSelection(env, fetchImpl, now, tgId);
       return true;
     }
+    const list = await releaseList(env, fetchImpl, now);
+    const found = list.find((r) => r.tag === sel.tag);
+    const asset = found ? findSelAsset(found, sel) : null;
+    if (!found || !asset?.url) {
+      // 不能漏：选的组合没包就不发包，绝不退普通包/发布页。
+      await botReply(env, fetchImpl, chatId,
+        `${sel.tag} · ${dlDeviceLabel(sel.device)} · ${sel.arch} ` +
+        '暂时拿不到这个组合的安装包，个人版没生成。重新选择再试。');
+      await startDownloadSelection(env, fetchImpl, now, tgId);
+      return true;
+    }
+    const rel = { ...found, apk: asset, device: sel.device,
+      arch: sel.arch };
     await botReply(env, fetchImpl, chatId,
-      `正在准备个人版本\n${rel.tag ?? ''} · 手机版 · arm64-v8a\n` +
+      `正在准备个人版本\n${rel.tag} · ${dlDeviceLabel(sel.device)} · ${sel.arch}\n` +
       '✓ 检查用户队列与在群状态\n✓ 校验基础版本\n' +
       '… 生成个人版本（写入个人标识）');
     let tokens;
@@ -2818,7 +3078,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
     const url = `${origin}/dl/pkg?t=${encodeURIComponent(tokens.dl_token)}`;
     await tgApi(env, 'sendMessage', {
       chat_id: chatId,
-      text: `✅ 个人版本已生成：鸿蒙视界 ${rel.tag ?? ''}（arm64-v8a）\n` +
+      text: `✅ 个人版本已生成：鸿蒙视界 ${rel.tag} · ${dlDeviceLabel(sel.device)} · ${sel.arch}\n` +
         '✓ 检查用户队列\n✓ 校验基础版本\n✓ 生成个人版本\n' +
         '✓ 整理安装文件\n✓ 正式签名（签名不失效）\n' +
         '✓ 写入个人标识（你的鉴权已注入安装包）\n' +
@@ -2831,6 +3091,7 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
         { text: '下载个人版安装包', url },
       ]] },
     }, fetchImpl);
+    await safeDelete(env, `dl:sel:${tgId}`);
     return true;
   }
   if (action === 'menu') {
@@ -3585,6 +3846,7 @@ async function handleRequestInner(request, env, deps = {}) {
       return json(await issuePackageTokens(localEnv, body.tg_id, {
         tag: body.ver ?? null,
         apk: { url: body.apk_url ?? null, name: body.apk_name ?? 'hongmeng.apk' },
+        device: body.device ?? 'phone', arch: body.arch ?? 'arm64-v8a',
       }, now, fetchImpl));
     }
     if (!validDeviceId(body.device_id) || !body.tg_id) {
@@ -3793,7 +4055,7 @@ async function handleRequestInner(request, env, deps = {}) {
     if (url.pathname === '/api/download-personal') {
       // 面板点「下载个人版」只触发机器人私发：initData 验签 +
       // 查在群 → 用打开面板的那个机器人把下载须知私发本人，
-      // 同意后生成步骤/更新要点/注入个人包全在私聊里发。
+      // 选版本/设备/架构、须知同意、生成步骤/更新要点/注入个人包全在私聊里发。
       // 面板不回下载链接、不弹下载框（用户 2026-12-16 截图令）。
       const member = await checkMember(env, user.id, fetchImpl,
         { cachePositive: true });
@@ -3803,7 +4065,7 @@ async function handleRequestInner(request, env, deps = {}) {
         ? { ...env, BOT_TOKEN: userBotToken,
             BOT_USERNAME: env.BOT_USERNAME_2 || 'wodepachon_bot' }
         : env;
-      const { rel, sent } = await sendDownloadNotice(
+      const { rel, sent } = await startDownloadSelection(
         benv, fetchImpl, now, user.id);
       if (!sent?.ok) return json({ ok: false, reason: 'send_failed' });
       return json({ ok: true, sent: true, tag: rel.tag,
@@ -5184,7 +5446,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
       btn.textContent = '下载个人版';
       var t = getTg();
       if (d && d.ok && d.sent) {
-        var msg = '下载须知已由机器人私发给你，请回机器人私聊点「同意，下载个人版」，' +
+        var msg = '下载选择已由机器人私发给你，请回机器人私聊选版本、手机/电视和架构，' +
           '个人包生成后机器人私发下载。';
         if (t && t.showAlert) {
           t.showAlert(msg, function () { if (t.close) t.close(); });

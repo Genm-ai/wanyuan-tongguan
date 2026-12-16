@@ -47,6 +47,27 @@ const hook = (body) => req('/bot', body, { 'x-telegram-bot-api-secret-token': 'h
 function makeFetch({ memberStatus = 'member', sent = [] } = {}) {
   return async (url, init = {}) => {
     if (url.includes('api.github.com')) {
+      if (url.includes('per_page')) {
+        const rel = (tag, assets) => ({
+          tag_name: tag, name: `鸿蒙视界 ${tag.slice(1)}`,
+          published_at: '2026-12-12T00:00:00Z',
+          html_url: `https://github.com/hoyittvggfh45/wanyuan-tongguan/releases/tag/${tag}`,
+          body: '更新要点测试',
+          assets,
+        });
+        return { status: 200, json: async () => [
+          rel('v2026.12.96', [{
+            name: 'hongmeng-2026.12.96-arm64.apk',
+            browser_download_url: 'https://github.com/hoyittvggfh45/wanyuan-tongguan/releases/download/v2026.12.96/app.apk',
+            size: 104857600, digest: 'sha256:abc123',
+          }]),
+          rel('v2026.12.95', [{
+            name: 'hongmeng-2026.12.95-tv-arm64.apk',
+            browser_download_url: 'https://github.com/hoyittvggfh45/wanyuan-tongguan/releases/download/v2026.12.95/app-tv.apk',
+            size: 104857600,
+          }]),
+        ] };
+      }
       return {
         status: 200,
         json: async () => ({
@@ -281,7 +302,7 @@ test('Mini App：/panel 页面路由四页签', async () => {
   // 私发须知（照参考视频）；网页版入口在下载个人版下面单独一行。
   assert.ok(!html.includes('downloadFile'));
   assert.ok(!html.includes('__dlDirectUrl'));
-  assert.ok(html.includes('下载须知已由机器人私发给你'));
+  assert.ok(html.includes('下载选择已由机器人私发给你'));
   assert.ok(html.indexOf('下载个人版') < html.indexOf('网页版'));
   assert.ok(html.includes('openWebPanel'));
   const ping = await (await handleRequest(get('/api/ping'), env,
@@ -387,11 +408,11 @@ test('命令菜单：/mydev /status /download /panel /help', async () => {
 
   assert.match((await cmd('/status')).text, /在鸿蒙群内/);
   const dl = await cmd('/download');
-  assert.match(dl.text, /下载须知/);
-  assert.match(dl.text, /v2026\.12\.96/);
-  assert.match(dl.text, /免输入注册 ID/);
-  assert.ok(dl.reply_markup.inline_keyboard.flat()
-    .some((b) => b.callback_data === 'dl_agree'));
+  assert.match(dl.text, /选择要下载的版本/);
+  assert.match(dl.text, /免输入/);
+  const dlBtns = dl.reply_markup.inline_keyboard.flat();
+  assert.ok(dlBtns.some((b) => b.callback_data === 'dl_ver:v2026.12.96'));
+  assert.ok(dlBtns.some((b) => b.callback_data === 'dl_ver:v2026.12.95'));
   const panel = await cmd('/panel');
   assert.ok(panel.reply_markup.keyboard.flat()
     .some((b) => b.web_app?.url.endsWith('/panel')));
@@ -1717,7 +1738,7 @@ test('双机器人底部按键：签到/注册等按键同路，pending 不吞�
   await handleRequest(priv('📝 注册'), env, deps);
   assert.match(lastText(), /注册 ID：[A-Z2-9]{10}/);
   await handleRequest(priv('📦 软件下载'), env, deps);
-  assert.match(lastText(), /下载须知/);
+  assert.match(lastText(), /选择要下载的版本/);
   await handleRequest(priv('📊 鉴权状态'), env, deps);
   assert.match(lastText(), /鸿蒙群状态：在鸿蒙群内/);
   await handleRequest(priv('🏠 打开面板'), env, deps);
@@ -2084,13 +2105,27 @@ test('个人版全链：机器人同意→下载链接→注入包→首启 clai
   };
   const deps = { fetch: fetchImpl, now: () => 1_700_000_000 };
 
-  // 点同意 → 私发个人版下载按钮。
-  await handleRequest(hook({
+  // 照截图视频三步选择：选版本 → 选手机/电视 → 选架构 → 须知。
+  const cb = async (data) => handleRequest(hook({
     callback_query: {
-      id: 'cb1', data: 'dl_agree',
+      id: `cb-${data}`, data,
       from: { id: 42 }, message: { chat: { id: 42, type: 'private' } },
     },
   }), env, deps);
+  const lastMsg = () => sent.filter((m) => m.payload.text).at(-1).payload;
+  await cb('download');
+  assert.match(lastMsg().text, /选择要下载的版本/);
+  await cb('dl_ver:v2026.12.96');
+  assert.match(lastMsg().text, /选择设备类型/);
+  assert.ok(lastMsg().reply_markup.inline_keyboard.flat()
+    .some((b) => b.text.includes('电视版（暂无）')));
+  await cb('dl_dev:phone');
+  assert.match(lastMsg().text, /选择架构/);
+  await cb('dl_arch:arm64-v8a');
+  assert.match(lastMsg().text, /下载须知/);
+  assert.match(lastMsg().text, /v2026\.12\.96 · 手机版 · arm64-v8a/);
+  // 点同意 → 私发个人版下载按钮。
+  await cb('dl_agree');
   const btn = sent.map((m) => m.payload.reply_markup?.inline_keyboard)
     .filter(Boolean).flat(2).find((b) => b.url?.includes('/dl/pkg?t='));
   assert.ok(btn, '应私发个人版下载链接');
@@ -2133,7 +2168,7 @@ test('个人版全链：机器人同意→下载链接→注入包→首启 clai
   assert.equal(forged.reason, 'invalid_package');
 });
 
-test('面板点下载个人版：只触发机器人私发须知，面板不回下载链接', async () => {
+test('面板点下载个人版：只触发机器人私发选择，面板不回下载链接', async () => {
   const { env } = await makeEnv();
   const sent = [];
   const deps = { fetch: makeFetch({ sent }), now: () => 1_700_000_000 };
@@ -2143,9 +2178,29 @@ test('面板点下载个人版：只触发机器人私发须知，面板不回�
   assert.equal(data.ok, true);
   assert.equal(data.sent, true);
   assert.equal(data.url, undefined);
-  const notice = sent.find((m) => (m.payload.text ?? '').includes('下载须知'));
-  assert.ok(notice, '机器人应私发下载须知');
+  const notice = sent.find((m) =>
+    (m.payload.text ?? '').includes('选择要下载的版本'));
+  assert.ok(notice, '机器人应私发版本选择');
   assert.equal(notice.payload.chat_id, 42);
   assert.ok(notice.payload.reply_markup.inline_keyboard.flat()
-    .some((b) => b.callback_data === 'dl_agree'));
+    .some((b) => b.callback_data === 'dl_ver:v2026.12.96'));
+  // 电视版：新版没电视包明示暂无不生成；旧版有电视包出须知。
+  const cb = async (data) => handleRequest(hook({
+    callback_query: {
+      id: `cb-${data}`, data,
+      from: { id: 42 }, message: { chat: { id: 42, type: 'private' } },
+    },
+  }), env, deps);
+  const lastMsg = () => sent.filter((m) => m.payload.text).at(-1).payload;
+  await cb('dl_ver:v2026.12.96');
+  await cb('dl_dev:tv');
+  await cb('dl_arch:arm64-v8a');
+  assert.match(lastMsg().text, /暂时没有这个组合的安装包/);
+  await cb('dl_ver:v2026.12.95');
+  await cb('dl_dev:tv');
+  await cb('dl_arch:armeabi-v7a');
+  assert.match(lastMsg().text, /暂时没有这个组合的安装包/);
+  await cb('dl_arch:arm64-v8a');
+  assert.match(lastMsg().text, /下载须知/);
+  assert.match(lastMsg().text, /v2026\.12\.95 · 电视版 · arm64-v8a/);
 });
