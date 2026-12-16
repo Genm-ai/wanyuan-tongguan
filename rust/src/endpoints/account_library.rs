@@ -39,6 +39,11 @@ struct CaptureRequest {
     #[serde(default)]
     book_ids: Vec<String>,
     folder_id: Option<String>,
+    /// Bounded count bound for bookshelf/list (PR739): upstream defaults to
+    /// 1000 rows and accepts an undocumented `count` up to 20000; a response
+    /// shorter than the bound proves the shelf was returned in full.
+    #[serde(default)]
+    count: Option<u32>,
 }
 
 fn response(status: u16, payload: Value) -> Response {
@@ -121,6 +126,10 @@ pub async fn handle(ctx: &Ctx, req: &Request) -> Response {
             .is_some_and(|id| numeric_id(id).is_none())
         || (matches!(input.resource, Resource::ProgressBatch) && input.book_ids.is_empty())
         || (matches!(input.resource, Resource::FolderDetail) && input.folder_id.is_none())
+        || input
+            .count
+            .is_some_and(|count| count == 0 || count > 20_000)
+        || (input.count.is_some() && !matches!(input.resource, Resource::ShelfList))
     {
         return failure(400, "书架采集参数超出允许范围");
     }
@@ -175,6 +184,10 @@ pub async fn handle(ctx: &Ctx, req: &Request) -> Response {
         }
         Resource::ShelfList => {
             url.query_pairs_mut().append_pair("server_time", "0");
+            if let Some(count) = input.count {
+                url.query_pairs_mut()
+                    .append_pair("count", &count.to_string());
+            }
         }
         Resource::ProgressList => {
             // Single first page only. Do not claim completeness until each

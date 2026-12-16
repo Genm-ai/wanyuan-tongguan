@@ -208,12 +208,42 @@ class _FanqieHistoryImportPageState extends State<FanqieHistoryImportPage> {
     if (mounted) {
       setState(() {
         _libraryPreview = null;
-        _message =
-            '已合并书架 ${result.shelf} 本、历史 ${result.history} 本；'
-            '保留较新的本机阅读位置。重复导入不会产生重复书籍。';
+        _message = result.shelf > 0
+            ? '已合并书架 ${result.shelf} 本、历史 ${result.history} 本；'
+                  '保留较新的本机阅读位置。重复导入不会产生重复书籍。'
+            : '已合并历史 ${result.history} 本（未新增书架）；'
+                  '保留较新的本机阅读位置。重复导入不会产生重复书籍。';
       });
     }
   });
+
+  String _previewSummary(FanqieImportPreview parsed) {
+    if (_previewSource == '历史文件') {
+      return '历史文件仅包含阅读记录，将全部 ${parsed.records.length} 本导入浏览历史，'
+          '不加入书架；保留较新的本机阅读位置。';
+    }
+    final coverage = parsed.shelfCoverage;
+    if (parsed.shelfCount == 0 && !parsed.shelfWritable) {
+      final reason = coverage?.message ?? '书架接口未能采集成功。';
+      return '$reason本次仅将 ${parsed.records.length} 本导入浏览历史，'
+          '不写入书架；保留较新的本机阅读位置。';
+    }
+    if (coverage == null) {
+      return '未取得可核对的番茄书架数据，本次仅将 ${parsed.records.length} 本导入浏览历史，'
+          '不写入书架；保留较新的本机阅读位置。';
+    }
+    if (parsed.shelfCount == 0) {
+      return '番茄账号书架中暂无小说，本次仅将 ${parsed.records.length} 本导入浏览历史；'
+          '保留较新的本机阅读位置。${coverage.message}';
+    }
+    return '仅将番茄书架中的 ${parsed.shelfCount} 本加入本机书架，'
+        '全部 ${parsed.records.length} 本加入浏览历史，保留较新的本机阅读位置。'
+        '${coverage.message}';
+  }
+
+  String _mergeButtonLabel(FanqieImportPreview parsed) => parsed.shelfCount > 0
+      ? '导入书架 ${parsed.shelfCount} 本、历史 ${parsed.records.length} 本'
+      : '导入 ${parsed.records.length} 本到浏览历史';
 
   @override
   void initState() {
@@ -329,6 +359,11 @@ class _FanqieHistoryImportPageState extends State<FanqieHistoryImportPage> {
                                   message: capture.stopReason,
                                   error: true,
                                 ),
+                              if (capture.shelfCoverage case final coverage?)
+                                DataTransferNotice(
+                                  message: coverage.message,
+                                  error: coverage.incomplete,
+                                ),
                               Text(
                                 '已保存 ${capture.parts.length} 个分卷，失败 ${capture.failed} 个响应。响应数量不是书籍数量。',
                                 style: TextStyle(
@@ -427,7 +462,7 @@ class _FanqieHistoryImportPageState extends State<FanqieHistoryImportPage> {
                                 ),
                                 const SizedBox(height: 12),
                                 Text(
-                                  '同时加入书架和历史，保留较新的本机阅读位置。',
+                                  _previewSummary(parsed),
                                   style: TextStyle(
                                     color: Colors.white,
                                     fontSize: 13,
@@ -445,7 +480,7 @@ class _FanqieHistoryImportPageState extends State<FanqieHistoryImportPage> {
                               ],
                             ),
                           ),
-                          for (final record in parsed.records.take(6))
+                          for (final record in parsed.previewRecords.take(6))
                             ListTile(
                               contentPadding: const EdgeInsets.symmetric(
                                 horizontal: 16,
@@ -538,7 +573,7 @@ class _FanqieHistoryImportPageState extends State<FanqieHistoryImportPage> {
                         DataTransferAction(
                           label: parsed == null
                               ? '解析并预览已保存的数据'
-                              : '导入 ${parsed.records.length} 本到书架和历史',
+                              : _mergeButtonLabel(parsed),
                           onPressed:
                               enabled &&
                                   (parsed == null || parsed.records.isNotEmpty)
