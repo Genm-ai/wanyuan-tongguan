@@ -1299,12 +1299,14 @@ class _RootShellState extends State<RootShell>
       final navRadius = navFloating
           ? BorderRadius.circular(28)
           : BorderRadius.vertical(top: Radius.circular(navTokens.navRadius));
-      // 测试版弧形导航（2026-12-15 用户令）：底栏只留
-      // 首页|短剧流(中间播放圆钮)|我的，长按中间圆钮弹出
-      // 半圆弧形导航转动选其余页签。测试版整树与鉴权版
-      // 同版覆盖，只差导航；鉴权版仍分组底栏不变。
-      // 分组底栏：首页|多媒体|短剧(中间全屏流)|阅读|我的。
-      final Widget navBar = kHmysTest
+      // 导航样式双版可切换（2026-12-16 用户令：鉴权版也要
+      // 支持切换）：弧形导航底栏只留首页|短剧流(中间播放
+      // 圆钮)|我的，长按中间圆钮弹出半圆弧转动选其余页签；
+      // 分组底栏首页|多媒体|短剧(中间全屏流)|阅读|我的。
+      // 默认鉴权版分组、测试版弧形，用户在底部导航管理或
+      // 插件市场内核区切了就按用户选的走，当场生效。
+      final Widget navBar =
+          kHmysUi && _bottomNavPrefs.style == BottomNavStyle.arc
           ? ArcBottomNavBar(
               selectedId: _pageTabIds[_index],
               selectedColor: eink ? Colors.black : HomePalette.accent,

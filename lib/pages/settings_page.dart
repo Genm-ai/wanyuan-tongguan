@@ -95,7 +95,7 @@ class SettingsPage extends StatelessWidget {
             SettingsItem(
               icon: LucideIcons.layout_grid,
               title: '底部导航管理',
-              subtitle: '排序、隐藏与恢复底栏页签',
+              subtitle: '切换分组/弧形导航，排序、隐藏与恢复底栏页签',
               onTap: (context, _) => Navigator.push(
                 context,
                 MaterialPageRoute(builder: (_) => const BottomNavManagePage()),

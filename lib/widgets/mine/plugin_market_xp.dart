@@ -5,10 +5,13 @@ import 'package:flutter/material.dart';
 
 import 'package:flutter/foundation.dart';
 
+import '../../services/app_variant.dart';
+import '../../services/bottom_nav_prefs.dart';
 import '../../services/core_library_binary.dart';
 import '../../services/core_library_manager.dart';
 import '../../services/core_market.dart';
 import '../../services/fxp/plugin_market_store.dart';
+import '../bottom_nav_style_selector.dart';
 import '../series_detail/moyi_detail_theme.dart';
 import '../xp/xp_window_kit.dart';
 
@@ -148,6 +151,7 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
     super.initState();
     unawaited(_load());
     unawaited(_core.refreshState());
+    unawaited(BottomNavPrefs.instance.load());
     // 后台装完时人已经离开这一页：结果留到下次进来再弹，不吞掉。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final pending = _pendingBulkSummary;
@@ -659,6 +663,61 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
               ],
             ),
           ),
+          // 导航样式切换（2026-12-16 用户令鉴权版也要支持
+          // 切换）：导航核心随包内置、不用等市场更新，双版
+          // 都能在这里切分组/弧形，当场生效不用重启。
+          if (kHmysUi) ...[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.fromLTRB(10, 9, 10, 10),
+              decoration: BoxDecoration(
+                color: moyiDarkCardFill,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: moyiDarkCardBorder),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.navigation_outlined,
+                        size: 17,
+                        color: moyiMutedNow,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '导航样式',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: moyiInkNow,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '内置导航核心，双版可切换，当场生效不用重启',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                color: muted,
+                                height: 1.2,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  const BottomNavStyleSelector(compact: true),
+                ],
+              ),
+            ),
+          ],
           if (_coreBusyVersion.isNotEmpty) ...[
             const SizedBox(height: 8),
             Row(

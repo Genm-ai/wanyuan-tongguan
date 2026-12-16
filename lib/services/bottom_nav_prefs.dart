@@ -50,6 +50,39 @@ const Set<String> kBottomNavDefaultHidden =
 
 const String kBottomNavOrderKey = 'bottom_nav_order_v1';
 const String kBottomNavHiddenKey = 'bottom_nav_hidden_v1';
+const String kBottomNavStyleKey = 'bottom_nav_style_v1';
+
+/// 底部导航样式（2026-12-16 用户令：鉴权版也要支持切换）。
+/// 双版共用同一套切换：鉴权版默认分组导航、测试版默认弧形
+/// 导航，用户切了就按用户选的走，落盘后重启还在，切换当场
+/// 生效不用重启。空壳版不走这两种样式（仍可编辑底栏）。
+enum BottomNavStyle {
+  grouped('grouped', '分组导航', '首页｜多媒体｜短剧流｜阅读｜我的'),
+  arc('arc', '弧形导航', '首页｜短剧流｜我的，长按中间圆钮滑动选页签');
+
+  const BottomNavStyle(this.storageValue, this.label, this.description);
+
+  final String storageValue;
+  final String label;
+  final String description;
+}
+
+/// 本版默认导航样式：测试版弧形、鉴权版分组。
+const BottomNavStyle kBottomNavDefaultStyle = kHmysTest
+    ? BottomNavStyle.arc
+    : BottomNavStyle.grouped;
+
+/// 存量样式值规整：认不出的值回落本版默认，不让坏存量把
+/// 底栏切没。
+BottomNavStyle resolveBottomNavStyle(
+  String? stored, {
+  BottomNavStyle fallback = kBottomNavDefaultStyle,
+}) {
+  for (final style in BottomNavStyle.values) {
+    if (style.storageValue == stored) return style;
+  }
+  return fallback;
+}
 
 /// 底栏状态：[order] 是全量顺序（恒含全部已知 id），[hidden] 是
 /// 被隐藏的 id 集合。可见页签 = order 中不在 hidden 里的子序列。
@@ -152,9 +185,13 @@ class BottomNavPrefs extends ChangeNotifier {
   static final BottomNavPrefs instance = BottomNavPrefs();
 
   BottomNavState _state = BottomNavState.defaults;
+  BottomNavStyle _style = kBottomNavDefaultStyle;
   bool _loaded = false;
 
   BottomNavState get state => _state;
+
+  /// 当前导航样式（分组/弧形），双版可切换。
+  BottomNavStyle get style => _style;
   bool get loaded => _loaded;
 
   List<String> get visibleIds => visibleBottomNavIds(_state);
@@ -167,6 +204,7 @@ class BottomNavPrefs extends ChangeNotifier {
       prefs.getStringList(kBottomNavOrderKey),
       prefs.getStringList(kBottomNavHiddenKey),
     );
+    _style = resolveBottomNavStyle(prefs.getString(kBottomNavStyleKey));
     _loaded = true;
     notifyListeners();
     return _state;
@@ -180,6 +218,16 @@ class BottomNavPrefs extends ChangeNotifier {
       for (final id in _state.order)
         if (_state.hidden.contains(id)) id,
     ]);
+  }
+
+  /// 切换导航样式：先落盘再通知，壳层监听到当场换底栏，
+  /// 不用重启。切到当前样式是空操作。
+  Future<void> setStyle(BottomNavStyle style) async {
+    if (style == _style && _loaded) return;
+    final prefs = await _prefsFactory();
+    await prefs.setString(kBottomNavStyleKey, style.storageValue);
+    _style = style;
+    notifyListeners();
   }
 
   /// 在可见序列里把 [id] 移到 [newVisibleIndex]：合并回全量
@@ -231,12 +279,15 @@ class BottomNavPrefs extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 恢复默认布局：清掉两个键，状态回默认。
+  /// 恢复默认布局：清掉三个键，状态与导航样式回本版默认
+  /// （鉴权版分组、测试版弧形）。
   Future<void> reset() async {
     final prefs = await _prefsFactory();
     await prefs.remove(kBottomNavOrderKey);
     await prefs.remove(kBottomNavHiddenKey);
+    await prefs.remove(kBottomNavStyleKey);
     _state = BottomNavState.defaults;
+    _style = kBottomNavDefaultStyle;
     notifyListeners();
   }
 }

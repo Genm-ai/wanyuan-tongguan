@@ -42,6 +42,31 @@ void main() {
     expect(find.text('隐藏'), findsNWidgets(5));
   });
 
+  testWidgets('导航样式可切换：鉴权版默认分组，点弧形当场切', (tester) async {
+    tester.view.physicalSize = const Size(800, 1200);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    final prefs = await seededPrefs(<String, Object>{});
+    await tester.pumpWidget(harness(prefs));
+    await tester.pump();
+
+    expect(find.text('导航样式'), findsOneWidget);
+    expect(find.text('分组导航'), findsOneWidget);
+    expect(find.text('弧形导航'), findsOneWidget);
+    expect(prefs.style, BottomNavStyle.grouped);
+
+    await tester.tap(find.text('弧形导航'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(prefs.style, BottomNavStyle.arc);
+    expect(find.textContaining('当前：弧形导航'), findsOneWidget);
+
+    await tester.tap(find.text('分组导航'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(prefs.style, BottomNavStyle.grouped);
+  });
+
   testWidgets('点恢复后页签回可见区', (tester) async {
     // 放大视口让已隐藏区整行落在屏内（默认 800x600 时恢复钮在视口外 1px）。
     tester.view.physicalSize = const Size(800, 1200);

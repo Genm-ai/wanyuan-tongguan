@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../services/app_variant.dart';
 import '../services/bottom_nav_prefs.dart';
+import '../widgets/bottom_nav_style_selector.dart';
 import '../widgets/editable_bottom_nav_bar.dart';
 import '../widgets/series_detail/moyi_detail_theme.dart';
 import '../widgets/settings/settings_widgets.dart';
@@ -56,7 +58,7 @@ class _BottomNavManagePageState extends State<BottomNavManagePage> {
       context: context,
       builder: (dialogContext) => XpAlertDialog(
         title: const Text('恢复默认布局'),
-        content: const Text('底栏页签将回到默认顺序，隐藏的页签全部恢复显示。'),
+        content: const Text('底栏页签将回到默认顺序，隐藏的页签全部恢复显示，导航样式回到本版默认。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
@@ -126,6 +128,21 @@ class _BottomNavManagePageState extends State<BottomNavManagePage> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         children: [
+          // 导航样式双版可切换（2026-12-16 用户令鉴权版也要
+          // 支持切换）：鉴权版默认分组、测试版默认弧形，点选
+          // 当场换底栏。空壳版不走这两种样式，不摆这一节。
+          if (kHmysUi) ...[
+            _sectionTitle('导航样式'),
+            SettingsGroupCard(
+              showDividers: false,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+                  child: BottomNavStyleSelector(prefs: _prefs),
+                ),
+              ],
+            ),
+          ],
           _sectionTitle('当前显示'),
           SettingsGroupCard(
             children: [

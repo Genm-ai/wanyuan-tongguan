@@ -190,6 +190,50 @@ void main() {
     expect(prefs.visibleIds, contains('cloud'));
   });
 
+  test('导航样式：鉴权版默认分组，切弧形落盘重载还在', () async {
+    // 本测试构建不带 HMYS_TEST，即鉴权版口径：默认分组导航，
+    // 用户令鉴权版也要支持切换到弧形。
+    expect(kBottomNavDefaultStyle, BottomNavStyle.grouped);
+    final prefs = BottomNavPrefs();
+    await prefs.load();
+    expect(prefs.style, BottomNavStyle.grouped);
+    await prefs.setStyle(BottomNavStyle.arc);
+    expect(prefs.style, BottomNavStyle.arc);
+    final raw = await SharedPreferences.getInstance();
+    expect(raw.getString(kBottomNavStyleKey), 'arc');
+
+    final reloaded = BottomNavPrefs();
+    await reloaded.load();
+    expect(reloaded.style, BottomNavStyle.arc);
+
+    await reloaded.setStyle(BottomNavStyle.grouped);
+    expect(reloaded.style, BottomNavStyle.grouped);
+    expect(raw.getString(kBottomNavStyleKey), 'grouped');
+  });
+
+  test('导航样式：坏存量回落默认，reset 回本版默认并清键', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      kBottomNavStyleKey: 'nope',
+    });
+    final prefs = BottomNavPrefs();
+    await prefs.load();
+    expect(prefs.style, kBottomNavDefaultStyle);
+    expect(
+      resolveBottomNavStyle('arc', fallback: BottomNavStyle.grouped),
+      BottomNavStyle.arc,
+    );
+    expect(
+      resolveBottomNavStyle(null, fallback: BottomNavStyle.arc),
+      BottomNavStyle.arc,
+    );
+
+    await prefs.setStyle(BottomNavStyle.arc);
+    await prefs.reset();
+    expect(prefs.style, kBottomNavDefaultStyle);
+    final raw = await SharedPreferences.getInstance();
+    expect(raw.getString(kBottomNavStyleKey), isNull);
+  });
+
   test('move 到末尾与越界下标夹紧', () async {
     final prefs = BottomNavPrefs();
     await prefs.load();
