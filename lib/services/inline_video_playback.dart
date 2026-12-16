@@ -622,6 +622,24 @@ class InlineVideoPlayback {
   /// the quality row then, mirroring the official `oi3/k.P()` gate).
   List<EpisodeVariant> get variants => _currentSource?.variants ?? const [];
 
+  /// 当前正在播的线路+实际链接（书架保存用）：链接存代理
+  /// 映射前的原始地址，打开直接播保存链接不重新取流。
+  PlayRouteRecord? savedRouteFor({required String source}) {
+    final index = _activeIndex;
+    if (index == null || index >= _episodes.length) return null;
+    final current = _currentSource;
+    final routeId = playRouteIdOfEpisodeItemId(_episodes[index].itemId);
+    return PlayRouteRecord.of(
+      routeId: routeId,
+      label: routeId,
+      source: source,
+      url: _currentSource?.url ?? '',
+      originalUrl: current?.originalUrl ?? '',
+      headers: current?.headers ?? const {},
+      episodeId: _episodes[index].itemId,
+    );
+  }
+
   /// The rendition the current player streams. Null = auto (best stream).
   EpisodeVariant? get currentVariant {
     final source = _currentSource;
@@ -1479,6 +1497,12 @@ class InlineVideoPlayback {
       'duration': durationMs / 1000,
       'maxScroll': durationMs / 1000,
       'cover': series.cover,
+      // 播放线路+实际链接随历史保存（此前内嵌面不写，自动
+      // 入架的影视条目没有线路，打开只能重新取流，站点被
+      // 盾拦就播不了）：集 id flag 是线路名，链接存原始地
+      // 址，书架打开直接播保存链接。
+      ...?savedRouteFor(source: series.source)?.toFields(),
+      'episodeTitle': _episodes[index].title,
       'time': DateTime.now().millisecondsSinceEpoch,
     };
   }

@@ -203,12 +203,45 @@ PlayRouteOrigin classifyPlayRouteOrigin({
   return PlayRouteOrigin.online;
 }
 
+/// 可落盘保存的播放链接：代理映射前的原始地址优先；本地
+/// 代理（127.0.0.1/localhost）与 proxy:// 地址重启即失效，
+/// 存了也播不了，一律不存（回空串，打开走既有取流）。
+String persistablePlayUrl({String url = '', String originalUrl = ''}) {
+  for (final candidate in [originalUrl, url]) {
+    final value = candidate.trim();
+    if (value.isEmpty) continue;
+    final uri = Uri.tryParse(value);
+    if (uri == null || uri.host.isEmpty) continue;
+    if (uri.scheme != 'http' && uri.scheme != 'https') continue;
+    final host = uri.host.toLowerCase();
+    if (host == '127.0.0.1' || host == 'localhost' || host == '::1') {
+      continue;
+    }
+    return value;
+  }
+  return '';
+}
+
+/// 请求头落盘形态归一：只留字符串键值，空键空值丢弃。
+Map<String, String> playRouteHeadersOf(Object? raw) {
+  if (raw is! Map) return const {};
+  return {
+    for (final entry in raw.entries)
+      if (entry.key.toString().trim().isNotEmpty &&
+          entry.value.toString().trim().isNotEmpty)
+        entry.key.toString().trim(): entry.value.toString().trim(),
+  };
+}
+
 /// 一条保存下来的播放线路。
 class PlayRouteRecord {
   const PlayRouteRecord({
     required this.origin,
     required this.routeId,
     this.label = '',
+    this.url = '',
+    this.headers = const {},
+    this.episodeId = '',
   });
 
   final PlayRouteOrigin origin;
@@ -221,7 +254,23 @@ class PlayRouteRecord {
   /// 展示名（存时按当时的线路名记，读时直接展示/比对兜底）。
   final String label;
 
-  bool get isEmpty => routeId.trim().isEmpty;
+  /// 当时正在播的实际链接（2026-12-16 用户令：自动保存保
+  /// 存当时播放线路，演员库存本地数据库播放链接、站点存
+  /// 那个站点链接，书架打开直接播保存链接，不重新搜索）。
+  /// 存代理映射前的原始地址；空 = 老记录只有线路名。
+  final String url;
+
+  /// 实际链接要带的请求头（防盗链 Referer/UA 等）。
+  final Map<String, String> headers;
+
+  /// 保存链接对应的集 id：站点多集时只对这一集用保存链
+  /// 接，其余集照常取流，不拿一集的链接播另一集。
+  final String episodeId;
+
+  bool get isEmpty => routeId.trim().isEmpty && url.trim().isEmpty;
+
+  /// 保存链接可直接播（非空且非本地代理失效地址）。
+  bool get hasSavedUrl => persistablePlayUrl(url: url).isNotEmpty;
 
   /// 从正在播的线路组装：来源类别按线路 id + 来源串现判，
   /// 不让调用方各写一套判据。
@@ -229,10 +278,17 @@ class PlayRouteRecord {
     required String routeId,
     String label = '',
     String source = '',
+    String url = '',
+    String originalUrl = '',
+    Map<String, String> headers = const {},
+    String episodeId = '',
   }) => PlayRouteRecord(
     origin: classifyPlayRouteOrigin(routeId: routeId, source: source),
     routeId: normalizePlayRouteId(routeId),
     label: label.trim(),
+    url: persistablePlayUrl(url: url, originalUrl: originalUrl),
+    headers: playRouteHeadersOf(headers),
+    episodeId: episodeId.trim(),
   );
 
   /// 历史条目 / 书架记录共用的落盘字段。
@@ -240,6 +296,9 @@ class PlayRouteRecord {
     'playRouteOrigin': origin.wire,
     'playRouteId': routeId,
     'playRouteLabel': label,
+    'playRouteUrl': url,
+    'playRouteHeaders': headers,
+    'playRouteEpisodeId': episodeId,
   };
 
   /// 从历史条目 / 书架记录读回；没有线路字段的老记录回 null
@@ -247,7 +306,8 @@ class PlayRouteRecord {
   static PlayRouteRecord? fromFields(Map<dynamic, dynamic>? raw) {
     if (raw == null) return null;
     final routeId = normalizePlayRouteId(raw['playRouteId']?.toString() ?? '');
-    if (routeId.isEmpty) return null;
+    final url = persistablePlayUrl(url: raw['playRouteUrl']?.toString() ?? '');
+    if (routeId.isEmpty && url.isEmpty) return null;
     final origin =
         playRouteOriginFromWire(raw['playRouteOrigin']) ??
         classifyPlayRouteOrigin(
@@ -258,6 +318,9 @@ class PlayRouteRecord {
       origin: origin,
       routeId: routeId,
       label: raw['playRouteLabel']?.toString().trim() ?? '',
+      url: url,
+      headers: playRouteHeadersOf(raw['playRouteHeaders']),
+      episodeId: raw['playRouteEpisodeId']?.toString().trim() ?? '',
     );
   }
 
@@ -266,10 +329,23 @@ class PlayRouteRecord {
       other is PlayRouteRecord &&
       other.origin == origin &&
       other.routeId == routeId &&
-      other.label == label;
+      other.label == label &&
+      other.url == url &&
+      other.episodeId == episodeId &&
+      other.headers.length == headers.length &&
+      other.headers.entries.every((e) => headers[e.key] == e.value);
 
   @override
-  int get hashCode => Object.hash(origin, routeId, label);
+  int get hashCode => Object.hash(
+    origin,
+    routeId,
+    label,
+    url,
+    episodeId,
+    Object.hashAllUnordered(
+      headers.entries.map((e) => Object.hash(e.key, e.value)),
+    ),
+  );
 
   @override
   String toString() => 'PlayRouteRecord(${origin.wire}, $routeId, $label)';

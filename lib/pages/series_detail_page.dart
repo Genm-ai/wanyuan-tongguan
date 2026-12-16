@@ -3477,8 +3477,17 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
     return source.isEmpty ? widget.seriesId : '$source:${widget.seriesId}';
   }
 
-  /// 当前集的播放线路记录（收藏保存用，与历史同口径）。
+  /// 当前集的播放线路记录（收藏保存用，与历史同口径）：
+  /// 内嵌正在播时带实际链接，书架打开直接播保存链接不
+  /// 重新取流；没在播退到线路名（打开走既有取流）。
   PlayRouteRecord get _currentRoute {
+    final site = widget.shelfSiteId.isNotEmpty
+        ? widget.shelfSiteId
+        : widget.engineSiteId;
+    final playing = _inlinePlayerKey.currentState?.session.savedRouteFor(
+      source: site,
+    );
+    if (playing != null && playing.hasSavedUrl) return playing;
     final routeId = _episodes.isEmpty
         ? ''
         : playRouteIdOfEpisodeItemId(
@@ -3487,9 +3496,10 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
     return PlayRouteRecord.of(
       routeId: routeId,
       label: routeId,
-      source: widget.shelfSiteId.isNotEmpty
-          ? widget.shelfSiteId
-          : widget.engineSiteId,
+      source: site,
+      episodeId: _episodes.isEmpty
+          ? ''
+          : _episodes[_currentIndex.clamp(0, _episodes.length - 1)].itemId,
     );
   }
 
@@ -3524,6 +3534,11 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
           playRouteOrigin: _currentRoute.origin.wire,
           playRouteId: _currentRoute.routeId,
           playRouteLabel: _currentRoute.label,
+          playRouteUrl: _currentRoute.url,
+          playRouteHeaders: _currentRoute.headers,
+          episodeId: _currentRoute.episodeId.isEmpty
+              ? null
+              : _currentRoute.episodeId,
         ),
       );
       if (!mounted) return;

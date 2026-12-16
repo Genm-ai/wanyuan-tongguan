@@ -42,6 +42,12 @@ extension _PlayerPageProgress on _PlayerPageState {
         routeId: playRouteIdOfEpisodeItemId(widget.eps[index].itemId),
         label: playRouteIdOfEpisodeItemId(widget.eps[index].itemId),
         source: widget.sourceScopeId ?? '',
+        // 实际链接随历史保存（原始地址）：书架打开直接播
+        // 保存链接，不重新搜索/取流被盾拦。
+        url: _currentSource?.url ?? '',
+        originalUrl: _currentSource?.originalUrl ?? '',
+        headers: _currentSource?.headers ?? const {},
+        episodeId: widget.eps[index].itemId,
       ).toFields(),
       'episodeTitle': widget.eps[index].title,
       'time': DateTime.now().millisecondsSinceEpoch,

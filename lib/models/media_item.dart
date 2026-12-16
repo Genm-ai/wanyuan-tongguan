@@ -139,6 +139,15 @@ class MediaItem {
   final String playRouteId;
   final String playRouteLabel;
 
+  /// 保存线路的实际播放链接 + 请求头（2026-12-16 用户令：
+  /// 自动保存时保存当时播放线路，演员库存本地数据库播放
+  /// 链接、站点存那个站点链接，书架打开直接播保存链接，
+  /// 不重新搜索链接）。空 = 老记录只有线路名，打开走既有
+  /// 取流。链接存代理映射前的原始地址，本地代理地址重启
+  /// 即失效不许存。
+  final String playRouteUrl;
+  final Map<String, String> playRouteHeaders;
+
   MediaItem({
     required this.id,
     required this.title,
@@ -166,6 +175,8 @@ class MediaItem {
     this.playRouteOrigin = '',
     this.playRouteId = '',
     this.playRouteLabel = '',
+    this.playRouteUrl = '',
+    this.playRouteHeaders = const {},
   });
 
   /// Copy with selected fields replaced.
@@ -203,6 +214,8 @@ class MediaItem {
     String? playRouteOrigin,
     String? playRouteId,
     String? playRouteLabel,
+    String? playRouteUrl,
+    Map<String, String>? playRouteHeaders,
   }) => MediaItem(
     id: id ?? this.id,
     title: title ?? this.title,
@@ -230,6 +243,8 @@ class MediaItem {
     playRouteOrigin: playRouteOrigin ?? this.playRouteOrigin,
     playRouteId: playRouteId ?? this.playRouteId,
     playRouteLabel: playRouteLabel ?? this.playRouteLabel,
+    playRouteUrl: playRouteUrl ?? this.playRouteUrl,
+    playRouteHeaders: playRouteHeaders ?? this.playRouteHeaders,
   );
 
   factory MediaItem.fromRaw(Map<String, dynamic> item) {

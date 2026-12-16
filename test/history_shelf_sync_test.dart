@@ -143,4 +143,62 @@ void main() {
     expect(await store.upsertAutoHistory([(item('1', 'manga'), 3000)]), 1);
     expect(store.records().single.item.id, '1');
   });
+
+  test('演员库历史自动入架身份归一+保存链接（书架被盾拦定根）', () async {
+    // 新历史：source 带演员库身份，保存本地数据库播放链接。
+    final m = HistoryShelfSync.itemFromHistory({
+      'id': 'actress:work:juy-854',
+      'kind': 'film',
+      'title': 'JUY-854 某片',
+      'source': 'actress:local:juy-854',
+      'badge': '演员库',
+      'playRouteOrigin': 'local',
+      'playRouteId': 'local-0',
+      'playRouteLabel': '本地库',
+      'playRouteUrl': 'https://cdn.example.com/juy854/index.m3u8',
+      'playRouteHeaders': {'Referer': 'https://example.com/'},
+      'time': 1000,
+    })!;
+    expect(m.id, 'local:juy-854');
+    expect(m.seriesId, 'local:juy-854');
+    expect(m.source, 'actress:local:juy-854');
+    expect(m.kind, 'film');
+    expect(m.playRouteUrl, 'https://cdn.example.com/juy854/index.m3u8');
+    expect(m.playRouteHeaders, {'Referer': 'https://example.com/'});
+    // 老历史无来源：id 是历史键 actress:work:…，归一 local:…。
+    final legacy = HistoryShelfSync.itemFromHistory({
+      'id': 'actress:work:AARM-002',
+      'kind': 'film',
+      'title': 'AARM-002 某片',
+      'time': 1000,
+    })!;
+    expect(legacy.id, 'local:AARM-002');
+    expect(legacy.source, 'actress:local:AARM-002');
+    // 存量坏自动记录读时归一、与新记录不双卡、链接保留、能删。
+    final store = ShelfStore.instance;
+    final bad = MediaItem(
+      id: 'actress:work:juy-854',
+      title: 'JUY-854 某片',
+      cover: '',
+      author: '',
+      badge: '',
+      ep: '',
+      kind: 'film',
+      source: 'fanqie',
+      seriesId: 'actress:work:juy-854',
+    );
+    await store.upsertAutoHistory([(bad, 1000)]);
+    var records = store.records();
+    expect(records, hasLength(1));
+    expect(records.single.item.id, 'local:juy-854');
+    await store.upsertAutoHistory([(m, 2000)]);
+    records = store.records();
+    expect(records, hasLength(1));
+    expect(
+      records.single.item.playRouteUrl,
+      'https://cdn.example.com/juy854/index.m3u8',
+    );
+    await store.removeKeys([ShelfStore.keyOf(records.single.item)]);
+    expect(store.records(), isEmpty);
+  });
 }

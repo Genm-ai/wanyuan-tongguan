@@ -282,4 +282,29 @@ void main() {
       expect(isDirectPlayUrl(''), isFalse);
     });
   });
+
+  test('保存实际链接往返，代理地址不落盘原始地址优先', () {
+    final record = PlayRouteRecord.of(
+      routeId: '线路1',
+      label: '线路1',
+      source: 'engine:filmsite',
+      url: 'http://127.0.0.1:8899/proxy?u=x',
+      originalUrl: 'https://cdn.example.com/a/index.m3u8',
+      headers: {'Referer': 'https://filmsite.example.com/'},
+      episodeId: '线路1\u0001ep1',
+    );
+    expect(record.url, 'https://cdn.example.com/a/index.m3u8');
+    expect(record.hasSavedUrl, isTrue);
+    final back = PlayRouteRecord.fromFields(record.toFields())!;
+    expect(back.url, record.url);
+    expect(back.headers, record.headers);
+    expect(back.episodeId, record.episodeId);
+    // 只有本地代理地址：不保存（重启失效）。
+    final proxyOnly = PlayRouteRecord.of(
+      routeId: '线路1',
+      url: 'http://localhost:8899/x.m3u8',
+    );
+    expect(proxyOnly.url, isEmpty);
+    expect(proxyOnly.hasSavedUrl, isFalse);
+  });
 }

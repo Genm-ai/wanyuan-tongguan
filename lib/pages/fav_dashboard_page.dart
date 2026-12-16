@@ -20,6 +20,7 @@ import '../services/fav_dashboard.dart';
 import '../services/film_strip_preview_preferences.dart';
 import '../services/library_store.dart';
 import '../services/poster_cache.dart';
+import '../services/play_route_save.dart';
 import '../services/shelf_store.dart';
 import '../widgets/cover_preview.dart';
 import '../widgets/film_strip/film_strip_preview.dart' show FilmStripSource;
@@ -584,11 +585,31 @@ class _FavDashboardPageState extends State<FavDashboardPage>
   Future<void> _openEntry(MediaItem item) async {
     final actressRef = _actressRefOf(item);
     if (actressRef != null) {
+      // 与书架页同口径：保存的实际链接带进详情直接播，
+      // 不重新搜索。
+      final savedRoute = item.playRouteId.isEmpty && item.playRouteUrl.isEmpty
+          ? null
+          : PlayRouteRecord(
+              origin:
+                  playRouteOriginFromWire(item.playRouteOrigin) ??
+                  classifyPlayRouteOrigin(
+                    routeId: item.playRouteId,
+                    source: item.source,
+                  ),
+              routeId: normalizePlayRouteId(item.playRouteId),
+              label: item.playRouteLabel,
+              url: item.playRouteUrl,
+              headers: item.playRouteHeaders,
+              episodeId: item.episodeId ?? '',
+            );
       final page = actressRef.startsWith('local:')
           ? ActressWorkDetailPage.local(
               vodId: actressRef.substring('local:'.length),
+              title: item.title,
+              poster: item.cover,
               fallback: ActressLibraryDbFallback.shared,
               repository: XiuxianAppRepository.shared,
+              savedRoute: savedRoute,
             )
           : ActressWorkDetailPage.byCode(
               code: actressRef.startsWith('code:')
@@ -598,6 +619,7 @@ class _FavDashboardPageState extends State<FavDashboardPage>
               poster: item.cover,
               fallback: ActressLibraryDbFallback.shared,
               repository: XiuxianAppRepository.shared,
+              savedRoute: savedRoute,
             );
       await Navigator.push(
         context,
@@ -625,7 +647,13 @@ class _FavDashboardPageState extends State<FavDashboardPage>
     final id = item.id.trim();
     if (id.startsWith('actress:')) {
       final ref = id.substring('actress:'.length).trim();
+      if (ref.toLowerCase().startsWith('work:')) {
+        return ShelfStore.normalizeActressShelfId(id);
+      }
       if (ref.isNotEmpty) return ref;
+    }
+    if (id.toLowerCase().startsWith('code:work:')) {
+      return ShelfStore.normalizeActressShelfId(id);
     }
     if (id.startsWith('code:') || id.startsWith('local:')) return id;
     return null;

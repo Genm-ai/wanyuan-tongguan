@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:hive_ce/hive.dart';
 
 import '../models/media_item.dart';
+import 'play_route_save.dart' show playRouteHeadersOf;
 import 'app_log.dart';
 import 'encrypted_hive.dart';
 
@@ -60,8 +61,27 @@ class ShelfStore {
   /// from a single episode and must still land on the series.
   static String keyFor(String kind, String id) => '$_keyPrefix$kind:$id';
 
+  /// 演员库条目身份归一：历史自动入架的老记录 id 是历史键
+  /// `actress:work:<vodId/番号>`（或在坏页上追剧存的
+  /// `code:work:<…>`），与手动追剧的 `local:<vodId>` 不是
+  /// 一把键，打开时还会被解析成番号 `WORK:<…>`，本地库对
+  /// 不上、只能重新搜在线站被盾拦（2026-12-16 用户实报
+  /// JUY-854/AARM-002）。归一到 `local:<原 id>`：本地库
+  /// detail 按 vodId 小写直查拿数据库播放链接；库里没有
+  /// 时详情页回落按番号在线搜，不卡死。
+  static String normalizeActressShelfId(String value) {
+    final id = unscopedEngineId(value);
+    final lower = id.toLowerCase();
+    for (final prefix in const ['actress:work:', 'code:work:']) {
+      if (lower.startsWith(prefix) && id.length > prefix.length) {
+        return 'local:${id.substring(prefix.length).trim()}';
+      }
+    }
+    return id;
+  }
+
   static String keyOf(MediaItem item) =>
-      keyFor(item.kind, unscopedEngineId(item.seriesId ?? item.id));
+      keyFor(item.kind, normalizeActressShelfId(item.seriesId ?? item.id));
 
   /// 老坏记录的落键：id 带历史作用域前缀时键是
   /// `shelf_v1:audio:audio:engine:…`，与归一后的键不同。
@@ -234,6 +254,13 @@ class ShelfStore {
       if (idPart.startsWith('engine:')) {
         known.add(keyFor(kind, '$kind:$idPart'));
       }
+      // 演员库老坏记录的几种落键连带删，不留双卡删不掉。
+      if (idPart.startsWith('local:')) {
+        final rest = idPart.substring('local:'.length);
+        known.add(keyFor(kind, 'actress:work:$rest'));
+        known.add(keyFor(kind, 'code:work:$rest'));
+        known.add(keyFor(kind, 'code:$rest'));
+      }
     }
     if (known.isEmpty) return;
     // 自动入架条目删除记墓碑（键→删除时的 addedAt）：历史同步不复活，
@@ -312,7 +339,9 @@ class ShelfStore {
           // 线路变了（这次在网盘播、上次在线播）也要更新：
           // 书架保留的线路必须跟播放器当前线路一致。
           (item.playRouteId.isEmpty ||
-              (old['playRouteId']?.toString() ?? '') == item.playRouteId)) {
+              (old['playRouteId']?.toString() ?? '') == item.playRouteId) &&
+          (item.playRouteUrl.isEmpty ||
+              (old['playRouteUrl']?.toString() ?? '') == item.playRouteUrl)) {
         continue;
       }
       final record = _recordOf(item, at)..['auto'] = true;
@@ -325,6 +354,12 @@ class ShelfStore {
           record['playRouteOrigin'] = old['playRouteOrigin'];
           record['playRouteId'] = old['playRouteId'];
           record['playRouteLabel'] = old['playRouteLabel'];
+        }
+        // 新历史没带实际链接不冲掉已保存的链接（打开直接播
+        // 保存链接、不重新搜索，靠的就是这份）。
+        if (record['playRouteUrl'] == '' && old['playRouteUrl'] is String) {
+          record['playRouteUrl'] = old['playRouteUrl'];
+          record['playRouteHeaders'] = old['playRouteHeaders'];
         }
       }
       await box.put(key, record);
@@ -455,6 +490,10 @@ class ShelfStore {
             next['playRouteId'] = old['playRouteId'];
             next['playRouteLabel'] = old['playRouteLabel'];
           }
+          if (next['playRouteUrl'] == '' && old['playRouteUrl'] is String) {
+            next['playRouteUrl'] = old['playRouteUrl'];
+            next['playRouteHeaders'] = old['playRouteHeaders'];
+          }
         }
         await box.put(key, next);
         changed++;
@@ -483,6 +522,9 @@ class ShelfStore {
     'playRouteOrigin': item.playRouteOrigin,
     'playRouteId': item.playRouteId,
     'playRouteLabel': item.playRouteLabel,
+    // 实际播放链接随书架保存：打开直接播这条，不重新搜索。
+    'playRouteUrl': item.playRouteUrl,
+    'playRouteHeaders': item.playRouteHeaders,
     'seriesId': item.seriesId,
     'episodeId': item.episodeId,
     'addedAt': addedAt.millisecondsSinceEpoch,
@@ -500,7 +542,7 @@ class ShelfStore {
   static MediaItem? _itemFrom(Map<dynamic, dynamic> raw) {
     // 老坏记录 id/seriesId 带历史作用域前缀（audio:engine:…）：
     // 读时归一，存量条目点开直接回站内听书，不掉番茄详情页。
-    final id = unscopedEngineId(raw['id']?.toString() ?? '');
+    final id = normalizeActressShelfId(raw['id']?.toString() ?? '');
     final title = raw['title']?.toString() ?? '';
     if (id.isEmpty && title.isEmpty) return null;
     return MediaItem(
@@ -513,13 +555,22 @@ class ShelfStore {
       kind: raw['kind']?.toString() ?? 'book',
       // 老记录没存 source：给空串而不是默认 'fanqie'，分区判定靠
       // id 前缀兜底，不把站内条目误认成番茄原生。
-      source: raw['source']?.toString() ?? '',
+      // 老坏记录 source 是 fanqie/空、id 已归一 local:<vodId>：
+      // 来源同步归一，打开回演员库本地详情拿数据库链接。
+      source:
+          id.startsWith('local:') &&
+              !id.startsWith('local:book') &&
+              !(raw['source']?.toString() ?? '').startsWith('actress:')
+          ? 'actress:$id'
+          : raw['source']?.toString() ?? '',
       playRouteOrigin: raw['playRouteOrigin']?.toString() ?? '',
       playRouteId: raw['playRouteId']?.toString() ?? '',
       playRouteLabel: raw['playRouteLabel']?.toString() ?? '',
+      playRouteUrl: raw['playRouteUrl']?.toString() ?? '',
+      playRouteHeaders: playRouteHeadersOf(raw['playRouteHeaders']),
       seriesId: raw['seriesId'] == null
           ? null
-          : unscopedEngineId(raw['seriesId'].toString()),
+          : normalizeActressShelfId(raw['seriesId'].toString()),
       episodeId: raw['episodeId']?.toString(),
     );
   }

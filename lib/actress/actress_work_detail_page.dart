@@ -159,6 +159,8 @@ class ActressWorkDetailPage extends StatefulWidget {
   const ActressWorkDetailPage.local({
     super.key,
     required String vodId,
+    String title = '',
+    String poster = '',
     required this.fallback,
     required this.repository,
     this.onlineFetch,
@@ -187,8 +189,8 @@ class ActressWorkDetailPage extends StatefulWidget {
        onlineSource = null,
        onlineCard = null,
        entryCode = null,
-       entryTitle = '',
-       entryPoster = '';
+       entryTitle = title,
+       entryPoster = poster;
 
   const ActressWorkDetailPage.online({
     super.key,
@@ -589,6 +591,25 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
           .timeout(const Duration(seconds: 20));
       if (!mounted || generation != _generation) return;
       if (result['ok'] != true || result['item'] is! Map) {
+        // 本地库没有这部（书架老记录归一 local:<番号>、或库
+        // 换了）：不卡死在错误页，回落按番号入口——本地库按
+        // 番号反查 + 在线线路照常搜，保存链接在场时 _playBest
+        // 先播保存链接不搜（2026-12-16 书架线路批）。
+        final code = actressCanonicalCode(widget.localVodId!);
+        if (code.isNotEmpty && !_localFallbackTried) {
+          _localFallbackTried = true;
+          setState(() {
+            _loading = false;
+            _loadError = null;
+            _code = code;
+            if (_title.isEmpty) _title = widget.entryTitle;
+            if (_poster.isEmpty) _poster = widget.entryPoster;
+          });
+          _appendOnlineLines();
+          _startSupplements();
+          _kickAutoPlay();
+          return;
+        }
         setState(() {
           _loading = false;
           _loadError = actressDbErrorText(
@@ -772,7 +793,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
             .timeout(const Duration(seconds: 90)),
       ),
     );
-    if (_isOnlineEntry || widget.entryCode != null) {
+    if (_isOnlineEntry || widget.entryCode != null || _localFallbackTried) {
       _lines.add(
         _Line(id: 'local-by-code', label: '本地', resolver: _resolveLocalByCode),
       );
@@ -2037,6 +2058,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   /// 池，区内自动播的「未开页签」门在本页已摘（见
   /// JavdbDetailSections 的 autoPlayNeedsTabOpen 传参）。
   var _autoPlayKicked = false;
+  var _localFallbackTried = false;
 
   void _kickAutoPlay() {
     if (_autoPlayKicked) return;
@@ -2058,24 +2080,49 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     if (_savedRouteLoaded) return;
     _savedRouteLoaded = true;
     _savedRoute = widget.savedRoute;
-    if (_savedRoute != null && !_savedRoute!.isEmpty) return;
-    try {
-      final saved = await PlayerHistory(
-        LibraryStore.instance,
-      ).load(_historyBookId);
-      _savedRoute =
-          PlayRouteRecord.fromFields(saved) ??
-          (() {
-            final routeId = playRouteIdOfEpisodeItemId(
-              saved?['episodeId']?.toString() ?? '',
-            );
-            return routeId.isEmpty
-                ? null
-                : PlayRouteRecord.of(routeId: routeId);
-          })();
-    } catch (_) {
-      // 历史读不到不挡起播：按无保存线路竞速。
+    if (_savedRoute == null || _savedRoute!.isEmpty) {
+      try {
+        final saved = await PlayerHistory(
+          LibraryStore.instance,
+        ).load(_historyBookId);
+        _savedRoute =
+            PlayRouteRecord.fromFields(saved) ??
+            (() {
+              final routeId = playRouteIdOfEpisodeItemId(
+                saved?['episodeId']?.toString() ?? '',
+              );
+              return routeId.isEmpty
+                  ? null
+                  : PlayRouteRecord.of(routeId: routeId);
+            })();
+      } catch (_) {
+        // 历史读不到不挡起播：按无保存线路竞速。
+      }
     }
+    _insertSavedUrlLine();
+  }
+
+  /// 保存的实际链接入池为最高层线路（2026-12-16 用户令：
+  /// 书架打开直接播保存链接，不重新搜索）：演员库保存的
+  /// 是本地数据库播放链接、站点保存的是那个站点链接，
+  /// 打开就播这一条；播不了播放器报错再经既有自动换线
+  /// 落到其余线路（那时才搜）。免验活：探活会误杀带防
+  /// 盗链的直链，这条链接上次真播过。
+  void _insertSavedUrlLine() {
+    final saved = _savedRoute;
+    if (saved == null || !saved.hasSavedUrl || !mounted) return;
+    final id = 'saved:${saved.routeId}';
+    if (_lines.any((line) => line.id == id)) return;
+    setState(() {
+      _lines.insert(
+        0,
+        _Line(
+          id: id,
+          label: saved.label.isNotEmpty ? saved.label : saved.origin.label,
+          target: ActressPlayTarget(saved.url, saved.headers),
+        ),
+      );
+    });
   }
 
   Future<void> _playBest() async {
@@ -2134,6 +2181,8 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     // 胜出。总闸到点时已有候选就用候选。
     final savedRoute = _savedRoute;
     int tierOf(_Line line) {
+      // 保存的实际链接最高层：打开直接播它，不等在线搜索。
+      if (line.id.startsWith('saved:')) return -1;
       if (line.id.startsWith('local-')) return 0;
       if (savedRoute != null &&
           normalizePlayRouteId(line.id) == savedRoute.routeId) {
@@ -2200,7 +2249,9 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
         try {
           final target = await line.resolve();
           if (target != null &&
-              (_isLocalDirectLine(line, target) || await _verify(target))) {
+              (line.id.startsWith('saved:') ||
+                  _isLocalDirectLine(line, target) ||
+                  await _verify(target))) {
             line.verified = true;
             if (held == null || tierOf(line) < tierOf(held!.$1)) {
               held = (line, target);
@@ -2492,7 +2543,17 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     if (lineId != null && lineId.isNotEmpty) {
       final label =
           _lines.where((row) => row.id == lineId).firstOrNull?.label ?? '';
-      return PlayRouteRecord.of(routeId: lineId, label: label);
+      // 实际链接随线路保存：历史/书架打开直接播这条链接，
+      // 不重新搜索（本地库链接/站点链接原样存）。
+      return PlayRouteRecord.of(
+        routeId: lineId.startsWith('saved:')
+            ? lineId.substring('saved:'.length)
+            : lineId,
+        label: label,
+        url: _playingTarget?.url ?? '',
+        headers: _playingTarget?.headers ?? const {},
+        episodeId: lineId,
+      );
     }
     return _savedRoute;
   }
@@ -2519,8 +2580,14 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
         'duration': durationMs / 1000,
         'maxScroll': durationMs / 1000,
         'cover': _poster,
-        // 播放线路随历史保存（本地/网盘/在线各存各的），
-        // 与书架保存同一条；打开按原来源原线路续播。
+        // 来源身份随历史保存：自动入架靠它认演员库条目
+        // （local:<vodId>/code:<番号>），此前不写，入架拿
+        // 历史键 actress:work:… 当 id，打开解析成番号
+        // WORK:… 本地库对不上只能重搜被盾拦。
+        'source': _shelfSource,
+        'badge': '演员库',
+        // 播放线路+实际链接随历史保存（本地/网盘/在线各存
+        // 各的），与书架保存同一条；打开直接播保存链接。
         ...?_currentRoute?.toFields(),
         'time': DateTime.now().millisecondsSinceEpoch,
       }),
@@ -3646,6 +3713,8 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
           playRouteOrigin: _currentRoute?.origin.wire ?? '',
           playRouteId: _currentRoute?.routeId ?? '',
           playRouteLabel: _currentRoute?.label ?? '',
+          playRouteUrl: _currentRoute?.url ?? '',
+          playRouteHeaders: _currentRoute?.headers ?? const {},
         ),
       );
       _toast(added ? '已加入追剧，书架「影视」里能找到' : '已取消追剧');

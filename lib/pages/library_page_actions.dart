@@ -151,7 +151,16 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
     final id = item.id.trim();
     if (id.startsWith('actress:')) {
       final ref = id.substring('actress:'.length).trim();
+      // 老自动入架记录 id 是历史键 actress:work:<vodId/番号>：
+      // 归一 local:<原 id> 回本地库拿数据库播放链接，不许
+      // 解析成番号 WORK:<…> 去在线站重搜被盾拦。
+      if (ref.toLowerCase().startsWith('work:')) {
+        return ShelfStore.normalizeActressShelfId(id);
+      }
       if (ref.isNotEmpty) return ref;
+    }
+    if (id.toLowerCase().startsWith('code:work:')) {
+      return ShelfStore.normalizeActressShelfId(id);
     }
     if (id.startsWith('code:') || id.startsWith('local:')) return id;
     return null;
@@ -196,7 +205,7 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
     if (actressRef != null) {
       // 书架保存的播放线路带进详情：本地直链首选、其次原
       // 来源原线路，在线只作备选。
-      final savedRoute = item.playRouteId.isEmpty
+      final savedRoute = item.playRouteId.isEmpty && item.playRouteUrl.isEmpty
           ? null
           : PlayRouteRecord(
               origin:
@@ -207,10 +216,16 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
                   ),
               routeId: normalizePlayRouteId(item.playRouteId),
               label: item.playRouteLabel,
+              // 保存的实际链接带进详情直接播，不重新搜索。
+              url: item.playRouteUrl,
+              headers: item.playRouteHeaders,
+              episodeId: item.episodeId ?? '',
             );
       final page = actressRef.startsWith('local:')
           ? ActressWorkDetailPage.local(
               vodId: actressRef.substring('local:'.length),
+              title: item.title,
+              poster: item.cover,
               fallback: ActressLibraryDbFallback.shared,
               repository: XiuxianAppRepository.shared,
               savedRoute: savedRoute,

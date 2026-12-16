@@ -3,6 +3,7 @@ import 'dart:async';
 import '../models/media_item.dart';
 import 'library_store.dart';
 import 'media_history_store.dart';
+import 'play_route_save.dart' show playRouteHeadersOf;
 import 'shelf_store.dart';
 
 /// 历史自动入书架（2026-12-09 用户令）：看过的视频/小说/漫画/短剧/听书
@@ -23,29 +24,57 @@ class HistoryShelfSync {
     final id = historyContentId(entry);
     final title = entry['title']?.toString().trim() ?? '';
     if (id.isEmpty || title.isEmpty) return null;
-    final kind = entry['kind']?.toString() ?? 'book';
+    var kind = entry['kind']?.toString() ?? 'book';
+    // 演员库历史身份翻译（2026-12-16 用户实报）：历史键是
+    // `actress:work:<vodId/番号>`，原样入架打开会被解析成
+    // 番号 `WORK:<…>`，本地库对不上、保存线路读不到，只能
+    // 重新搜在线站被盾拦。来源字段在场认来源（本地库作品
+    // local:<vodId>、按番号作品 code:<番号>）；老历史没来
+    // 源时归一 local:<原 id> 回本地库拿数据库播放链接，
+    // 库里没有详情页回落按番号搜。
+    var itemId = unscopedEngineId(id);
+    var seriesId = entry['seriesId'] == null
+        ? null
+        : unscopedEngineId(entry['seriesId'].toString());
+    var source = entry['source']?.toString() ?? 'fanqie';
+    var badge = entry['badge']?.toString() ?? '';
+    final actressSource =
+        source.startsWith('actress:local:') ||
+            source.startsWith('actress:code:')
+        ? source.substring('actress:'.length)
+        : null;
+    if (actressSource != null || itemId.startsWith('actress:work:')) {
+      final ref = actressSource ?? ShelfStore.normalizeActressShelfId(itemId);
+      itemId = ref;
+      seriesId = ref;
+      source = 'actress:$ref';
+      kind = 'film';
+      if (badge.isEmpty) badge = '演员库';
+    }
     return MediaItem(
       // 条目 id 必须用 contentId（真实 bookId）：entry['id'] 是历史
       // 作用域键 `audio:engine:…`/`manga:engine:…`，拿它当 id 入架，
       // 书架点开认不出站内条目，掉进番茄详情页报「该书不存在」
       // （2026-12-16 飞卢听书实报）。老历史没 contentId 时剥前缀兜底。
-      id: unscopedEngineId(id),
+      id: itemId,
       title: title,
       cover: entry['cover']?.toString() ?? '',
       author: entry['author']?.toString() ?? '',
-      badge: entry['badge']?.toString() ?? '',
+      badge: badge,
       ep: entry['ep']?.toString() ?? '',
       kind: kind,
-      seriesId: entry['seriesId'] == null
-          ? null
-          : unscopedEngineId(entry['seriesId'].toString()),
+      seriesId: seriesId,
       episodeId: entry['episodeId']?.toString(),
-      source: entry['source']?.toString() ?? 'fanqie',
+      source: source,
       // 历史里保存的播放线路随自动入架进书架，书架打开按
       // 原来源原线路续播。
       playRouteOrigin: entry['playRouteOrigin']?.toString() ?? '',
       playRouteId: entry['playRouteId']?.toString() ?? '',
       playRouteLabel: entry['playRouteLabel']?.toString() ?? '',
+      // 实际播放链接随自动入架进书架：打开直接播保存链接，
+      // 不重新搜索（演员库=数据库链接，站点=站点链接）。
+      playRouteUrl: entry['playRouteUrl']?.toString() ?? '',
+      playRouteHeaders: playRouteHeadersOf(entry['playRouteHeaders']),
     );
   }
 
@@ -56,10 +85,11 @@ class HistoryShelfSync {
   static Future<int> sync() async {
     if (_running) return 0;
     final history = LibraryStore.instance.historySnapshot();
-    // v4：作用域 id 入架修正后强制重同步一轮，老自动条目
-    // 按新口径归位（异 kind 旧记录在 upsert 里清掉）。
+    // v5：演员库身份归一 + 实际播放链接入架后强制重同步
+    // 一轮，老自动条目按新口径归位（异 kind 旧记录在
+    // upsert 里清掉）。
     final signature =
-        'v4:${history.length}:${history.isEmpty ? 0 : timeOf(history.first)}';
+        'v5:${history.length}:${history.isEmpty ? 0 : timeOf(history.first)}';
     if (signature == _lastSignature) return 0;
     _running = true;
     try {

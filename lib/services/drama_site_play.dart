@@ -626,7 +626,7 @@ Future<void> openEngineShelfItem(
     preferKind: preferKind,
     resumeFromHistory: true,
     // 书架保存的播放线路带进详情：按原来源原线路续播。
-    savedRoute: item.playRouteId.isEmpty
+    savedRoute: item.playRouteId.isEmpty && item.playRouteUrl.isEmpty
         ? null
         : PlayRouteRecord(
             origin:
@@ -637,6 +637,11 @@ Future<void> openEngineShelfItem(
                 ),
             routeId: normalizePlayRouteId(item.playRouteId),
             label: item.playRouteLabel,
+            // 保存的站点实际链接带进播放：直接播这条，不重新
+            // 取流（站点列表能播、书架打开被盾拦的定根修复）。
+            url: item.playRouteUrl,
+            headers: item.playRouteHeaders,
+            episodeId: item.episodeId ?? '',
           ),
   );
 }
@@ -726,6 +731,38 @@ Future<void> _openDramaSitePlayback(
   // 放在扣费之前：换站播是另一个 siteId/seriesId，先扣一次会重复收元宝。
   final client = await SourceRegistry.instance.clientFor(siteId);
   if (!context.mounted) return;
+  if (client == null && savedRoute != null && savedRoute.hasSavedUrl) {
+    // 来源站已不可用但书架保存了当时站点链接：直接播保存
+    // 链接，不按标题去别的站重新搜索。
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => KernelPlayerPage(
+          bookId: seriesId,
+          sourceScopeId: siteId,
+          kind: isFilmSite ? 'film' : 'video',
+          title: title,
+          cover: cover,
+          eps: [
+            Chapter(
+              itemId: savedRoute.episodeId.isEmpty
+                  ? 'saved'
+                  : savedRoute.episodeId,
+              title: title,
+              volumeName: '',
+            ),
+          ],
+          startIndex: 0,
+          shortSeries: true,
+          contentLoader: (_) async => DramaPlaySource(
+            url: savedRoute.url,
+            headers: savedRoute.headers,
+          ).toResponse(),
+        ),
+      ),
+    );
+    return;
+  }
   if (client == null) {
     // 来源站整个从登记表里消失了（旧版本收藏、规则被删、站被下架）也算
     // 播不了：这种站连客户端都建不出来，按标题去找还能用的影视站是唯一
@@ -806,17 +843,42 @@ Future<void> _openDramaSitePlayback(
           ),
       ];
     } catch (error) {
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              '目录加载失败：${error is StateError ? error.message : error}',
-            ),
+      // 目录拉不到（站点被盾拦等）但书架保存了实际链接：
+      // 用保存链接单集兜底直接播，不重新搜索。
+      if (savedRoute != null && savedRoute.hasSavedUrl) {
+        resolvedEpisodes = [
+          Chapter(
+            itemId: savedRoute.episodeId.isEmpty
+                ? 'saved'
+                : savedRoute.episodeId,
+            title: title,
+            volumeName: '',
           ),
-        );
+        ];
+      } else {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                '目录加载失败：${error is StateError ? error.message : error}',
+              ),
+            ),
+          );
+        }
+        return;
       }
-      return;
     }
+  }
+  if (resolvedEpisodes.isEmpty &&
+      savedRoute != null &&
+      savedRoute.hasSavedUrl) {
+    resolvedEpisodes = [
+      Chapter(
+        itemId: savedRoute.episodeId.isEmpty ? 'saved' : savedRoute.episodeId,
+        title: title,
+        volumeName: '',
+      ),
+    ];
   }
   if (resolvedEpisodes.isEmpty) {
     // 静默返回 = 用户点了没反应，看着像「书架打不开」。明说一句。
@@ -844,6 +906,15 @@ Future<void> _openDramaSitePlayback(
   }
 
   Future<DramaPlaySource> resolveSource(Chapter chapter) async {
+    // 保存的站点链接直接播（只对保存的那一集）：不走站点
+    // 取流、不重新搜索，站点此刻被盾拦也不影响这一集；
+    // 切到别的集照常取流。
+    final saved = savedRoute;
+    if (saved != null &&
+        saved.hasSavedUrl &&
+        (saved.episodeId.isEmpty || saved.episodeId == chapter.itemId)) {
+      return DramaPlaySource(url: saved.url, headers: saved.headers);
+    }
     final episode = DramaSiteEpisode(
       videoId: chapter.itemId,
       title: chapter.title,
@@ -903,6 +974,14 @@ Future<void> _openDramaSitePlayback(
       kind: kind,
       source: 'engine:$siteId',
       seriesId: seriesId,
+      episodeId: savedRoute?.episodeId.isEmpty ?? true
+          ? null
+          : savedRoute!.episodeId,
+      playRouteOrigin: savedRoute?.origin.wire ?? '',
+      playRouteId: savedRoute?.routeId ?? '',
+      playRouteLabel: savedRoute?.label ?? '',
+      playRouteUrl: savedRoute?.url ?? '',
+      playRouteHeaders: savedRoute?.headers ?? const {},
     );
     unawaited(
       ShelfStore.instance.add(item).then((_) {
@@ -953,6 +1032,9 @@ Future<void> _openDramaSitePlayback(
   // 真机上就是点一下转好几秒。全判不出来（老条目、未登记站）才真取一次。
   final registeredTypeForOpen = registeredPlayTypeFor(entry?.contentType);
   final predictedKind =
+      (savedRoute != null && savedRoute.hasSavedUrl
+          ? PlayUrlKind.video
+          : null) ??
       preferKind ??
       switch (registeredTypeForOpen) {
         RegisteredPlayType.novel => PlayUrlKind.novel,
