@@ -106,7 +106,7 @@ class _AppUpdateDialogState extends State<_AppUpdateDialog> {
       if (!mounted) return;
       setState(() {
         _downloading = false;
-        _error = '$e';
+        _error = appUpdateErrorText(e);
       });
     }
   }

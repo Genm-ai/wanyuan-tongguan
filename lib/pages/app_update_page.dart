@@ -108,7 +108,7 @@ class _AppUpdatePageState extends State<AppUpdatePage> {
       setState(() {
         _checked = true;
         _busy = false;
-        _error = '检查更新失败：$e';
+        _error = '检查更新失败：${appUpdateErrorText(e)}';
       });
     }
   }
@@ -149,7 +149,7 @@ class _AppUpdatePageState extends State<AppUpdatePage> {
       if (!mounted) return;
       setState(() {
         _downloading = false;
-        _error = '$e';
+        _error = appUpdateErrorText(e);
       });
     }
   }
@@ -222,7 +222,9 @@ class _AppUpdatePageState extends State<AppUpdatePage> {
                             ? '尚未检查'
                             : latest == null
                             ? '未获取到'
-                            : '${latest.version}（${latest.tag}）',
+                            : hasUpdate
+                            ? '${latest.version}（${latest.tag}）'
+                            : '${latest.version}（${latest.tag}）· 已是最新',
                       ),
                     ],
                   ),

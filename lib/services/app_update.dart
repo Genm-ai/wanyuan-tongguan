@@ -33,6 +33,25 @@ String get appUpdateReleasesApiUrl =>
 String get appUpdateReleasesPageUrl =>
     'https://github.com/$kAppUpdateRepoSlug/releases';
 
+/// 整包更新通道标识：auth=鉴权版鸿蒙视界，test=测试版鸿蒙
+/// 影视（与热补丁清单 flavor 同口径，两版不串）。
+String get kAppUpdateFlavor => kHmysTest ? 'test' : 'auth';
+
+/// 整包更新公开清单（2026-12-16 用户报测试版软件更新页
+/// 「更新源返回 404」定根）：测试仓 hongmeng-yingshi 是私有
+/// 仓，未登录调 GitHub Releases API 恒回 404，测试版整包
+/// 自动更新永远查不到。清单与整包 APK 放公开仓
+/// fanren-apk-plugins（app-update/manifest.json + Release
+/// 资产，与热补丁同仓同镜像口径），双版都走它兜底：鉴权仓
+/// API 限流/连不上时也查得到。发布走
+/// scripts/publish_app_update.py 上传 APK 并并入清单。
+const List<String> kAppUpdateManifestUrls = <String>[
+  'https://raw.githubusercontent.com/hoyittvggfh45/fanren-apk-plugins/main/app-update/manifest.json',
+  'https://cdn.jsdelivr.net/gh/hoyittvggfh45/fanren-apk-plugins@main/app-update/manifest.json',
+  'https://gh-proxy.com/https://raw.githubusercontent.com/hoyittvggfh45/fanren-apk-plugins/main/app-update/manifest.json',
+  'https://gh-proxy.playdreamer.cn/https://raw.githubusercontent.com/hoyittvggfh45/fanren-apk-plugins/main/app-update/manifest.json',
+];
+
 const String _dismissedVersionKey = 'app_update_dismissed_version';
 const String _lastCheckMsKey = 'app_update_last_check_ms';
 const String _latestVersionKey = 'app_update_latest_version';
@@ -178,6 +197,60 @@ AppReleaseInfo? selectAppRelease(List<dynamic> releasesJson) {
     if (best == null || info.version > best.version) best = info;
   }
   return best;
+}
+
+/// 解析公开整包清单 app-update/manifest.json：
+/// {"version":1,"releases":[{flavor,version,versionCode,tag,
+/// name,notes,htmlUrl,apkUrl,apkName,apkSize,apkSha256,
+/// publishedAt}]}。只认本 flavor、版本号解析得出的，取最大
+/// 版；字段缺失按空处理不编造（apkUrl 缺则只能打开发布页）。
+AppReleaseInfo? parseAppUpdateManifest(Object? decoded, String flavor) {
+  final releases = decoded is Map ? decoded['releases'] : null;
+  if (releases is! List) return null;
+  AppReleaseInfo? best;
+  for (final raw in releases) {
+    if (raw is! Map) continue;
+    if (raw['flavor']?.toString() != flavor) continue;
+    final versionText = raw['version']?.toString() ?? '';
+    final parsed = AppVersion.tryParse(versionText);
+    if (parsed == null) continue;
+    final codeRaw = raw['versionCode'];
+    final code = codeRaw is num
+        ? codeRaw.toInt()
+        : int.tryParse('${codeRaw ?? ''}') ?? parsed.build;
+    final version = AppVersion(parsed.major, parsed.minor, parsed.patch, code);
+    String? text(String key) {
+      final value = raw[key]?.toString().trim() ?? '';
+      return value.isEmpty ? null : value;
+    }
+
+    final sizeRaw = raw['apkSize'];
+    final info = AppReleaseInfo(
+      version: version,
+      tag: text('tag') ?? 'v$version',
+      name: text('name') ?? 'v$version',
+      notes: text('notes') ?? '',
+      htmlUrl: text('htmlUrl') ?? appUpdateReleasesPageUrl,
+      apkUrl: text('apkUrl'),
+      apkName: text('apkName'),
+      apkSize: sizeRaw is num ? sizeRaw.toInt() : null,
+      apkSha256: text('apkSha256')?.toLowerCase(),
+      publishedAt: DateTime.tryParse(text('publishedAt') ?? ''),
+    );
+    if (best == null || info.version > best.version) best = info;
+  }
+  return best;
+}
+
+/// 更新错误人话：剥掉 StateError 的「Bad state:」英文外壳，
+/// 界面只显中文结论（截图里「Bad state: 更新源返回 404」
+/// 就是这么漏出去的）。
+String appUpdateErrorText(Object error) {
+  var text = error.toString().trim();
+  for (final prefix in const ['Bad state: ', 'Exception: ']) {
+    if (text.startsWith(prefix)) text = text.substring(prefix.length);
+  }
+  return text;
 }
 
 /// 强制更新窗口：藏在发布说明正文里，行首 `FORCE_AFTER:` /
@@ -389,6 +462,9 @@ class AppUpdateChecker {
     HttpClient Function()? clientFactory,
     Future<SharedPreferences> Function()? prefsFactory,
     this._supportDirFactory,
+    this._releasesApiUrl,
+    this._manifestUrls,
+    this._flavor,
   }) : _bridge = bridge ?? AppUpdateBridge.instance,
        _clientFactory = clientFactory ?? HttpClient.new,
        _prefsFactory = prefsFactory ?? SharedPreferences.getInstance;
@@ -397,6 +473,9 @@ class AppUpdateChecker {
   final HttpClient Function() _clientFactory;
   final Future<SharedPreferences> Function() _prefsFactory;
   final Directory Function()? _supportDirFactory;
+  final String? _releasesApiUrl;
+  final List<String>? _manifestUrls;
+  final String? _flavor;
 
   static final AppUpdateChecker instance = AppUpdateChecker();
 
@@ -405,30 +484,73 @@ class AppUpdateChecker {
 
   Future<AppVersion> currentVersion() => _bridge.currentVersion();
 
+  /// 查整包最新版：先查本版发布仓 Releases API；查不到
+  /// （测试仓私有恒 404、鉴权仓限流 403、断网）再走公开仓
+  /// app-update 清单兜底，双版同口径自动更新。两路都失败
+  /// 才抛错，文案带第一路状态码方便定位。
   Future<AppReleaseInfo?> fetchLatest() async {
+    Object? firstError;
+    try {
+      final decoded = await _getJson(
+        _releasesApiUrl ?? appUpdateReleasesApiUrl,
+      );
+      if (decoded is! List) throw StateError('更新源返回格式不对');
+      final latest = selectAppRelease(decoded);
+      if (latest != null) return await _cacheLatest(latest);
+      // API 通了但没有合格发布：清单里可能有更新的整包，
+      // 继续兜底查一遍，查不到才回 null（已是最新口径）。
+    } catch (error) {
+      firstError = error;
+    }
+    final fromManifest = await _fetchLatestFromManifest();
+    if (fromManifest != null) return _cacheLatest(fromManifest);
+    if (firstError != null) throw firstError;
+    return null;
+  }
+
+  Future<AppReleaseInfo> _cacheLatest(AppReleaseInfo latest) async {
+    final prefs = await _prefsFactory();
+    await prefs.setString(_latestVersionKey, latest.version.toString());
+    return latest;
+  }
+
+  Future<AppReleaseInfo?> _fetchLatestFromManifest() async {
+    for (final url in _manifestUrls ?? kAppUpdateManifestUrls) {
+      try {
+        final decoded = await _getJson(url);
+        final info = parseAppUpdateManifest(
+          decoded,
+          _flavor ?? kAppUpdateFlavor,
+        );
+        if (info != null) return info;
+      } catch (_) {
+        // 单个镜像失败换下一个；全失败回 null，由调用方
+        // 决定抛第一路的错还是当没有新版。
+        continue;
+      }
+    }
+    return null;
+  }
+
+  Future<Object?> _getJson(String url) async {
     final client = _clientFactory();
     try {
-      final request = await client.getUrl(Uri.parse(appUpdateReleasesApiUrl));
+      final request = await client.getUrl(Uri.parse(url));
       request.headers.set(
         HttpHeaders.acceptHeader,
         'application/vnd.github+json',
       );
-      request.headers.set(HttpHeaders.userAgentHeader, 'xiuxian-app-update');
+      request.headers.set(HttpHeaders.userAgentHeader, 'hongmeng-app-update');
+      request.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
       final response = await request.close().timeout(
         const Duration(seconds: 30),
       );
       if (response.statusCode != 200) {
+        await response.drain<void>();
         throw StateError('更新源返回 ${response.statusCode}');
       }
       final body = await response.transform(utf8.decoder).join();
-      final decoded = jsonDecode(body);
-      if (decoded is! List) throw StateError('更新源返回格式不对');
-      final latest = selectAppRelease(decoded);
-      if (latest != null) {
-        final prefs = await _prefsFactory();
-        await prefs.setString(_latestVersionKey, latest.version.toString());
-      }
-      return latest;
+      return jsonDecode(body);
     } finally {
       client.close(force: true);
     }

@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/app_update.dart';
@@ -66,20 +69,23 @@ void main() {
 
     test('APK 资产优先 arm64，校验和取 digest 的 sha256 后段', () {
       final picked = selectAppRelease(<dynamic>[
-        release('v2.0.0', assets: <Map<String, dynamic>>[
-          <String, dynamic>{
-            'name': 'app-armeabi-v7a.apk',
-            'browser_download_url': 'https://example.com/v7a.apk',
-            'size': 100,
-            'digest': 'sha256:AAAA',
-          },
-          <String, dynamic>{
-            'name': 'app-arm64-v8a.apk',
-            'browser_download_url': 'https://example.com/v8a.apk',
-            'size': 120,
-            'digest': 'sha256:DEADBEEF',
-          },
-        ]),
+        release(
+          'v2.0.0',
+          assets: <Map<String, dynamic>>[
+            <String, dynamic>{
+              'name': 'app-armeabi-v7a.apk',
+              'browser_download_url': 'https://example.com/v7a.apk',
+              'size': 100,
+              'digest': 'sha256:AAAA',
+            },
+            <String, dynamic>{
+              'name': 'app-arm64-v8a.apk',
+              'browser_download_url': 'https://example.com/v8a.apk',
+              'size': 120,
+              'digest': 'sha256:DEADBEEF',
+            },
+          ],
+        ),
       ]);
       expect(picked?.apkName, 'app-arm64-v8a.apk');
       expect(picked?.apkUrl, 'https://example.com/v8a.apk');
@@ -89,10 +95,7 @@ void main() {
 
     test('没有合格发布回 null', () {
       expect(selectAppRelease(<dynamic>[]), isNull);
-      expect(
-        selectAppRelease(<dynamic>[release('core-v1.0.0')]),
-        isNull,
-      );
+      expect(selectAppRelease(<dynamic>[release('core-v1.0.0')]), isNull);
     });
   });
 
@@ -215,10 +218,113 @@ void main() {
       );
     });
   });
+
+  group('公开整包清单兜底（测试仓私有 404）', () {
+    Map<String, dynamic> manifest() => <String, dynamic>{
+      'version': 1,
+      'releases': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'flavor': 'auth',
+          'version': '2026.12.139',
+          'versionCode': 202612139,
+          'tag': 'v2026.12.139',
+          'apkUrl': 'https://example.com/auth.apk',
+          'apkName': 'auth.apk',
+        },
+        <String, dynamic>{
+          'flavor': 'test',
+          'version': '2026.12.138',
+          'versionCode': 202612138,
+          'tag': 'v2026.12.138',
+          'apkUrl': 'https://example.com/test138.apk',
+          'apkName': 'test138.apk',
+        },
+        <String, dynamic>{
+          'flavor': 'test',
+          'version': '2026.12.139',
+          'versionCode': 202612139,
+          'tag': 'v2026.12.139',
+          'name': '鸿蒙影视 2026.12.139',
+          'notes': '修复若干',
+          'htmlUrl': 'https://example.com/test139',
+          'apkUrl': 'https://example.com/test139.apk',
+          'apkName': 'hmys-test-v2026.12.139-arm64.apk',
+          'apkSize': 123,
+          'apkSha256': 'ABCDEF',
+          'publishedAt': '2026-12-16T00:00:00Z',
+        },
+      ],
+    };
+
+    test('只认本 flavor、取最大版、字段齐全', () {
+      final test = parseAppUpdateManifest(manifest(), 'test');
+      expect(test?.version, const AppVersion(2026, 12, 139, 202612139));
+      expect(test?.apkName, 'hmys-test-v2026.12.139-arm64.apk');
+      expect(test?.apkSha256, 'abcdef');
+      expect(test?.hasApk, isTrue);
+      expect(parseAppUpdateManifest(manifest(), 'auth')?.apkName, 'auth.apk');
+      expect(parseAppUpdateManifest(<String, dynamic>{}, 'test'), isNull);
+      expect(parseAppUpdateManifest(null, 'test'), isNull);
+    });
+
+    test('Releases API 404 时走清单兜底，测试版也查得到新版', () async {
+      // flutter test 默认 mock HttpClient 恒回 400，关掉走真 loopback。
+      HttpOverrides.global = null;
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((request) async {
+        if (request.uri.path == '/manifest.json') {
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(jsonEncode(manifest()));
+        } else {
+          request.response.statusCode = HttpStatus.notFound;
+        }
+        await request.response.close();
+      });
+      final base = 'http://${server.address.host}:${server.port}';
+      final checker = AppUpdateChecker(
+        releasesApiUrl: '$base/releases',
+        manifestUrls: <String>['$base/missing.json', '$base/manifest.json'],
+        flavor: 'test',
+      );
+      final latest = await checker.fetchLatest();
+      expect(latest?.version, const AppVersion(2026, 12, 139, 202612139));
+      expect(await checker.cachedLatestVersion(), '2026.12.139');
+    });
+
+    test('两路都失败抛中文错、无 Bad state 英文外壳', () async {
+      HttpOverrides.global = null;
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((request) async {
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+      });
+      final base = 'http://${server.address.host}:${server.port}';
+      final checker = AppUpdateChecker(
+        releasesApiUrl: '$base/releases',
+        manifestUrls: <String>['$base/manifest.json'],
+        flavor: 'test',
+      );
+      await expectLater(
+        checker.fetchLatest(),
+        throwsA(predicate<Object>((e) => appUpdateErrorText(e) == '更新源返回 404')),
+      );
+      expect(appUpdateErrorText(StateError('更新源返回 404')), '更新源返回 404');
+    });
+  });
+
   test('整包更新仓按版分流，不再查旧仓 huoyi-juhe', () {
     // 单测无 HMYS_TEST define = 鉴权版口径。
     expect(kAppUpdateRepoSlug, 'hoyittvggfh45/wanyuan-tongguan');
     expect(appUpdateReleasesApiUrl, contains('wanyuan-tongguan'));
     expect(appUpdateReleasesPageUrl, contains('wanyuan-tongguan'));
+    expect(kAppUpdateFlavor, 'auth');
+    expect(
+      kAppUpdateManifestUrls.first,
+      contains('fanren-apk-plugins/main/app-update/manifest.json'),
+    );
   });
 }
