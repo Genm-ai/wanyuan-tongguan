@@ -303,5 +303,97 @@ class SpiderInjectionTest(unittest.TestCase):
         self.assertEqual(body, "proxied:9")
 
 
+class CfDisguiseTest(unittest.TestCase):
+    """MissAV 定根（2026-12-16）：CF 站对 urllib 指纹 403，蜘蛛带
+    iPhone UA 与 cloudscraper 档案对不上、8 秒时限解不完挑战，
+    分类页零条。验 403 换伪装通道、UA 对齐、时限地板 25 秒。"""
+
+    def test_403_triggers_disguise_and_ua_aligned(self):
+        seen = {}
+
+        def fake_urllib(method, url, hdrs, data, timeout, redirect=True):
+            return host._FetchResult(
+                "Attention Required", 403,
+                {"cf-ray": "abc", "server": "cloudflare"}, url, b"",
+            )
+
+        def fake_disguised(method, url, hdrs, data, timeout):
+            seen["hdrs"] = hdrs
+            seen["timeout"] = timeout
+            return host._FetchResult("cards", 200, {}, url, b"cards")
+
+        orig_u, orig_d = host._do_http_urllib, host._do_http_disguised
+        host._do_http_urllib, host._do_http_disguised = fake_urllib, fake_disguised
+        try:
+            result = host._do_http(
+                "GET", "https://missav.ws/dm278/cn/chinese-subtitle",
+                headers={
+                    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 "
+                                  "like Mac OS X) AppleWebKit/605.1.15 "
+                                  "(KHTML, like Gecko) Version/17.0 "
+                                  "Mobile/15E148 Safari/604.1",
+                },
+                timeout=8,
+            )
+        finally:
+            host._do_http_urllib, host._do_http_disguised = orig_u, orig_d
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(str(result), "cards")
+
+    def test_disguise_headers_align_ua(self):
+        iphone = host._disguise_headers(
+            {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0) "
+                           "Mobile/15E148 Safari/604.1"}
+        )
+        self.assertIn("Chrome", iphone["User-Agent"])
+        self.assertIn("Android", iphone["User-Agent"])
+        chrome = host._disguise_headers(
+            {"User-Agent": "Mozilla/5.0 Chrome/120.0 Safari/537.36"}
+        )
+        self.assertIn("Chrome/120", chrome["User-Agent"])
+        firefox = host._disguise_headers(
+            {"User-Agent": "Mozilla/5.0 (Windows NT 10.0) Firefox/121.0"}
+        )
+        self.assertIn("Chrome", firefox["User-Agent"])
+        self.assertIn("Windows", firefox["User-Agent"])
+
+    def test_cloudscraper_timeout_floor_and_clearance_retry(self):
+        calls = []
+
+        class FakeResp:
+            def __init__(self, code, text, headers):
+                self.status_code = code
+                self.text = text
+                self.headers = headers
+                self.url = "https://missav.ws/"
+                self.content = text.encode()
+
+        class FakeSession:
+            def request(self, method, url, headers=None, data=None,
+                        timeout=None, allow_redirects=True):
+                calls.append({"headers": headers, "timeout": timeout})
+                if len(calls) == 1:
+                    return FakeResp(
+                        403, "Just a moment",
+                        {"cf-ray": "x", "server": "cloudflare"},
+                    )
+                return FakeResp(200, "cards", {})
+
+        orig = host._cs_session
+        host._cs_session = lambda ua: FakeSession()
+        try:
+            result = host._do_http_cloudscraper(
+                "GET", "https://missav.ws/dm278/cn/chinese-subtitle",
+                {"User-Agent": "Mozilla/5.0 (iPhone) Mobile Safari/604.1"},
+                None, 8,
+            )
+        finally:
+            host._cs_session = orig
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(len(calls), 2)
+        self.assertGreaterEqual(calls[0]["timeout"], 25.0)
+        self.assertIn("Chrome", calls[0]["headers"]["User-Agent"])
+
+
 if __name__ == "__main__":
     unittest.main()

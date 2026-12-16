@@ -310,7 +310,7 @@ def _is_cf_challenge(result):
     body = str(result)
     headers = {str(k).lower(): str(v) for k, v in result.headers.items()}
     if "cf-ray" in headers or headers.get("server", "").lower() == "cloudflare":
-        if result.status_code in (403, 429, 503):
+        if result.status_code in (403, 429, 451, 503):
             return True
         if any(
             marker in body
@@ -319,12 +319,66 @@ def _is_cf_challenge(result):
                 "Attention Required",
                 "Checking your browser",
                 "Enable JavaScript and cookies",
+                "challenge-platform",
+                "cf-challenge",
+                "Verify you are human",
             )
         ):
             return True
-    return result.status_code in (403, 503) and (
+    return result.status_code in (403, 451, 503) and (
         "challenge" in body.lower() or "cloudflare" in body.lower()
     )
+
+
+def _should_disguise(result):
+    """要不要换伪装通道重取（2026-12-16 MissAV 定根）。
+
+    MissAV 这类 Cloudflare 站对 python/urllib 的 TLS 指纹直接 403，
+    蜘蛛还带 iPhone Safari UA，指纹与 UA 对不上，盾更认死。OK 影视
+    的 net 走 OkHttp 能过，咱们 urllib 过不了，只能靠 cloudscraper
+    解挑战。旧口径只在认出 CF 挑战时才换通道，403 响应头被剥/
+    形态不典型时就把挑战页原样还给蜘蛛，分类页零条。现口径：
+    CF 挑战、或任何 GET 403（指纹拦截的典型形态）都换伪装通道
+    重取一次；真 403（要登录）伪装后仍是 403，不误报成功。
+    """
+    if result is None:
+        return False
+    if _is_cf_challenge(result):
+        return True
+    return result.status_code == 403
+
+
+_CHROME_ANDROID_UA = (
+    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+)
+_CHROME_WINDOWS_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+
+def _disguise_headers(hdrs):
+    """伪装通道的请求头：UA 必须与 cloudscraper 的浏览器档案对齐。
+
+    cloudscraper 按 chrome 档案算挑战，蜘蛛给的 iPhone Safari /
+    Firefox UA 与档案对不上，cf_clearance 绑的 UA 和实际请求 UA
+    不一致，挑战解了也白解。移动 UA 换 Chrome Android、桌面
+    Safari/Firefox 换 Chrome Windows；本来就是 Chrome 的不动。
+    """
+    out = dict(hdrs or {})
+    ua_key = None
+    ua = ""
+    for key, value in out.items():
+        if str(key).lower() == "user-agent":
+            ua_key = key
+            ua = str(value)
+            break
+    if ua_key is None or "Chrome" in ua or "Chromium" in ua:
+        return out
+    mobile = any(mark in ua for mark in ("Mobile", "Android", "iPhone", "iPad"))
+    out[ua_key] = _CHROME_ANDROID_UA if mobile else _CHROME_WINDOWS_UA
+    return out
 
 
 def _do_http_urllib(method, url, hdrs, data, timeout, redirect=True):
@@ -403,28 +457,43 @@ def _cs_session(ua):
 def _do_http_cloudscraper(method, url, hdrs, data, timeout):
     if not _cf_disguise_enabled:
         return None
+    # UA 与 cloudscraper 档案对齐（见 _disguise_headers）；会话也按
+    # 对齐后的 UA 复用，cf_clearance 与请求 UA 必须一致才有效。
+    aligned = _disguise_headers(hdrs)
     ua = ""
-    for key, value in (hdrs or {}).items():
+    for key, value in aligned.items():
         if str(key).lower() == "user-agent":
             ua = str(value)
             break
     session = _cs_session(ua)
     if session is None:
         return None
-    try:
-        resp = session.request(
-            (method or "GET").upper(),
-            url,
-            headers=hdrs or {},
-            data=data,
-            timeout=_norm_timeout(timeout),
-            allow_redirects=True,
-        )
-        body = resp.text
+    # 解托管挑战要跑 JS + 等待，蜘蛛给的 8 秒（MissAV TIMEOUT_MS）
+    # 经常不够，挑战没解完就超时回空。伪装通道时限地板 25 秒，
+    # 桥接总时限 70 秒内仍有余量。
+    effective = min(max(_norm_timeout(timeout), 25.0), 60.0)
+    result = None
+    for _attempt in range(2):
+        try:
+            resp = session.request(
+                (method or "GET").upper(),
+                url,
+                headers=aligned,
+                data=data,
+                timeout=effective,
+                allow_redirects=True,
+            )
+        except Exception:
+            return result
         headers = dict(resp.headers) if resp.headers is not None else {}
-        return _FetchResult(body, resp.status_code, headers, resp.url, resp.content)
-    except Exception:
-        return None
+        result = _FetchResult(
+            resp.text, resp.status_code, headers, resp.url, resp.content
+        )
+        # 第一趟可能只拿到挑战页并种下 cf_clearance，第二趟带
+        # cookie 重取才出正文；已过盾就不再多打一趟。
+        if not _is_cf_challenge(result):
+            break
+    return result
 
 
 def _do_http_curl(method, url, hdrs, data, timeout):
@@ -545,7 +614,7 @@ def _do_http(
         if disguised is not None:
             return disguised
         raise last_error
-    if redirect and _is_cf_challenge(result):
+    if redirect and _should_disguise(result):
         disguised = _do_http_disguised(method, url, hdrs, data, timeout)
         if disguised is not None:
             return disguised
