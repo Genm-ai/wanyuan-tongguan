@@ -2997,22 +2997,6 @@ function dlGenProgressText(rel, done, taskId) {
 }
 
 /// 同意后生成个人版：先发进度消息，后台逐步编辑打勾，全部
-/// 下载自动注册抽预置 ID：未绑定走 issueRegId（查群+抽池绑 TG）；
-/// 已绑定（下载同意即换绑确认）直接抽池绑 TG，claim 时新机顶旧机
-/// 一号一台。抽不到回 null，绝不编 ID。
-async function issueDownloadPresetId(env, fetchImpl, now, tgId) {
-  const issued = await issueRegId(env, tgId, fetchImpl, now, { reuse: true });
-  if (issued.regId) return issued.regId;
-  if (issued.error !== 'already_bound') return null;
-  const oldId = await safeGet(env, `regof:${tgId}`);
-  const presetId = await drawPresetId(env, tgId, oldId, now);
-  if (!presetId) return null;
-  await env.TG_AUTH.put(`regof:${tgId}`, presetId, {
-    expirationTtl: REG_KV_TTL_SECONDS,
-  });
-  return presetId;
-}
-
 /// 打勾后私发注入包下载按钮+更新要点。生成失败编辑进度明示
 /// 并回话，绝不发普通包。waitUntil 在就后台跑不堵 webhook，
 /// 没有就当场跑完（节奏不变）。
@@ -3047,25 +3031,10 @@ async function runDownloadGeneration(env, fetchImpl, now, tgId, chatId, rel) {
       if (i === 0) {
         const res = await issued;
         if (res.e) {
-          // 云构建注入不行走预置 ID 路（2026-12-16 用户令）：自动
-          // 注册绑 TG 号，从鉴权仓库 30 万预设池随机抽同一池 ID
-          // 私发本人，壳预置加密池本地解密解锁；一号一台、抽中
-          // 即绑 TG、用过作废口径不变。抽不到才明示失败不发包。
           await edit(0);
-          const issuedId = await issueDownloadPresetId(env, fetchImpl, now, tgId);
-          if (issuedId) {
-            await botReply(env, fetchImpl, chatId,
-              '个人版本云构建最后一步没吐包，已自动注册绑定你的 TG 号，' +
-              '从预置鉴权池随机抽了你的专属 ID（与软件预置加密池同一池）：\n\n' +
-              `注册 ID：${issuedId}\n\n` +
-              '装好软件后填这个 ID 验证，软件本地解密预置池解锁并绑定本机；' +
-              '一号一台，换设备旧绑定作废。ID 24 小时内有效，不要转发。');
-          } else {
-            await botReply(env, fetchImpl, chatId,
-              '个人版本生成失败（服务器忙），没发普通包。' +
-              '稍后再点「软件下载」重新生成。');
-          }
-          await safeDelete(env, `dl:sel:${tgId}`);
+          await botReply(env, fetchImpl, chatId,
+            '个人版本生成失败（服务器忙），没发普通包。' +
+            '稍后再点「软件下载」重新生成。');
           return;
         }
         tokens = res.v; // build job 已派发云构建
