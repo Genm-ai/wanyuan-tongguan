@@ -399,9 +399,12 @@ class HotUpdateService {
 
   static final HotUpdateService instance = HotUpdateService();
 
-  /// 自动检查节流：启动查一次，回前台距上次满 6 小时才再查，
-  /// 补丁检查走网络不许每次切回都打。手动检查不受节流。
-  static const autoCheckInterval = Duration(hours: 6);
+  /// 自动检查节流（2026-12-16 用户令「热更新要自动更新弹窗
+  /// 提示重启」）：启动查一次，回前台/前台定时距上次满 10 分钟
+  /// 再查——旧口径 6 小时节流，补丁上架后软件开着或切回前台
+  /// 都查不到、更弹不了重启提示，用户只能冷启动碰运气。清单
+  /// 只是小 JSON，10 分钟一查不费流量。手动检查不受节流。
+  static const autoCheckInterval = Duration(minutes: 10);
 
   static const _restartChannel = MethodChannel('fqapp/core_restart');
   static const _patchChannel = MethodChannel('fqapp/hot_patch');
@@ -414,8 +417,20 @@ class HotUpdateService {
 
   Future<void>? _inFlight;
   DateTime? _lastAutoCheck;
-  bool _restartPromptShown = false;
+
+  /// 已弹过重启提示的补丁号：同一补丁本进程只弹一次（用户选
+  /// 「下次打开时生效」不再骚扰），新补丁照常弹；旧口径全局
+  /// 只弹一次，后面的补丁下载完永远不弹窗。手动检查会清掉，
+  /// 用户主动点检查/进软件更新页时可再弹。
+  int? _promptedPatch;
+  bool _promptShowing = false;
   bool _bootConfirmed = false;
+
+  /// 有已下载补丁且本进程还没为它弹过重启提示。
+  bool get needsRestartPrompt =>
+      state.value.phase == HotUpdatePhase.restartRequired &&
+      !_promptShowing &&
+      _promptedPatch != (state.value.nextPatch ?? -1);
 
   bool get isAvailable => _gateway.isAvailable;
 
@@ -446,8 +461,10 @@ class HotUpdateService {
     return _checkAndDownload();
   }
 
-  /// 手动检查（设置/关于页「检查热更新」）：不受节流。
+  /// 手动检查（设置/关于页「检查热更新」/进软件更新页自动查）：
+  /// 不受节流，且清掉已弹标记——查到待重启补丁必弹窗提示重启。
   Future<HotUpdateState> checkManually() async {
+    _promptedPatch = null;
     if (!_gateway.isAvailable) {
       state.value = state.value.copyWith(
         phase: HotUpdatePhase.unavailable,
@@ -490,7 +507,11 @@ class HotUpdateService {
       );
       AppLog.i('hot_update', '补丁已下载 current=$current next=$next');
     } catch (error) {
-      // 检查/下载失败不打扰：连不上仓库只是没补丁，下轮自动再试。
+      // 检查/下载失败不打扰：连不上仓库只是没补丁。失败不吃满
+      // 10 分钟节流，2 分钟后回前台/定时轮就能再试，不等冷启动。
+      _lastAutoCheck = _now().subtract(
+        autoCheckInterval - const Duration(minutes: 2),
+      );
       state.value = state.value.copyWith(
         phase: HotUpdatePhase.failed,
         message: '热更新检查失败，稍后自动再试',
@@ -499,39 +520,50 @@ class HotUpdateService {
     }
   }
 
-  /// 补丁落盘后弹一次重启确认；用户选稍后就下次打开自动生效，
-  /// 本次进程内不再弹。返回是否已发起重启。
+  /// 补丁落盘后自动弹窗提示重启（2026-12-16 用户令）：同一
+  /// 补丁本进程弹一次，用户选稍后就下次打开自动生效；新补丁
+  /// 再弹。导航没就绪/上下文已卸载时不记已弹，呈现器会重试，
+  /// 不许把提示悄悄丢掉。返回是否已发起重启。
   Future<bool> promptRestartIfNeeded(BuildContext context) async {
-    if (state.value.phase != HotUpdatePhase.restartRequired ||
-        _restartPromptShown) {
-      return false;
-    }
-    _restartPromptShown = true;
+    if (!needsRestartPrompt || !context.mounted) return false;
     final patch = state.value.nextPatch;
-    final choice = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('热更新已备好'),
-        content: Text(
-          patch == null
-              ? '新补丁已下载完成。\n\n现在重启软件就立刻生效，不用重装；'
-                    '不重启的话，下次打开自动生效。'
-              : '补丁$patch 已下载完成。\n\n现在重启软件就立刻生效，不用重装；'
-                    '不重启的话，下次打开自动生效。',
+    _promptShowing = true;
+    bool? choice;
+    try {
+      choice = await showDialog<bool>(
+        context: context,
+        useRootNavigator: true,
+        // 必须点「立即重启」或「下次打开时生效」，点空白/返回键
+        // 不会把提示误关掉后就再也不弹。
+        barrierDismissible: false,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('热更新已自动下载'),
+          content: Text(
+            patch == null
+                ? '新补丁已自动下载完成。\n\n点「立即重启」就立刻生效，不用重装；'
+                      '选下次打开时生效也可以。'
+                : '补丁$patch 已自动下载完成。\n\n点「立即重启」就立刻生效，不用重装；'
+                      '选下次打开时生效也可以。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('下次打开时生效'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('立即重启'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('下次打开时生效'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('立即重启'),
-          ),
-        ],
-      ),
-    );
-    if (choice != true) return false;
+      );
+    } finally {
+      _promptShowing = false;
+    }
+    // 弹窗真正显示并拿到选择才记已弹；异常/被系统收走下轮再弹。
+    if (choice == null) return false;
+    _promptedPatch = patch ?? -1;
+    if (!choice) return false;
     return restartNow();
   }
 
@@ -548,41 +580,78 @@ class HotUpdateService {
   }
 }
 
-/// 根导航绑定：补丁下载完从根导航弹重启确认，任意页面都弹得到。
+/// 根导航绑定：启动/回前台/前台每 10 分钟自动查补丁并下载，
+/// 下载完从根导航自动弹窗提示重启，任意页面都弹得到
+/// （2026-12-16 用户令「热更新要自动更新弹窗提示重启」）。
 class HotUpdatePresenter with WidgetsBindingObserver {
   HotUpdatePresenter._();
   static final HotUpdatePresenter instance = HotUpdatePresenter._();
 
   GlobalKey<NavigatorState>? _navigatorKey;
   bool _listening = false;
+  Timer? _timer;
+  Timer? _promptRetry;
+  int _promptAttempts = 0;
 
   void bind(GlobalKey<NavigatorState> navigatorKey) {
     _navigatorKey = navigatorKey;
-    if (_listening) return;
+    if (_listening) {
+      _tryPrompt();
+      return;
+    }
     _listening = true;
     HotUpdateService.instance.state.addListener(_onState);
     WidgetsBinding.instance.addObserver(this);
+    // 软件一直开着也要自动更新：前台定时查（服务里 10 分钟
+    // 节流），补丁上架后不用等冷启动/切后台，下载完自动弹窗。
+    _timer ??= Timer.periodic(
+      HotUpdateService.autoCheckInterval,
+      (_) => unawaited(HotUpdateService.instance.checkAutomatically()),
+    );
     // bind 在首帧后调：走到这里说明补丁代码已成功跑起界面，
     // 确认启动清原生回滚计数，再查有没有更新的补丁。
     unawaited(HotUpdateService.instance.confirmBoot());
     unawaited(HotUpdateService.instance.checkAutomatically());
+    _tryPrompt();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // 回前台再查（6 小时节流在服务里），补丁不用等下次冷启动。
+    // 回前台再查（10 分钟节流在服务里），补丁不用等下次冷启动；
+    // 已下载待重启但还没弹过的，回前台立刻补弹窗。
     if (state == AppLifecycleState.resumed) {
       unawaited(HotUpdateService.instance.checkAutomatically());
+      _tryPrompt();
     }
   }
 
   void _onState() {
-    if (HotUpdateService.instance.state.value.phase !=
-        HotUpdatePhase.restartRequired) {
+    if (HotUpdateService.instance.needsRestartPrompt) _tryPrompt();
+  }
+
+  void _tryPrompt() {
+    if (!HotUpdateService.instance.needsRestartPrompt) return;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    // 在后台不弹窗（弹了用户也看不见还记成已弹），回前台再弹。
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) return;
+    final context = _navigatorKey?.currentContext;
+    if (context == null || !context.mounted) {
+      // 导航还没就绪（启动竞态）：稍后重试，不丢提示。
+      if (_promptAttempts >= 15) return;
+      _promptAttempts++;
+      _promptRetry?.cancel();
+      _promptRetry = Timer(const Duration(seconds: 2), _tryPrompt);
       return;
     }
-    final context = _navigatorKey?.currentContext;
-    if (context == null || !context.mounted) return;
-    unawaited(HotUpdateService.instance.promptRestartIfNeeded(context));
+    _promptAttempts = 0;
+    // 等当前帧画完再弹，避开启动/切页动画中 showDialog 被吞。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final ctx = _navigatorKey?.currentContext;
+      if (ctx == null || !ctx.mounted) {
+        _tryPrompt();
+        return;
+      }
+      unawaited(HotUpdateService.instance.promptRestartIfNeeded(ctx));
+    });
   }
 }

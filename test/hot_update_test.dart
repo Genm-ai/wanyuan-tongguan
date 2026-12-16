@@ -1,3 +1,4 @@
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/hot_update.dart';
 
@@ -7,6 +8,7 @@ class _FakeGateway implements HotUpdateGateway {
   bool available = true;
   bool update;
   bool fail;
+  int next = 3;
   int checks = 0;
   int downloads = 0;
 
@@ -24,7 +26,7 @@ class _FakeGateway implements HotUpdateGateway {
   @override
   Future<void> download() async => downloads++;
   @override
-  Future<int?> nextPatch() async => update ? 3 : 2;
+  Future<int?> nextPatch() async => update ? next : 2;
 }
 
 void main() {
@@ -65,18 +67,82 @@ void main() {
     expect(state.phase, HotUpdatePhase.upToDate);
   });
 
-  test('自动检查 6 小时节流，手动不受节流', () async {
+  test('自动检查 10 分钟节流，手动不受节流', () async {
     final gateway = _FakeGateway();
-    var now = DateTime(2026, 12, 15, 12);
+    var now = DateTime(2026, 12, 16, 9);
     final service = HotUpdateService(gateway: gateway, now: () => now);
     await service.checkAutomatically();
     await service.checkAutomatically();
     expect(gateway.checks, 1);
-    now = now.add(const Duration(hours: 6));
+    now = now.add(const Duration(minutes: 9));
+    await service.checkAutomatically();
+    expect(gateway.checks, 1);
+    now = now.add(const Duration(minutes: 1));
     await service.checkAutomatically();
     expect(gateway.checks, 2);
     await service.checkManually();
     expect(gateway.checks, 3);
+  });
+
+  testWidgets('补丁下载完自动弹窗提示重启：同补丁弹一次，手动检查/新补丁再弹', (tester) async {
+    final gateway = _FakeGateway(update: true);
+    final service = HotUpdateService(gateway: gateway);
+    await service.checkAutomatically();
+    expect(service.needsRestartPrompt, isTrue);
+
+    late BuildContext ctx;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) {
+            ctx = context;
+            return const Scaffold(body: Text('首页'));
+          },
+        ),
+      ),
+    );
+
+    // 自动弹窗：标题/补丁号/立即重启都在。
+    final first = service.promptRestartIfNeeded(ctx);
+    await tester.pumpAndSettle();
+    expect(find.text('热更新已自动下载'), findsOneWidget);
+    expect(find.textContaining('补丁3 已自动下载完成'), findsOneWidget);
+    expect(find.text('立即重启'), findsOneWidget);
+    await tester.tap(find.text('下次打开时生效'));
+    await tester.pumpAndSettle();
+    expect(await first, isFalse);
+    expect(service.needsRestartPrompt, isFalse);
+
+    // 同一补丁本进程不再弹。
+    expect(await service.promptRestartIfNeeded(ctx), isFalse);
+    await tester.pumpAndSettle();
+    expect(find.text('热更新已自动下载'), findsNothing);
+
+    // 手动检查（进软件更新页/点检查更新）清已弹标记，再弹窗。
+    await service.checkManually();
+    expect(service.needsRestartPrompt, isTrue);
+    final second = service.promptRestartIfNeeded(ctx);
+    await tester.pumpAndSettle();
+    expect(find.text('热更新已自动下载'), findsOneWidget);
+    await tester.tap(find.text('下次打开时生效'));
+    await tester.pumpAndSettle();
+    expect(await second, isFalse);
+
+    // 新补丁号照常弹，不被旧补丁的已弹标记挡住。
+    gateway.next = 4;
+    await service.checkAutomatically();
+    // 自动检查被 10 分钟节流挡时手动查同样进待重启新补丁。
+    if (service.state.value.nextPatch != 4) await service.checkManually();
+    expect(service.state.value.nextPatch, 4);
+    expect(service.needsRestartPrompt, isTrue);
+    final third = service.promptRestartIfNeeded(ctx);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('补丁4 已自动下载完成'), findsOneWidget);
+    await tester.tap(find.text('立即重启'));
+    await tester.pumpAndSettle();
+    // 测试机非 Android，重启桥回 false，但弹窗已走完立即重启选择。
+    expect(await third, isFalse);
+    expect(find.text('热更新已自动下载'), findsNothing);
   });
 
   test('版本展示带补丁号', () {
