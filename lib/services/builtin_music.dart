@@ -172,11 +172,18 @@ String parseKuwoPlayUrl(String body) {
 }
 
 class BuiltinMusicClient extends DramaSiteContentClient {
-  BuiltinMusicClient(this.siteId, {BuiltinMusicFetcher? fetcher})
-    : _fetcher = fetcher ?? _defaultFetch;
+  BuiltinMusicClient(
+    this.siteId, {
+    BuiltinMusicFetcher? fetcher,
+    this._allowCrossFallback = true,
+  }) : _fetcher = fetcher ?? _defaultFetch;
 
   final String siteId;
   final BuiltinMusicFetcher _fetcher;
+
+  /// 跨源同名兜底只许一层：酷我兜网易云、网易云兜酷我，
+  /// 兜底客户端关掉再兜底，防两边互兜死循环。
+  final bool _allowCrossFallback;
 
   bool get _isKuwo => siteId == builtinMusicKuwoId;
 
@@ -299,9 +306,16 @@ class BuiltinMusicClient extends DramaSiteContentClient {
     // 网易云无版权时按歌名去酷我找同名歌兜底，能播优先；
     // 只认歌名完全一致（去空白），不对名不乱播别的歌。
     final title = episode.title.trim();
-    if (title.isNotEmpty && title != '播放' && title != '音乐') {
+    if (_allowCrossFallback &&
+        title.isNotEmpty &&
+        title != '播放' &&
+        title != '音乐') {
       try {
-        final kuwo = BuiltinMusicClient(builtinMusicKuwoId, fetcher: _fetcher);
+        final kuwo = BuiltinMusicClient(
+          builtinMusicKuwoId,
+          fetcher: _fetcher,
+          allowCrossFallback: false,
+        );
         final found = await kuwo.search(title);
         String norm(String s) => s.replaceAll(RegExp(r'\s+'), '');
         final match = found
@@ -324,12 +338,18 @@ class BuiltinMusicClient extends DramaSiteContentClient {
     if (!_isKuwo) return _neteasePlaySource(episode);
     // 转换接口 response=url 回纯文本 https 直链（2026-12-16
     // 真网实测 Range 206、无 Referer 可播）；response=res 回
-    // 的是 mp3 字节流本身，按文本解析恒为空——此前写 res，
-    // 酷我点歌恒「取不到播放地址」报播放出错。网页 playUrl
+    // 的是 mp3 字节流本身，按文本解析恒为空。网页 playUrl
     // 接口无 csrf 恒回 illegal，只作兜底。
+    // 补丁2 后用户真机仍报酷我不能播放：取链走 http 明文、
+    // 直链又带 Referer/UA 头表进本地代理（代理注册先 HEAD+
+    // Range 探测签名直链、再流式转发），任一环在卓易通里
+    // 断掉都报播放出错。改全程 https 取链，直链不带头表
+    // 直达播放器（真网实测无头 Range 206 audio/mpeg），
+    // 绕开本地代理；酷我两路都取不到再网易云同名兜底。
     var url = '';
+    Object? lastError;
     try {
-      final convert = Uri.parse('http://antiserver.kuwo.cn/anti.s').replace(
+      final convert = Uri.parse('https://antiserver.kuwo.cn/anti.s').replace(
         queryParameters: {
           'format': 'mp3',
           'rid': 'MUSIC_$id',
@@ -338,17 +358,54 @@ class BuiltinMusicClient extends DramaSiteContentClient {
         },
       );
       url = parseKuwoPlayUrl(await _fetcher(convert, _headers));
-    } catch (_) {
+    } catch (error) {
+      lastError = error;
       url = '';
     }
     if (url.isEmpty) {
-      final uri = Uri.parse('https://www.kuwo.cn/api/v1/www/music/playUrl')
-          .replace(
-            queryParameters: {'mid': id, 'type': 'music', 'httpsStatus': '1'},
-          );
-      url = parseKuwoPlayUrl(await _fetcher(uri, _headers));
+      try {
+        final uri = Uri.parse('https://www.kuwo.cn/api/v1/www/music/playUrl')
+            .replace(
+              queryParameters: {'mid': id, 'type': 'music', 'httpsStatus': '1'},
+            );
+        url = parseKuwoPlayUrl(await _fetcher(uri, _headers));
+      } catch (error) {
+        lastError = error;
+        url = '';
+      }
     }
-    if (url.isEmpty) throw StateError('这首歌取不到播放地址');
-    return DramaPlaySource(url: url, headers: _headers);
+    if (url.isNotEmpty) {
+      // 不带 headers：_proxyIfNeeded 见空头表原样放行，
+      // 原生播放器直取 https mp3，不进本地代理。
+      return DramaPlaySource(url: url);
+    }
+    final title = episode.title.trim();
+    if (_allowCrossFallback &&
+        title.isNotEmpty &&
+        title != '播放' &&
+        title != '音乐') {
+      try {
+        final netease = BuiltinMusicClient(
+          builtinMusicNeteaseId,
+          fetcher: _fetcher,
+          allowCrossFallback: false,
+        );
+        final found = await netease.search(title);
+        String norm(String s) => s.replaceAll(RegExp(r'\s+'), '');
+        final match = found
+            .where((item) => norm(item.title) == norm(title))
+            .firstOrNull;
+        if (match != null) {
+          return await netease.playSource(
+            DramaSiteEpisode(videoId: match.id, title: match.title),
+          );
+        }
+      } catch (_) {}
+    }
+    throw StateError(
+      lastError == null
+          ? '酷我这首歌取不到播放地址，换网易云或洛雪音源试试'
+          : '酷我取播放地址失败（$lastError），换网易云或洛雪音源试试',
+    );
   }
 }

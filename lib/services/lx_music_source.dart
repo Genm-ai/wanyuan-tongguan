@@ -687,8 +687,11 @@ class LxMusicClient extends DramaSiteContentClient {
             musicInfo: musicInfo,
             evalFn: _evalFn,
           );
-          // 带平台 Referer/UA，播放路过头信息代理带上，
-          // 防直链防盗链拒原生播放器的无头请求。
+          // 酷我直链真网实测无头 Range 206 可播，不带头表
+          // 直达播放器绕开本地代理（2026-12-16 用户真机报
+          // 酷我不能播放，带头进代理是嫌疑链）；网易云带
+          // Referer/UA 过头信息代理防防盗链。
+          if (platform == 'kw') return DramaPlaySource(url: url);
           return DramaPlaySource(
             url: url,
             headers: {

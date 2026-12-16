@@ -59,6 +59,9 @@ void main() {
         if (uri.host.contains('antiserver')) {
           // response=res 回 mp3 字节流、response=url 才回直链
           // 文本；写错参数酷我点歌恒播放出错（2026-12-16 报）。
+          // 取链须 https 明文 http 在真机被拦嫌疑（补丁2 后
+          // 用户仍报酷我不能播放）。
+          expect(uri.scheme, 'https');
           expect(uri.queryParameters['response'], 'url');
           return 'https://example.com/a.mp3';
         }
@@ -79,7 +82,35 @@ void main() {
       const DramaSiteEpisode(videoId: '42', title: '歌'),
     );
     expect(source.url, 'https://example.com/a.mp3');
+    // 直链不带头表直达播放器，不进本地代理探测/转发。
+    expect(source.headers, isEmpty);
     expect(urls.any((u) => u.contains('search.kuwo.cn')), isTrue);
+  });
+
+  test('酷我取不到地址网易云同名兜底', () async {
+    final client = BuiltinMusicClient(
+      builtinMusicKuwoId,
+      fetcher: (uri, headers) async {
+        if (uri.host.contains('antiserver')) return '';
+        if (uri.path.contains('playUrl')) {
+          return '{"success":false,"message":"The request is illegal!"}';
+        }
+        if (uri.host.contains('music.163.com') &&
+            uri.path.contains('search')) {
+          return '{"result":{"songs":[{"id":777,"name":"爱你",'
+              '"artists":[{"name":"王心凌"}],"album":{"picUrl":""}}]}}';
+        }
+        if (uri.path.contains('enhance/player/url')) {
+          return '{"data":[{"id":777,"url":"https://example.com/wy-aini.mp3",'
+              '"code":200}]}';
+        }
+        return '{}';
+      },
+    );
+    final source = await client.playSource(
+      const DramaSiteEpisode(videoId: '345', title: '爱你'),
+    );
+    expect(source.url, 'https://example.com/wy-aini.mp3');
   });
 
   test('网易云明文搜索与播放接口取流', () async {
