@@ -665,6 +665,19 @@ String actressNameInTagSql(String outerName) =>
   return (actressNameInCategorySql(outerName), [category]);
 }
 
+/// 国产女优筛人条件（2026-12-16 用户令）：名下有分类含「国产」
+/// 的作品即归属——库里国产类不止精确「国产」一类，还有国产原创/
+/// 国产视频/国产剧情/国产自拍等（lyt12 实查），精确匹配会漏大半，
+/// 故与有码/无码同口径按包含关联（主分类或类型名带「国产」）。
+(String, List<Object?>) actressDomesticCategoryCondition(String outerName) => (
+  '$outerName IN (SELECT a9.name FROM video_category vc9 '
+      'JOIN videos v9 ON v9.vod_id = vc9.vod_id '
+      'JOIN video_actress va9 ON va9.vod_id = vc9.vod_id '
+      'JOIN actresses a9 ON a9.cate_id = va9.cate_id '
+      'WHERE vc9.main_category LIKE ? OR v9.type_name LIKE ?)',
+  ['%国产%', '%国产%'],
+);
+
 /// 伪演员名（不是真人、只是作品归属桶的名字）：「素人」是
 /// 库里按题材归出来的合集名。这类名字照常出现在分类与名
 /// 录里（2026-11-29 用户定版：分类里要有素人、名录不动），
@@ -880,6 +893,18 @@ String actressSlimNameInTagSql(String outerName) =>
   }
   return (actressSlimNameInCategorySql(outerName), [category]);
 }
+
+/// 瘦身库版国产女优筛人条件：瘦身库只有 category 一个分类字段，
+/// 含「国产」即归属（国产原创/国产视频/国产剧情等一并算）。
+(String, List<Object?>) actressSlimDomesticCategoryCondition(
+  String outerName,
+) => (
+  '$outerName IN (SELECT a9.name FROM videos v9 '
+      'JOIN video_actress va9 ON va9.vod_id = v9.vod_id '
+      'JOIN actresses a9 ON a9.cate_id = va9.cate_id '
+      'WHERE v9.category LIKE ?)',
+  ['%国产%'],
+);
 
 /// 瘦身库版 MissAV 框架筛人集合条件（与
 /// [actressCategorySetCondition] 同形：主分类名集合走瘦身分
@@ -1914,6 +1939,12 @@ class SqfliteActressDatabase implements ActressDatabase {
       case ActressSexFilter.male:
         args.add('male');
         return 'sex = ?';
+      case ActressSexFilter.domesticFemale:
+        // 国产女优（旧 persons/works 结构）：女 + 名下有分类含
+        // 「国产」的作品。
+        args.add('female');
+        return "sex = ? AND EXISTS (SELECT 1 FROM works w "
+            "WHERE w.person_id = persons.id AND w.category LIKE '%国产%')";
     }
   }
 
@@ -2045,7 +2076,11 @@ class SqfliteActressDatabase implements ActressDatabase {
       final hasSex = await _hasActressSexColumn(db);
       if (!hasSex) {
         if (sex == ActressSexFilter.male) return const [];
-        if (sex == ActressSexFilter.female && !slim) return const [];
+        if ((sex == ActressSexFilter.female ||
+              sex == ActressSexFilter.domesticFemale) &&
+            !slim) {
+          return const [];
+        }
       }
       // 没有 actresses 表的外来库（只有 videos + video_actress +
       // video_category）：直接按 video_actress.cate_id（人名）分组
@@ -2060,6 +2095,17 @@ class SqfliteActressDatabase implements ActressDatabase {
         if (trimmedQuery.isNotEmpty) {
           args.add('%$trimmedQuery%');
           conditions.add('pc.cate_id LIKE ?');
+        }
+        if (sex == ActressSexFilter.domesticFemale) {
+          // 国产女优（无 actresses 表：性别未知，只按国产作品归属）。
+          conditions.add(
+            'EXISTS (SELECT 1 FROM video_actress va2 '
+            'JOIN videos v2 ON v2.vod_id = va2.vod_id '
+            'LEFT JOIN video_category vc2 ON vc2.vod_id = va2.vod_id '
+            'WHERE va2.cate_id = pc.cate_id '
+            "AND (COALESCE(vc2.main_category, '') LIKE '%国产%' "
+            "OR COALESCE(v2.type_name, '') LIKE '%国产%'))",
+          );
         }
         if (category.isNotEmpty) {
           args.add(category);
@@ -2152,11 +2198,20 @@ class SqfliteActressDatabase implements ActressDatabase {
           conditions.add(
             "r.name IN (SELECT name FROM actresses WHERE sex = 'male')",
           );
-        } else if (hasSex && sex == ActressSexFilter.female) {
+        } else if (hasSex &&
+            (sex == ActressSexFilter.female ||
+                sex == ActressSexFilter.domesticFemale)) {
           conditions.add(
             'r.name NOT IN (SELECT name FROM actresses '
             "WHERE sex = 'male' AND name IS NOT NULL)",
           );
+        }
+        if (sex == ActressSexFilter.domesticFemale) {
+          final (domSql, domArgs) = slim
+              ? actressSlimDomesticCategoryCondition('r.name')
+              : actressDomesticCategoryCondition('r.name');
+          args.addAll(domArgs);
+          conditions.add(domSql);
         }
         if (category.isNotEmpty) {
           final (categorySql, categoryArgs) = slim
@@ -2233,8 +2288,17 @@ class SqfliteActressDatabase implements ActressDatabase {
       }
       if (hasSex && sex == ActressSexFilter.male) {
         conditions.add("a.sex = 'male'");
-      } else if (hasSex && sex == ActressSexFilter.female) {
+      } else if (hasSex &&
+          (sex == ActressSexFilter.female ||
+              sex == ActressSexFilter.domesticFemale)) {
         conditions.add("COALESCE(NULLIF(a.sex,''),'female') = 'female'");
+      }
+      if (sex == ActressSexFilter.domesticFemale) {
+        final (domSql, domArgs) = slim
+            ? actressSlimDomesticCategoryCondition('a.name')
+            : actressDomesticCategoryCondition('a.name');
+        args.addAll(domArgs);
+        conditions.add(domSql);
       }
       if (category.isNotEmpty) {
         // 该人有该分类的作品才留：分类口径与 workCategories 同
@@ -2403,7 +2467,11 @@ class SqfliteActressDatabase implements ActressDatabase {
       // sex 列时男优回 0；女优只有瘦身库按「非确认男优」放行。
       if (!hasSex) {
         if (sex == ActressSexFilter.male) return 0;
-        if (sex == ActressSexFilter.female && !slim) return 0;
+        if ((sex == ActressSexFilter.female ||
+              sex == ActressSexFilter.domesticFemale) &&
+            !slim) {
+          return 0;
+        }
       }
       // 2026-11-24 标签筛选：没有 video_tag 表的库选了标签回 0
       //（瘦身库例外，标签走行内列口径，见下方条件）。
@@ -2418,6 +2486,16 @@ class SqfliteActressDatabase implements ActressDatabase {
         if (trimmedQuery.isNotEmpty) {
           args.add('%$trimmedQuery%');
           conditions.add('cate_id LIKE ?');
+        }
+        if (sex == ActressSexFilter.domesticFemale) {
+          conditions.add(
+            'EXISTS (SELECT 1 FROM video_actress va2 '
+            'JOIN videos v2 ON v2.vod_id = va2.vod_id '
+            'LEFT JOIN video_category vc2 ON vc2.vod_id = va2.vod_id '
+            'WHERE va2.cate_id = video_actress.cate_id '
+            "AND (COALESCE(vc2.main_category, '') LIKE '%国产%' "
+            "OR COALESCE(v2.type_name, '') LIKE '%国产%'))",
+          );
         }
         if (tag.isNotEmpty) {
           // 2026-11-24 册别筛按视频主分类计数（guochang 口径，
@@ -2459,8 +2537,17 @@ class SqfliteActressDatabase implements ActressDatabase {
       }
       if (hasSex && sex == ActressSexFilter.male) {
         conditions.add("sex = 'male'");
-      } else if (hasSex && sex == ActressSexFilter.female) {
+      } else if (hasSex &&
+          (sex == ActressSexFilter.female ||
+              sex == ActressSexFilter.domesticFemale)) {
         conditions.add("COALESCE(NULLIF(sex,''),'female') = 'female'");
+      }
+      if (sex == ActressSexFilter.domesticFemale) {
+        final (domSql, domArgs) = slim
+            ? actressSlimDomesticCategoryCondition('actresses.name')
+            : actressDomesticCategoryCondition('actresses.name');
+        args.addAll(domArgs);
+        conditions.add(domSql);
       }
       if (tag.isNotEmpty) {
         // 2026-11-24 册别筛按视频主分类计数（guochang 口径，
@@ -4161,6 +4248,14 @@ class MemoryActressDatabase implements ActressDatabase {
     ActressSexFilter.all => true,
     ActressSexFilter.female => person.sex == 'female',
     ActressSexFilter.male => person.sex == 'male',
+    // 国产女优（内存版）：女 + 名下有分类含「国产」的作品。
+    ActressSexFilter.domesticFemale =>
+      person.sex == 'female' &&
+          _works.values.any(
+            (work) =>
+                work.personId == person.localId &&
+                work.category.contains('国产'),
+          ),
   };
 
   bool _queryMatches(ActressPerson person, String query) {

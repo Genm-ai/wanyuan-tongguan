@@ -441,6 +441,39 @@ void main() {
       expect(await db.countPersons(sex: ActressSexFilter.all, query: '演员'), 2);
     });
 
+    test('国产女优只留名下有国产类作品的女优', () async {
+      Future<void> seed(String name, String sex, String category) async {
+        final person = (await db.upsertRosterPerson(
+          RosterPerson(
+            source: ActressRosterSourceId.chaoliu,
+            sourceId: 'dom-$name',
+            name: name,
+            sex: sex,
+          ),
+        ))!;
+        await db.upsertWorks(person.localId, [
+          RosterFilm(code: 'DOM-$name', category: category),
+        ]);
+      }
+
+      await seed('国产甲', 'female', '国产原创');
+      await seed('国产乙', 'female', '国产');
+      await seed('日本丙', 'female', '有码');
+      await seed('国产男丁', 'male', '国产视频');
+      final domestic = await db.listPersons(
+        sex: ActressSexFilter.domesticFemale,
+        sort: ActressSort.nameAsc,
+        query: '',
+        offset: 0,
+        limit: 10,
+      );
+      expect(domestic.map((p) => p.displayName), ['国产乙', '国产甲']);
+      expect(
+        await db.countPersons(sex: ActressSexFilter.domesticFemale, query: ''),
+        2,
+      );
+    });
+
     test('排行只保留最好名次', () async {
       final person = (await db.upsertRosterPerson(
         const RosterPerson(

@@ -306,7 +306,10 @@ String actressTitleKey(String title) => title.toLowerCase().replaceAll(
 );
 
 /// 性别筛选：与浏览列表、排行榜同一口径。
-enum ActressSexFilter { all, female, male }
+/// [domesticFemale] 国产女优（2026-12-16 用户令，摆在男优/女优旁）：
+/// 非男优且名下有分类含「国产」的作品（国产/国产原创/国产视频/
+/// 国产剧情/国产自拍等都算，不只精确「国产」一类）。
+enum ActressSexFilter { all, female, male, domesticFemale }
 
 /// 浏览排序：作品数从多到少，或名字升序，或最近更新（入库作品里
 /// 最新作品日期倒序，无入库作品的人沉底）。
