@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:fqapp/services/fxp/fxp_package.dart';
 import 'package:fqapp/services/fxp/plugin_market_store.dart';
 
@@ -60,19 +61,18 @@ void main() {
   });
 
   test('Hope 插件条目可装、不误判 idj、按内容分类归区', () {
-    MarketPluginEntry entry(String category) =>
-        MarketPluginEntry.fromJson({
-          'pluginId': 'com.fanren.plugin.hope.jable',
-          'name': '🔞Jable（Hope）',
-          'version': '1.2.12',
-          'url': 'packages/hope/jable.zip',
-          'format': 'hope',
-          'sha256': '',
-          'size': 13023,
-          'stations': 1,
-          'category': category,
-          'updatedAt': '2026-12-15',
-        })!;
+    MarketPluginEntry entry(String category) => MarketPluginEntry.fromJson({
+      'pluginId': 'com.fanren.plugin.hope.jable',
+      'name': '🔞Jable（Hope）',
+      'version': '1.2.12',
+      'url': 'packages/hope/jable.zip',
+      'format': 'hope',
+      'sha256': '',
+      'size': 13023,
+      'stations': 1,
+      'category': category,
+      'updatedAt': '2026-12-15',
+    })!;
     final film = entry('影视');
     expect(film.isHope, isTrue);
     expect(film.isIdj, isFalse);
@@ -111,5 +111,80 @@ void main() {
     expect(marketIndexIsStale('2026-12-15', '2026-12-14'), isFalse);
     expect(marketIndexIsStale('', '2026-12-15'), isFalse);
     expect(marketIndexIsStale('2026-12-14', ''), isFalse);
+  });
+
+  group('插件更新全部自动安装（2026-12-16 用户令）', () {
+    MarketPluginEntry entry(String id, String version) =>
+        MarketPluginEntry.fromJson({
+          'pluginId': 'com.fanren.plugin.hope.$id',
+          'name': id,
+          'version': version,
+          'url': 'packages/hope/$id.zip',
+          'format': 'hope',
+          'sha256': '',
+          'size': 1,
+          'stations': 1,
+          'category': '影视',
+          'updatedAt': '2026-12-16',
+        })!;
+
+    test('只收已装且有更新的：没装/同版/旧版不自动装', () {
+      final entries = [
+        entry('upd', '2.0.0'),
+        entry('fresh', '2.0.0'),
+        entry('same', '1.0.0'),
+        entry('older', '0.9.0'),
+      ];
+      final targets = marketAutoUpdateTargets(entries, {
+        'com.fanren.plugin.hope.upd': '1.0.0',
+        'com.fanren.plugin.hope.same': '1.0.0',
+        'com.fanren.plugin.hope.older': '1.0.0',
+      });
+      expect(targets.map((e) => e.name), ['upd']);
+    });
+
+    test('全部串行自动装完，失败退避期内不重复下载', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({
+        'fxp_market_installed_v1': jsonEncode({
+          'com.fanren.plugin.hope.good': '1.0.0',
+          'com.fanren.plugin.hope.bad': '1.0.0',
+          'com.fanren.plugin.hope.same': '2.0.0',
+        }),
+      });
+      final attempted = <String>[];
+      PluginMarketStore.autoUpdateInstallForTest = (entry) async {
+        attempted.add(entry.name);
+        if (entry.name == 'bad') {
+          return const MarketInstallOutcome(ok: false, message: '下载失败');
+        }
+        // 真 install 会把已装账升到市场版，假动作同口径。
+        final prefs = await SharedPreferences.getInstance();
+        final installed =
+            jsonDecode(prefs.getString('fxp_market_installed_v1')!)
+                as Map<String, dynamic>;
+        installed[entry.pluginId] = entry.version;
+        await prefs.setString('fxp_market_installed_v1', jsonEncode(installed));
+        return const MarketInstallOutcome(ok: true, message: '已更新');
+      };
+      addTearDown(() => PluginMarketStore.autoUpdateInstallForTest = null);
+      final entries = [
+        entry('good', '2.0.0'),
+        entry('bad', '2.0.0'),
+        entry('same', '2.0.0'),
+        entry('fresh', '2.0.0'),
+      ];
+      final store = PluginMarketStore.instance;
+      final first = await store.autoInstallUpdates(entries: entries);
+      expect(first.updatedNames, ['good']);
+      expect(first.failedNames, ['bad']);
+      expect(attempted, ['bad', 'good']); // 按名称稳定序串行全装
+      // 紧接着再触发：good 已是新版、bad 在退避期，不重复下载。
+      final second = await store.autoInstallUpdates(entries: entries);
+      expect(second.updated, 0);
+      expect(second.failed, 0);
+      expect(second.skipped, 1);
+      expect(attempted, ['bad', 'good']);
+    });
   });
 }

@@ -139,6 +139,10 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
   /// 上一次一键安装的结果。页面被关掉也不丢，下次进市场先弹一次。
   static MarketBulkInstallSummary? _pendingBulkSummary;
 
+  /// 自动更新正在后台装（2026-12-16 用户令有更新全部自动
+  /// 安装）：只防本页重复触发与重复提示，store 侧另有单飞。
+  bool _autoUpdating = false;
+
   @override
   void initState() {
     super.initState();
@@ -172,7 +176,12 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
       });
       // 本地缓存先出结果、页面立刻可用；再用空闲时间静默刷一次索引，
       // 有新插件才重建界面（网络慢的时候不再干等转圈）。
-      if (!refresh) unawaited(_silentRefresh());
+      if (!refresh) {
+        unawaited(_silentRefresh());
+      } else {
+        // 手动刷新拉到新索引：有更新的已装插件全部自动安装。
+        unawaited(_autoInstallUpdates(entries));
+      }
     } catch (_) {
       if (!mounted) return;
       setState(() => _loading = false);
@@ -185,16 +194,55 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
       final entries = await _store.load(refresh: true);
       final installed = await _store.installedVersions();
       if (!mounted) return;
+      // 条目数没变但某个插件升了版也要认：按 id+版本比对，
+      // 旧口径只比个数，插件更新会被当没变化吞掉。
+      String signature(List<MarketPluginEntry> list) =>
+          list.map((e) => '${e.pluginId}@${e.version}').join('|');
       final changed =
-          entries.length != _entries.length ||
-          installed.length != _installed.length;
-      if (!changed) return;
-      setState(() {
-        _entries = entries;
-        _installed = installed;
-      });
+          signature(entries) != signature(_entries) ||
+          installed.length != _installed.length ||
+          installed.entries.any((e) => _installed[e.key] != e.value);
+      if (changed) {
+        setState(() {
+          _entries = entries;
+          _installed = installed;
+        });
+      }
+      // 有更新插件全部自动安装（2026-12-16 用户令）：进市场
+      // 静默刷新到新索引后后台串行装完，不逐个等用户点更新。
+      unawaited(_autoInstallUpdates(entries));
     } catch (_) {
       // 静默刷新失败就继续用缓存，不打扰用户。
+    }
+  }
+
+  /// 后台自动安装全部插件更新：装完刷新已装版本并提示一句；
+  /// 没更新/全在失败退避期就静默，不打扰。离开页面也照装
+  /// （store 单飞跑完），回来时已装版本已是新版。
+  Future<void> _autoInstallUpdates(List<MarketPluginEntry> entries) async {
+    if (_autoUpdating) return;
+    _autoUpdating = true;
+    try {
+      final summary = await _store.autoInstallUpdates(entries: entries);
+      if (!mounted) return;
+      if (summary.updated == 0 && summary.failed == 0) return;
+      final installed = await _store.installedVersions();
+      if (!mounted) return;
+      setState(() => _installed = installed);
+      final parts = <String>[
+        if (summary.updated > 0) '已自动更新 ${summary.updated} 个插件',
+        if (summary.failed > 0) '${summary.failed} 个更新失败，稍后自动重试',
+      ];
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(parts.join('，')),
+          duration: const Duration(seconds: 3),
+        ),
+      );
+    } catch (_) {
+      // 自动更新失败不打扰，下次进市场/刷新再试。
+    } finally {
+      _autoUpdating = false;
     }
   }
 
@@ -329,7 +377,8 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
     );
   }
 
-  /// 一键安装：把当前筛选下所有「可装且未装」的插件串行装完。
+  /// 一键安装：把当前筛选下所有「可装且未装或有更新」的
+  /// 插件串行装完（有更新的也算要装，不留着等逐个点）。
   ///
   /// 串行是刻意的——每个包都要解压落盘、再把里面的站点注册进站点列表，
   /// 并发装会抢同一个解压目录；一次一个，进度也说得清是第几个。
@@ -341,12 +390,17 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
   Future<void> _installAll() async {
     if (_busyId.isNotEmpty || _bulkBusy) return;
     final targets = _visible
-        .where((entry) => entry.installable && !_isInstalled(entry))
+        .where(
+          (entry) =>
+              entry.installable &&
+              (!_isInstalled(entry) ||
+                  marketHasUpdate(entry, _installed[entry.pluginId])),
+        )
         .toList(growable: false);
     if (targets.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('这里没有要装的插件，都已经装过了'),
+          content: Text('这里没有要装或要更新的插件，都已经是最新了'),
           duration: Duration(seconds: 2),
         ),
       );
@@ -1479,7 +1533,10 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
                       if (marketIsNew(
                         entry,
                         installedVersion: _installed[entry.pluginId],
-                      )) ...[_newBadge(), const SizedBox(width: 5)],
+                      )) ...[
+                        _newBadge(),
+                        const SizedBox(width: 5),
+                      ],
                       Expanded(
                         child: Text(
                           entry.name,
@@ -1494,10 +1551,8 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
                             : 'v${_installed[entry.pluginId] ?? entry.version}',
                         style: TextStyle(
                           fontSize: 10,
-                          color: marketHasUpdate(
-                                entry,
-                                _installed[entry.pluginId],
-                              )
+                          color:
+                              marketHasUpdate(entry, _installed[entry.pluginId])
                               ? const Color(0xFF22C55E)
                               : moyiMutedNow,
                         ),

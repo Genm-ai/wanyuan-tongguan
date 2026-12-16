@@ -150,8 +150,7 @@ class MarketPluginEntry {
   /// 插件市场安装）：原样 zip（manifest.json + main.js），
   /// format='hope'、pluginId 形态段 hope，装进 Hope 仓库
   /// 由 QuickJS 桥原样运行，登记成站口径与本地导入一致。
-  bool get isHope =>
-      format == 'hope' || fxpKindOfPluginId(pluginId) == 'hope';
+  bool get isHope => format == 'hope' || fxpKindOfPluginId(pluginId) == 'hope';
 
   /// Hope 包的站 id（pluginId 尾段 = manifest id）。
   String get hopeId => pluginId.split('.').last;
@@ -320,6 +319,45 @@ bool marketHasUpdate(MarketPluginEntry entry, String? installedVersion) {
   return compareMarketVersions(entry.version, installed) > 0;
 }
 
+/// 自动更新目标（2026-12-16 用户令「插件市场里面的安装只要有
+/// 更新插件全部自动安装」）：只认已装且市场版更新、可真正安装
+/// 的条目，全部收齐（不分分类/搜索筛选）；没装的新插件不自动
+/// 装（那是一键安装的事），同版/旧版/不可装不碰。按名称稳定
+/// 排，串行逐个装时进度与日志都说得清。
+List<MarketPluginEntry> marketAutoUpdateTargets(
+  Iterable<MarketPluginEntry> entries,
+  Map<String, String> installed,
+) {
+  final targets = entries
+      .where(
+        (entry) =>
+            entry.installable &&
+            marketHasUpdate(entry, installed[entry.pluginId]),
+      )
+      .toList();
+  targets.sort((a, b) => a.name.compareTo(b.name));
+  return targets;
+}
+
+/// 一轮自动更新的结果（界面据此刷新已装版本/给一句提示）。
+class MarketAutoUpdateSummary {
+  const MarketAutoUpdateSummary({
+    this.updatedNames = const <String>[],
+    this.failedNames = const <String>[],
+    this.skipped = 0,
+  });
+
+  final List<String> updatedNames;
+  final List<String> failedNames;
+
+  /// 本轮因刚失败过（退避期内）跳过的个数，下轮再试。
+  final int skipped;
+
+  int get updated => updatedNames.length;
+  int get failed => failedNames.length;
+  bool get changed => updated > 0;
+}
+
 /// 是否打绿色「新」标签：已装可更新，或 updatedAt 在近期窗口内
 /// （含今天；未来日期按新算，索引时钟偏差不惩罚条目）。
 bool marketIsNew(
@@ -386,6 +424,35 @@ class PluginMarketStore {
 
   static const String _cacheKey = 'fxp_market_cache_v1';
   static const String _installedKey = 'fxp_market_installed_v1';
+
+  /// 自动更新失败退避账：`pluginId@version` → 上次尝试毫秒。
+  /// 同一新版刚装失败（断网/包坏）半小时内不反复下载刷屏，
+  /// 手动点「更新」不受退避限制；新版号一变立刻可再试。
+  static const String _autoUpdateAttemptsKey =
+      'fxp_market_auto_update_attempts_v1';
+  static const Duration _autoUpdateRetryDelay = Duration(minutes: 30);
+
+  /// 市场装/卸串行队列：自动更新在后台跑时，用户手动装/卸
+  /// 同一插件不能并发抢同一落盘与已装账，全部排队逐个来。
+  Future<void> _mutationTail = Future<void>.value();
+
+  /// 正在跑的自动更新轮次（单飞：进市场/刷新重复触发只跑一轮）。
+  Future<MarketAutoUpdateSummary>? _autoUpdateFuture;
+
+  /// 测试注入自动更新的单装动作（免真下载）；为空走真 install。
+  @visibleForTesting
+  static Future<MarketInstallOutcome> Function(MarketPluginEntry entry)?
+  autoUpdateInstallForTest;
+
+  /// 测试注入当前时间（退避单测用）。
+  @visibleForTesting
+  static DateTime Function()? autoUpdateNowForTest;
+
+  Future<T> _serialized<T>(Future<T> Function() action) {
+    final result = _mutationTail.then((_) => action());
+    _mutationTail = result.then<void>((_) {}, onError: (_) {});
+    return result;
+  }
 
   /// 合集/核心包装进来的模块 id 账：pluginId → [模块 id]，
   /// 卸载时按账删模块（随包内置模块只关模式不删文件）。
@@ -534,7 +601,12 @@ class PluginMarketStore {
     }
   }
 
-  ({String name, List<MarketPluginEntry> plugins, int minShellVersion, String updatedAt})?
+  ({
+    String name,
+    List<MarketPluginEntry> plugins,
+    int minShellVersion,
+    String updatedAt,
+  })?
   _parseIndexText(String text) {
     try {
       final decoded = jsonDecode(text);
@@ -564,7 +636,12 @@ class PluginMarketStore {
   }
 
   void _applyParsed(
-    ({String name, List<MarketPluginEntry> plugins, int minShellVersion, String updatedAt})
+    ({
+      String name,
+      List<MarketPluginEntry> plugins,
+      int minShellVersion,
+      String updatedAt,
+    })
     parsed,
   ) {
     _indexName = parsed.name;
@@ -609,10 +686,93 @@ class PluginMarketStore {
   Future<MarketInstallOutcome> install(
     MarketPluginEntry entry, {
     MarketProgress? onProgress,
+  }) {
+    return _serialized(() async {
+      final outcome = await _installInner(entry, onProgress: onProgress);
+      await _verifyLiveBuiltinAfterMarketChange();
+      return outcome;
+    });
+  }
+
+  /// 自动安装全部插件更新（2026-12-16 用户令）：刷新索引后
+  /// 已装插件只要市场有更新版，后台串行逐个装完，不等用户
+  /// 逐个点「更新」。单飞（重复触发共用同一轮）；单个失败
+  /// 不拖死整轮，记退避半小时后下轮再试；没装的新插件
+  /// 不自动装。返回本轮装好/失败清单供界面刷新与提示。
+  Future<MarketAutoUpdateSummary> autoInstallUpdates({
+    List<MarketPluginEntry>? entries,
+  }) {
+    final running = _autoUpdateFuture;
+    if (running != null) return running;
+    final future = _autoInstallUpdatesInner(entries: entries);
+    _autoUpdateFuture = future;
+    return future.whenComplete(() {
+      if (identical(_autoUpdateFuture, future)) _autoUpdateFuture = null;
+    });
+  }
+
+  Future<MarketAutoUpdateSummary> _autoInstallUpdatesInner({
+    List<MarketPluginEntry>? entries,
   }) async {
-    final outcome = await _installInner(entry, onProgress: onProgress);
-    await _verifyLiveBuiltinAfterMarketChange();
-    return outcome;
+    final list = entries ?? await load(refresh: true);
+    if (blockedMessage.isNotEmpty) return const MarketAutoUpdateSummary();
+    final installed = await installedVersions();
+    final targets = marketAutoUpdateTargets(list, installed);
+    if (targets.isEmpty) return const MarketAutoUpdateSummary();
+    final now = (autoUpdateNowForTest ?? DateTime.now)();
+    final attempts = await _readAutoUpdateAttempts();
+    final updatedNames = <String>[];
+    final failedNames = <String>[];
+    var skipped = 0;
+    for (final entry in targets) {
+      final attemptKey = '${entry.pluginId}@${entry.version}';
+      final lastMs = attempts[attemptKey] ?? 0;
+      if (lastMs > 0 &&
+          now.millisecondsSinceEpoch - lastMs <
+              _autoUpdateRetryDelay.inMilliseconds) {
+        skipped++;
+        continue;
+      }
+      attempts[attemptKey] = now.millisecondsSinceEpoch;
+      await _writeAutoUpdateAttempts(attempts);
+      MarketInstallOutcome outcome;
+      try {
+        final forTest = autoUpdateInstallForTest;
+        outcome = forTest != null ? await forTest(entry) : await install(entry);
+      } catch (_) {
+        outcome = const MarketInstallOutcome(ok: false, message: '自动更新失败');
+      }
+      if (outcome.ok) {
+        updatedNames.add(entry.name);
+        attempts.remove(attemptKey);
+        await _writeAutoUpdateAttempts(attempts);
+      } else {
+        failedNames.add(entry.name);
+      }
+    }
+    return MarketAutoUpdateSummary(
+      updatedNames: updatedNames,
+      failedNames: failedNames,
+      skipped: skipped,
+    );
+  }
+
+  Future<Map<String, int>> _readAutoUpdateAttempts() async {
+    try {
+      final raw = (await _prefs).getString(_autoUpdateAttemptsKey);
+      if (raw == null || raw.isEmpty) return <String, int>{};
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return decoded.map((k, v) => MapEntry('$k', v is num ? v.toInt() : 0));
+      }
+    } catch (_) {}
+    return <String, int>{};
+  }
+
+  Future<void> _writeAutoUpdateAttempts(Map<String, int> value) async {
+    try {
+      await (await _prefs).setString(_autoUpdateAttemptsKey, jsonEncode(value));
+    } catch (_) {}
   }
 
   Future<MarketInstallOutcome> _installInner(
@@ -886,16 +1046,15 @@ class PluginMarketStore {
       final names = result.installed.map((m) => m.name).join('、');
       return MarketInstallOutcome(
         ok: true,
-        message: '已安装 Hope 插件「$names」'
+        message:
+            '已安装 Hope 插件「$names」'
             '${result.skipped > 0 ? '（${result.skipped} 个试加载失败已跳过）' : ''}',
         addedSites: result.installed.length,
       );
     } catch (error) {
       return MarketInstallOutcome(
         ok: false,
-        message: error is HopePluginFailure
-            ? error.message
-            : 'Hope 插件安装失败',
+        message: error is HopePluginFailure ? error.message : 'Hope 插件安装失败',
       );
     }
   }
@@ -1147,12 +1306,15 @@ class PluginMarketStore {
   /// 从链接/文本装插件（市场右上角「+」）：
   /// - http(s) 链接先当插件源（订阅列表）加；不是源再按远程插件包下载安装
   /// - 其它文本按 `.idjplugin` 包直接装
-  Future<MarketInstallOutcome> installFromText(String raw) async {
+  Future<MarketInstallOutcome> installFromText(String raw) {
     // 链接/文本导入此前绕过装后复验（idj 站点插件同属
-    // 装站点插件主症面），与 install 同收口。
-    final outcome = await _installFromTextInner(raw);
-    await _verifyLiveBuiltinAfterMarketChange();
-    return outcome;
+    // 装站点插件主症面），与 install 同收口；同走串行队列，
+    // 不与后台自动更新并发抢落盘。
+    return _serialized(() async {
+      final outcome = await _installFromTextInner(raw);
+      await _verifyLiveBuiltinAfterMarketChange();
+      return outcome;
+    });
   }
 
   Future<MarketInstallOutcome> _installFromTextInner(String raw) async {
@@ -1208,15 +1370,15 @@ class PluginMarketStore {
 
   /// 卸载：把装进来的站点从站点表里摘掉（站点按插件前缀登记）。
   /// 卸合集/直播包同样可能冲直播表，卸后同收口验齐内置。
-  Future<MarketInstallOutcome> uninstall(MarketPluginEntry entry) async {
-    final outcome = await _uninstallInner(entry);
-    await _verifyLiveBuiltinAfterMarketChange();
-    return outcome;
+  Future<MarketInstallOutcome> uninstall(MarketPluginEntry entry) {
+    return _serialized(() async {
+      final outcome = await _uninstallInner(entry);
+      await _verifyLiveBuiltinAfterMarketChange();
+      return outcome;
+    });
   }
 
-  Future<MarketInstallOutcome> _uninstallInner(
-    MarketPluginEntry entry,
-  ) async {
+  Future<MarketInstallOutcome> _uninstallInner(MarketPluginEntry entry) async {
     if (entry.fxpKind == 'module') {
       await ActressModuleGate.setInstalled(false);
     }
