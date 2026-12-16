@@ -277,11 +277,11 @@ test('Mini App：/panel 页面路由四页签', async () => {
   // 皇帝频道入口卡（订阅中心）：文案+频道链接齐。
   assert.ok(html.includes('皇帝频道 · 写源成品推送'));
   assert.ok(html.includes('https://t.me/+Id3ju1lRw14xMDA1'));
-  // 下载个人版不许当网页打开：TG 原生 downloadFile/同页附件下载，
-  // 兜底不拿发布页冒充；网页版入口在下载个人版下面单独一行。
-  assert.ok(html.includes('downloadFile'));
-  assert.ok(!html.includes('openLink(d.url)'));
-  assert.ok(html.includes("window.__dlDirectUrl = r.apk ? r.apk.url : '';"));
+  // 面板点下载个人版不弹下载框、不直接下包：只触发机器人
+  // 私发须知（照参考视频）；网页版入口在下载个人版下面单独一行。
+  assert.ok(!html.includes('downloadFile'));
+  assert.ok(!html.includes('__dlDirectUrl'));
+  assert.ok(html.includes('下载须知已由机器人私发给你'));
   assert.ok(html.indexOf('下载个人版') < html.indexOf('网页版'));
   assert.ok(html.includes('openWebPanel'));
   const ping = await (await handleRequest(get('/api/ping'), env,
@@ -2094,6 +2094,11 @@ test('个人版全链：机器人同意→下载链接→注入包→首启 clai
   const btn = sent.map((m) => m.payload.reply_markup?.inline_keyboard)
     .filter(Boolean).flat(2).find((b) => b.url?.includes('/dl/pkg?t='));
   assert.ok(btn, '应私发个人版下载链接');
+  // 机器人回复带生成步骤与更新要点。
+  const texts = sent.map((m) => m.payload.text ?? '').join('\n');
+  assert.match(texts, /正在准备个人版本/);
+  assert.match(texts, /写入个人标识/);
+  assert.match(texts, /检查安装包完整性/);
 
   // 打开链接 → 注入个人标识的 APK。
   const dlRes = await handleRequest(get(new URL(btn.url).pathname +
@@ -2126,4 +2131,21 @@ test('个人版全链：机器人同意→下载链接→注入包→首启 clai
     device_id: device, package_token: 'AAAA.BBBB',
   }), env, deps)).json();
   assert.equal(forged.reason, 'invalid_package');
+});
+
+test('面板点下载个人版：只触发机器人私发须知，面板不回下载链接', async () => {
+  const { env } = await makeEnv();
+  const sent = [];
+  const deps = { fetch: makeFetch({ sent }), now: () => 1_700_000_000 };
+  const initData = await makeInitData('test-bot-token', { id: 42 }, 1_700_000_000);
+  const data = await (await handleRequest(
+    req('/api/download-personal', { initData }), env, deps)).json();
+  assert.equal(data.ok, true);
+  assert.equal(data.sent, true);
+  assert.equal(data.url, undefined);
+  const notice = sent.find((m) => (m.payload.text ?? '').includes('下载须知'));
+  assert.ok(notice, '机器人应私发下载须知');
+  assert.equal(notice.payload.chat_id, 42);
+  assert.ok(notice.payload.reply_markup.inline_keyboard.flat()
+    .some((b) => b.callback_data === 'dl_agree'));
 });
