@@ -3989,8 +3989,15 @@ async function handleRequestInner(request, env, deps = {}) {
   // workflow inputs。发完 build-done 清任务防重放。
   if (url.pathname === '/internal/build-job' ||
       url.pathname === '/internal/build-done') {
-    if (!env.INTERNAL_SECRET ||
-        request.headers.get('x-internal-secret') !== env.INTERNAL_SECRET) {
+    // 云构建专用密钥 BUILD_INTERNAL_SECRET 与仓库 Secret
+    // INTERNAL_SECRET 同值配对；也认既有 INTERNAL_SECRET。
+    // 单独配对是不轮换签名代理共用的 INTERNAL_SECRET。
+    const presented = request.headers.get('x-internal-secret');
+    const okSecret = presented &&
+      (presented === env.INTERNAL_SECRET ||
+       (env.BUILD_INTERNAL_SECRET &&
+        presented === env.BUILD_INTERNAL_SECRET));
+    if (!okSecret) {
       return json({ error: 'forbidden' }, 403);
     }
     const taskId = String(body.task_id ?? '');
