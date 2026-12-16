@@ -218,7 +218,14 @@ class PanActressWorksPage extends StatelessWidget {
     required this.works,
     required this.onTapWork,
     this.onLongPressWork,
+    this.embedded = false,
+    this.onClose,
   });
+
+  /// 当前页内嵌形态（2026-12-16 用户令：点女优头像不跳转、
+  /// 当前页看作品）：不套 Scaffold/AppBar，顶部留返回行。
+  final bool embedded;
+  final VoidCallback? onClose;
 
   final PanMediaWallEntry person;
   final List<PanMediaWallEntry> works;
@@ -228,95 +235,125 @@ class PanActressWorksPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final name = panActressPersonName(person);
-    return Scaffold(
-      appBar: AppBar(title: Text(name)),
-      body: works.isEmpty
-          ? Center(
-              key: const ValueKey('pan-actress-works-empty'),
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Text(
-                  '网盘里还没关联到$name的作品\n刮削到她的番号后会自动出现在这里',
-                  textAlign: TextAlign.center,
+    final body = works.isEmpty
+        ? Center(
+            key: const ValueKey('pan-actress-works-empty'),
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text(
+                '网盘里还没关联到$name的作品\n刮削到她的番号后会自动出现在这里',
+                textAlign: TextAlign.center,
+              ),
+            ),
+          )
+        : CustomScrollView(
+            key: const ValueKey('pan-actress-works-grid'),
+            slivers: [
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                    homeGutter,
+                    12,
+                    homeGutter,
+                    4,
+                  ),
+                  child: Text(
+                    '网盘作品 ${works.length} 部',
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
                 ),
               ),
-            )
-          : CustomScrollView(
-              key: const ValueKey('pan-actress-works-grid'),
-              slivers: [
-                SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(
-                      homeGutter,
-                      12,
-                      homeGutter,
-                      4,
-                    ),
-                    child: Text(
-                      '网盘作品 ${works.length} 部',
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ),
-                SliverPadding(
-                  padding: const EdgeInsets.all(homeGutter),
-                  sliver: SliverLayoutBuilder(
-                    builder: (context, constraints) {
-                      const columns = 3;
-                      final cardWidth =
-                          (constraints.crossAxisExtent -
-                              (columns - 1) * homeGridGap) /
-                          columns;
-                      final scaler = MediaQuery.textScalerOf(context);
-                      return SliverGrid(
-                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: columns,
-                          crossAxisSpacing: homeGridGap,
-                          mainAxisSpacing: 20,
-                          mainAxisExtent: homeCardExtent(
-                            context,
-                            cardWidth,
-                            scaler,
-                          ),
+              SliverPadding(
+                padding: const EdgeInsets.all(homeGutter),
+                sliver: SliverLayoutBuilder(
+                  builder: (context, constraints) {
+                    const columns = 3;
+                    final cardWidth =
+                        (constraints.crossAxisExtent -
+                            (columns - 1) * homeGridGap) /
+                        columns;
+                    final scaler = MediaQuery.textScalerOf(context);
+                    return SliverGrid(
+                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: columns,
+                        crossAxisSpacing: homeGridGap,
+                        mainAxisSpacing: 20,
+                        mainAxisExtent: homeCardExtent(
+                          context,
+                          cardWidth,
+                          scaler,
                         ),
-                        delegate: SliverChildBuilderDelegate((context, index) {
-                          final work = works[index];
-                          final code = panWorkCodeOf(work);
-                          return GestureDetector(
+                      ),
+                      delegate: SliverChildBuilderDelegate((context, index) {
+                        final work = works[index];
+                        final code = panWorkCodeOf(work);
+                        return GestureDetector(
+                          key: ValueKey(
+                            'pan-actress-work-wrap-${work.itemKey}',
+                          ),
+                          behavior: HitTestBehavior.deferToChild,
+                          onLongPress: onLongPressWork == null
+                              ? null
+                              : () => onLongPressWork!(work),
+                          child: HomeMediaCard(
                             key: ValueKey(
-                              'pan-actress-work-wrap-${work.itemKey}',
+                              'pan-actress-work-card-${work.itemKey}',
                             ),
-                            behavior: HitTestBehavior.deferToChild,
-                            onLongPress: onLongPressWork == null
-                                ? null
-                                : () => onLongPressWork!(work),
-                            child: HomeMediaCard(
-                              key: ValueKey(
-                                'pan-actress-work-card-${work.itemKey}',
-                              ),
-                              item: MediaItem(
-                                id: work.itemId,
-                                title: work.title,
-                                cover: work.cover,
-                                author: '',
-                                badge: code,
-                                ep: panWallSubtitle(work) ?? code,
-                                kind: 'film',
-                              ),
-                              coverWidth: cardWidth,
-                              onTap: () => onTapWork(work),
+                            item: MediaItem(
+                              id: work.itemId,
+                              title: work.title,
+                              cover: work.cover,
+                              author: '',
+                              badge: code,
+                              ep: panWallSubtitle(work) ?? code,
+                              kind: 'film',
                             ),
-                          );
-                        }, childCount: works.length),
-                      );
-                    },
+                            coverWidth: cardWidth,
+                            onTap: () => onTapWork(work),
+                          ),
+                        );
+                      }, childCount: works.length),
+                    );
+                  },
+                ),
+              ),
+            ],
+          );
+    if (embedded) {
+      return Column(
+        key: const ValueKey('pan-actress-works-inline'),
+        children: [
+          Row(
+            children: [
+              IconButton(
+                key: const ValueKey('pan-actress-works-inline-back'),
+                tooltip: '返回列表',
+                icon: const Icon(Icons.arrow_back_rounded),
+                onPressed: onClose,
+              ),
+              Expanded(
+                child: Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
-              ],
-            ),
+              ),
+            ],
+          ),
+          Expanded(child: body),
+        ],
+      );
+    }
+    return Scaffold(
+      appBar: AppBar(title: Text(name)),
+      body: body,
     );
   }
 }

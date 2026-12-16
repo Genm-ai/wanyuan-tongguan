@@ -12,6 +12,7 @@ import 'actress_av_style.dart';
 import 'actress_avatar.dart';
 import 'actress_database.dart';
 import 'actress_detail_page.dart';
+import 'actress_inline_works.dart';
 import 'javdb_api.dart';
 import 'javdb_actress_merge.dart';
 import 'javdb_view.dart';
@@ -39,7 +40,6 @@ import 'actress_adapter_repository.dart';
 import 'actress_adapter_store.dart';
 import 'actress_adapter_player.dart';
 import 'actress_adapter_http.dart';
-import 'actress_nvku_page.dart';
 import 'actress_roster_sources.dart';
 
 /// 女优库浏览页：人物列表 + 搜索/性别筛选/排序 + 同步横幅。
@@ -203,6 +203,30 @@ class _ActressListPageState extends State<ActressListPage> {
   /// 预览，静态 marquee 滚动。未导入数据库整条隐藏。
   var _stripPersons = <ActressPerson>[];
   String? _stripKey;
+
+  /// 当前页看作品（2026-12-16 用户令：点女优头像不跳转、
+  /// 当前页看作品）：点头像/卡不推新路由，把她的作品摆进
+  /// 本页与名单 IndexedStack 同页切换（名单保活），返回行/
+  /// 系统返回关作品即回原名单、滚动位置不丢。
+  /// 三路互斥：本地人物 / JavDB 演员 / MissAV 按名。
+  ActressPerson? _inlinePerson;
+  JavdbActor? _inlineJavdbActor;
+  String? _inlineMissavName;
+
+  bool get _inlineOpen =>
+      _inlinePerson != null ||
+      _inlineJavdbActor != null ||
+      _inlineMissavName != null;
+
+  void _closeInlineWorks() {
+    if (!_inlineOpen) return;
+    setState(() {
+      _inlinePerson = null;
+      _inlineJavdbActor = null;
+      _inlineMissavName = null;
+    });
+  }
+
   var _loading = true;
   var _loadingMore = false;
   var _hasMore = true;
@@ -403,9 +427,7 @@ class _ActressListPageState extends State<ActressListPage> {
     // 控制器抬代次，本页此前只靠宿主页换 key 重建，通知
     // 赶在主连接重读前或宿主不在时就停在超时/空态。直接
     // 订阅来源 revision，库一就绪就静默重读名单。
-    ActressDbSource.instance.revision.addListener(
-      _onLibrarySourceChanged,
-    );
+    ActressDbSource.instance.revision.addListener(_onLibrarySourceChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _consumeImportNotice();
     });
@@ -427,9 +449,7 @@ class _ActressListPageState extends State<ActressListPage> {
     widget.onLeadingChanged?.call(null);
     unawaited(_filmDbService?.close());
     _taskController.removeListener(_onTaskControllerChanged);
-    ActressDbSource.instance.revision.removeListener(
-      _onLibrarySourceChanged,
-    );
+    ActressDbSource.instance.revision.removeListener(_onLibrarySourceChanged);
     widget.store.removeListener(_onStoreChanged);
     _scrollController.dispose();
     widget.externalSearch?.removeListener(_onSearchChanged);
@@ -460,7 +480,7 @@ class _ActressListPageState extends State<ActressListPage> {
       countLabel: _overview == null
           ? '演员库'
           : '演员 ${_overview!.persons}（有作品 ${_overview!.personsWithWorks}）'
-              ' · 作品 ${_overview!.works}',
+                ' · 作品 ${_overview!.works}',
       current: _source,
       options: options,
       onPick: _setSiteFilter,
@@ -1323,18 +1343,14 @@ class _ActressListPageState extends State<ActressListPage> {
     }
   }
 
-  /// 点 MissAV 合并段的卡：落演员库主页按名搜她的作品。
+  /// 点 MissAV 合并段的卡：当前页按名看她的作品（本地有
+  /// 人内嵌详情、没人内嵌演员库按名搜作品），不跳转页面。
   void _openMissavActor(RosterPerson person) {
-    Navigator.push<void>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => ActressNvkuPage(
-          repository: widget.repository,
-          store: widget.store,
-          initialQuery: person.name,
-        ),
-      ),
-    );
+    setState(() {
+      _inlinePerson = null;
+      _inlineJavdbActor = null;
+      _inlineMissavName = person.name;
+    });
   }
 
   /// 名单重置后同步 JavDB 合并段：够格（默认浏览态）就重拉
@@ -1570,40 +1586,72 @@ class _ActressListPageState extends State<ActressListPage> {
   }
 
   void _openPerson(ActressPerson person) {
-    // 列表页的标签维度已于 2026-11-29 整维撤除，不再往详情
-    // 页传 initialTag；详情页自身的标签片与标签筛选照旧。
-    Navigator.push<void>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => ActressDetailPage(
-          localId: person.localId,
-          repository: widget.repository,
-          store: widget.store,
-          database: _db,
-          siteFilter: _source,
-          fallback: _fallback,
-          javdbClient: _javdbClient,
-        ),
-      ),
-    );
+    // 当前页看作品：内嵌详情覆盖名单，不推新路由。列表页
+    // 的标签维度已于 2026-11-29 整维撤除，不再往详情页传
+    // initialTag；详情页自身的标签片与标签筛选照旧。
+    setState(() {
+      _inlinePerson = person;
+      _inlineJavdbActor = null;
+      _inlineMissavName = null;
+    });
+  }
+
+  /// 当前页作品覆盖层（三路互斥，见 [_inlineOpen]）。
+  Widget? _inlineWorks() {
+    final person = _inlinePerson;
+    if (person != null) {
+      return ActressDetailPage(
+        key: ValueKey('actress-inline-person-${person.localId}'),
+        localId: person.localId,
+        repository: widget.repository,
+        store: widget.store,
+        database: _db,
+        siteFilter: _source,
+        fallback: _fallback,
+        javdbClient: _javdbClient,
+        embedded: true,
+        onClose: _closeInlineWorks,
+      );
+    }
+    final actor = _inlineJavdbActor;
+    if (actor != null) {
+      return JavdbActorPage(
+        key: ValueKey('actress-inline-javdb-${actor.id}'),
+        actor: actor,
+        client: _javdbClient,
+        repository: widget.repository,
+        store: widget.store,
+        database: _db,
+        embedded: true,
+        onClose: _closeInlineWorks,
+      );
+    }
+    final missavName = _inlineMissavName;
+    if (missavName != null) {
+      return ActressInlineWorks(
+        key: ValueKey('actress-inline-missav-$missavName'),
+        name: missavName,
+        repository: widget.repository,
+        store: widget.store,
+        database: _db,
+        fallback: _fallback,
+        javdbClient: _javdbClient,
+        onClose: _closeInlineWorks,
+      );
+    }
+    return null;
   }
 
   /// 点 JavDB 合并段的演员卡：进 JavDB 演员页（页内按归一
   /// 名字匹配本地库女优做作品层合并——本地有她时作品两边
   /// 合一、来源分开标清，与合并名单同一套口径）。
   void _openJavdbActor(JavdbActor actor) {
-    Navigator.push<void>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => JavdbActorPage(
-          actor: actor,
-          client: _javdbClient,
-          repository: widget.repository,
-          store: widget.store,
-          database: _db,
-        ),
-      ),
-    );
+    // 当前页看作品：内嵌 JavDB 演员页覆盖名单，不推新路由。
+    setState(() {
+      _inlinePerson = null;
+      _inlineJavdbActor = actor;
+      _inlineMissavName = null;
+    });
   }
   // 排行榜入口已随小奖杯删去（2026-11-29 用户令）：排行榜
   // 从女优库入口行的「排行榜」进（nvku 页），本页不再自带
@@ -1709,145 +1757,172 @@ class _ActressListPageState extends State<ActressListPage> {
     // 左上角信息上报给宿主（摆进宿主搜索行左侧，2026-11-29
     // 版式令）；独立模式（showTitle）不需要。
     if (!widget.showTitle) _reportLeading();
-    return Scaffold(
-      // 2026-12-02 真机实报修复：本页 Scaffold 原先没设底色、
-      // 默认吃主题 scaffoldBackgroundColor——浅色主题下是浅蓝
-      // 白 #EAF2F8，整片盖住宿主（女优库页）的 MoyiPageBack-
-      // ground 渐变，而本页文字全是 AvStyle 深底白字，结果
-      // 「白底白字看不见字」。改法：Scaffold 透明，内嵌时透
-      // 出宿主渐变（与页顶同底）；独立打开时 body 外层自铺
-      // 同款渐变（见 _withPageBackground）。
-      backgroundColor: Colors.transparent,
-      // 2026-11-21 用户令：内嵌进女优库区域时宿主已有自己的顶栏，
-      // 这里再渲染一个 AppBar 就是两条栏叠在一起（搜索框看着像压住了顶栏）。
-      // 内嵌时改由 _buildEmbeddedToolbar 提供一条置顶工具栏。
-      // 顶栏照活树改版走霓虹 AppBar（actressNeonAppBar）。
-      appBar: !widget.showTitle
-          ? null
-          : actressNeonAppBar(
-              toolbarHeight: 40,
-              title: widget.showTitle
-                  ? Text(
-                      overview == null
-                          ? '演员库'
-                          // 头顶人数只算有入库作品的人（2026-11-20 用户令：
-                          // 要入库才算），只有名册、还没入库作品的人不算。
-                          : '演员 ${overview.persons}（有作品 ${overview.personsWithWorks}）'
-                                ' · 作品 ${overview.works}',
-                    )
-                  : overview == null
-                  ? null
-                  : Text('演员 ${overview.persons}（有作品 '
-                              '${overview.personsWithWorks}）'),
-              actions: _toolbarActions(),
-            ),
-      body: Stack(
-        children: [
-          _withPageBackground(
-            Column(
-              children: [
-                if (!widget.showTitle) _buildEmbeddedToolbar(colors),
-                // 胶片轮播带（2026-12-08 用户令）：分类/导航行
-                // （_buildSexFilterRow）正上方，与影视区同一组件；
-                // 未导入数据库整条隐藏只给空态引导（下面细条）。
-                if (!_noLibraryDb) _buildFilmStrip(),
-                // 2026-11-22 用户令「把演员那一栏所有全部放最顶部」：全部/
-                // 女优/男优 + 排序这一排提到最顶，紧跟工具栏；原先它压在
-                // 绑定行、库瓦片、搜索框下面，要往下翻才够得着。
-                _buildSexFilterRow(),
-                // 2026-11-21 用户令：同步/叠加/现爬不再在顶栏排一排横幅，
-                // 全部收进右上角 ⚙️ 设置弹窗（弹窗里的“同步爬取”小窗可
-                // 随手收回，见 _openSettingsSheet）。
-                if (widget.showTitle)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
-                    child: _buildSearchField(),
-                  ),
-                // 名单页分类片行（「三册全部/中文字幕/…」整排）
-                // 已于 2026-12-02 按用户令整栏摘除：名单恒全量。
-                // 分类作品页改由演员库首页/详情页直达；站源作品
-                // 模式自己的分类行（下面那排）是作品翻页、不在此列。
-                // 「标签」维度已于 2026-11-29 整维撤除（详情页自
-                // 身的标签片不动）。
-                if (_siteWorksMode && _siteCategories.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
-                    child: SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        children: [
-                          for (final category in _siteCategories) ...[
-                            AvPill(
-                              key: ValueKey('site-category-${category.id}'),
-                              label: category.name,
-                              selected: _siteWorksCategory == category.id,
-                              onTap: () => _setSiteWorksCategory(category.id),
-                            ),
-                            const SizedBox(width: 8),
-                          ],
-                        ],
+    final inlineWorks = _inlineWorks();
+    // 当前页看作品时系统返回先关覆盖层回名单，不离开本页。
+    return PopScope(
+      canPop: inlineWorks == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _closeInlineWorks();
+      },
+      child: Scaffold(
+        // 2026-12-02 真机实报修复：本页 Scaffold 原先没设底色、
+        // 默认吃主题 scaffoldBackgroundColor——浅色主题下是浅蓝
+        // 白 #EAF2F8，整片盖住宿主（女优库页）的 MoyiPageBack-
+        // ground 渐变，而本页文字全是 AvStyle 深底白字，结果
+        // 「白底白字看不见字」。改法：Scaffold 透明，内嵌时透
+        // 出宿主渐变（与页顶同底）；独立打开时 body 外层自铺
+        // 同款渐变（见 _withPageBackground）。
+        backgroundColor: Colors.transparent,
+        // 2026-11-21 用户令：内嵌进女优库区域时宿主已有自己的顶栏，
+        // 这里再渲染一个 AppBar 就是两条栏叠在一起（搜索框看着像压住了顶栏）。
+        // 内嵌时改由 _buildEmbeddedToolbar 提供一条置顶工具栏。
+        // 顶栏照活树改版走霓虹 AppBar（actressNeonAppBar）。
+        appBar: !widget.showTitle
+            ? null
+            : actressNeonAppBar(
+                toolbarHeight: 40,
+                title: widget.showTitle
+                    ? Text(
+                        overview == null
+                            ? '演员库'
+                            // 头顶人数只算有入库作品的人（2026-11-20 用户令：
+                            // 要入库才算），只有名册、还没入库作品的人不算。
+                            : '演员 ${overview.persons}（有作品 ${overview.personsWithWorks}）'
+                                  ' · 作品 ${overview.works}',
+                      )
+                    : overview == null
+                    ? null
+                    : Text(
+                        '演员 ${overview.persons}（有作品 '
+                        '${overview.personsWithWorks}）',
                       ),
-                    ),
-                  ),
-                // 本地库未导入（2026-11-28 用户令）：导入引导降成名
-                // 单上方一条细条，不再整页只剩导入按钮——名单直接出
-                // JavDB 合并段（见 _buildList 的未导入分支）。
-                if (_noLibraryDb) _buildNoDbStrip(colors),
-                // 后台导入中（2026-11-25）：离开设置弹窗也看得见进度，
-                // 旧库照常能看能播；点取消就停（旧库不动）。
-                if (_sqlImportRunning)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
-                    child: Row(
-                      children: [
-                        const SizedBox.square(
-                          dimension: 14,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            _sqlImportProgress == null
-                                ? '正在后台导入数据库…（旧库照常能看能播）'
-                                : '正在后台导入数据库…已导入 '
-                                      '${_sqlImportProgress!.statements} 条'
-                                      '（${(_sqlImportProgress!.fraction * 100).toStringAsFixed(0)}%）',
-                            style: TextStyle(color: AvStyle.warm, fontSize: 12),
-                          ),
-                        ),
-                        TextButton(
-                          style: TextButton.styleFrom(
-                            foregroundColor: AvStyle.accent,
-                          ),
-                          onPressed: _cancelSqlImport,
-                          child: const Text('取消'),
-                        ),
-                      ],
-                    ),
-                  ),
-                Expanded(
-                  child: Stack(
+                actions: _toolbarActions(),
+              ),
+        body: Stack(
+          children: [
+            // 名单与作品同页切换（IndexedStack 保活名单）：
+            // 关作品回原名单、滚动位置与筛选状态不丢。不能用
+            // Visibility 保活覆盖——不可见层会挡住上层点击。
+            IndexedStack(
+              index: inlineWorks == null ? 0 : 1,
+              children: [
+                _withPageBackground(
+                  Column(
                     children: [
-                      _buildList(colors),
-                      // 2026-11-24 切换不重载：筛选切换时旧列表留着当底，
-                      // 只在列表顶露一条细进度条（_refreshing）。
-                      if (_refreshing)
-                        const Positioned(
-                          top: 0,
-                          left: 0,
-                          right: 0,
-                          child: LinearProgressIndicator(minHeight: 2),
+                      if (!widget.showTitle) _buildEmbeddedToolbar(colors),
+                      // 胶片轮播带（2026-12-08 用户令）：分类/导航行
+                      // （_buildSexFilterRow）正上方，与影视区同一组件；
+                      // 未导入数据库整条隐藏只给空态引导（下面细条）。
+                      if (!_noLibraryDb) _buildFilmStrip(),
+                      // 2026-11-22 用户令「把演员那一栏所有全部放最顶部」：全部/
+                      // 女优/男优 + 排序这一排提到最顶，紧跟工具栏；原先它压在
+                      // 绑定行、库瓦片、搜索框下面，要往下翻才够得着。
+                      _buildSexFilterRow(),
+                      // 2026-11-21 用户令：同步/叠加/现爬不再在顶栏排一排横幅，
+                      // 全部收进右上角 ⚙️ 设置弹窗（弹窗里的“同步爬取”小窗可
+                      // 随手收回，见 _openSettingsSheet）。
+                      if (widget.showTitle)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
+                          child: _buildSearchField(),
                         ),
+                      // 名单页分类片行（「三册全部/中文字幕/…」整排）
+                      // 已于 2026-12-02 按用户令整栏摘除：名单恒全量。
+                      // 分类作品页改由演员库首页/详情页直达；站源作品
+                      // 模式自己的分类行（下面那排）是作品翻页、不在此列。
+                      // 「标签」维度已于 2026-11-29 整维撤除（详情页自
+                      // 身的标签片不动）。
+                      if (_siteWorksMode && _siteCategories.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                for (final category in _siteCategories) ...[
+                                  AvPill(
+                                    key: ValueKey(
+                                      'site-category-${category.id}',
+                                    ),
+                                    label: category.name,
+                                    selected: _siteWorksCategory == category.id,
+                                    onTap: () =>
+                                        _setSiteWorksCategory(category.id),
+                                  ),
+                                  const SizedBox(width: 8),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      // 本地库未导入（2026-11-28 用户令）：导入引导降成名
+                      // 单上方一条细条，不再整页只剩导入按钮——名单直接出
+                      // JavDB 合并段（见 _buildList 的未导入分支）。
+                      if (_noLibraryDb) _buildNoDbStrip(colors),
+                      // 后台导入中（2026-11-25）：离开设置弹窗也看得见进度，
+                      // 旧库照常能看能播；点取消就停（旧库不动）。
+                      if (_sqlImportRunning)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+                          child: Row(
+                            children: [
+                              const SizedBox.square(
+                                dimension: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  _sqlImportProgress == null
+                                      ? '正在后台导入数据库…（旧库照常能看能播）'
+                                      : '正在后台导入数据库…已导入 '
+                                            '${_sqlImportProgress!.statements} 条'
+                                            '（${(_sqlImportProgress!.fraction * 100).toStringAsFixed(0)}%）',
+                                  style: TextStyle(
+                                    color: AvStyle.warm,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ),
+                              TextButton(
+                                style: TextButton.styleFrom(
+                                  foregroundColor: AvStyle.accent,
+                                ),
+                                onPressed: _cancelSqlImport,
+                                child: const Text('取消'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      Expanded(
+                        child: Stack(
+                          children: [
+                            _buildList(colors),
+                            // 2026-11-24 切换不重载：筛选切换时旧列表留着当底，
+                            // 只在列表顶露一条细进度条（_refreshing）。
+                            if (_refreshing)
+                              const Positioned(
+                                top: 0,
+                                left: 0,
+                                right: 0,
+                                child: LinearProgressIndicator(minHeight: 2),
+                              ),
+                          ],
+                        ),
+                      ),
                     ],
                   ),
                 ),
+                inlineWorks ?? const SizedBox.shrink(),
               ],
             ),
-          ),
-          // 一键爬取 XP 窗口宿主（窗口/最小化小条挂这里，任务
-          // 本体在 WhosCrawlService 里、与窗口显隐脱钩）。
-          const WhosCrawlWindowHost(),
-        ],
+            // 一键爬取 XP 窗口宿主（窗口/最小化小条挂这里，任务
+            // 本体在 WhosCrawlService 里、与窗口显隐脱钩）。
+            const WhosCrawlWindowHost(),
+          ],
+        ),
       ),
     );
   }
@@ -1963,7 +2038,7 @@ class _ActressListPageState extends State<ActressListPage> {
               _overview == null
                   ? '演员库'
                   : '演员 ${_overview!.persons}（有作品 '
-                      '${_overview!.personsWithWorks}）',
+                        '${_overview!.personsWithWorks}）',
               style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w600,

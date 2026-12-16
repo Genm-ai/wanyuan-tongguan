@@ -214,7 +214,14 @@ class JavdbActorPage extends StatefulWidget {
     this.repository,
     this.store,
     this.database,
+    this.embedded = false,
+    this.onClose,
   });
+
+  /// 当前页内嵌形态（2026-12-16 用户令：点女优头像不跳转、
+  /// 当前页看作品）：不套 Scaffold/AppBar，顶部留返回名单行。
+  final bool embedded;
+  final VoidCallback? onClose;
 
   final JavdbActor actor;
   final JavdbApiClient? client;
@@ -316,6 +323,111 @@ class _JavdbActorPageState extends State<JavdbActorPage> {
   @override
   Widget build(BuildContext context) {
     final actor = widget.actor;
+    final body = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 10, 20, 4),
+          child: Row(
+            children: [
+              ClipOval(
+                child: SizedBox(
+                  width: 104,
+                  height: 104,
+                  // 头像走共用多地址入口（2026-11-29）：
+                  // 本家地址死了按名换潮流同人头像。
+                  child: ActressAvatarImage(
+                    name: actor.name,
+                    candidates: [actor.avatarUrl],
+                    placeholder: Container(
+                      color: AvStyle.softBg,
+                      alignment: Alignment.center,
+                      child: Icon(
+                        Icons.image_outlined,
+                        color: AvStyle.dim,
+                        size: 22,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 18),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      actor.name,
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                        color: AvStyle.text,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    // 部数只认实际合并到的总数（本地库实际
+                    // 作品数 + 去重后 JavDB 实际条数），不用
+                    // 站方声称数字；合并后一张脸（2026-11-29
+                    // 用户令），不再分家报数。
+                    Text(
+                      _loading
+                          ? '作品加载中…'
+                          : '共 ${_localWorks.length + _mergedMovies.length} 部',
+                      style: TextStyle(color: AvStyle.dim, fontSize: 13),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: EdgeInsets.fromLTRB(20, 14, 20, 4),
+          child: Text(
+            '她的作品',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              color: AvStyle.text,
+            ),
+          ),
+        ),
+        Expanded(child: _worksBody()),
+      ],
+    );
+    if (widget.embedded) {
+      return ColoredBox(
+        key: const ValueKey('javdb-actor-inline'),
+        color: AvStyle.bg,
+        child: Column(
+          children: [
+            Row(
+              children: [
+                IconButton(
+                  key: const ValueKey('javdb-actor-inline-back'),
+                  tooltip: '返回列表',
+                  icon: Icon(Icons.arrow_back_rounded, color: AvStyle.text),
+                  onPressed: widget.onClose,
+                ),
+                Expanded(
+                  child: Text(
+                    actor.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: AvStyle.text,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 17,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            Expanded(child: body),
+          ],
+        ),
+      );
+    }
     return Scaffold(
       backgroundColor: AvStyle.bg,
       appBar: AppBar(
@@ -327,78 +439,7 @@ class _JavdbActorPageState extends State<JavdbActorPage> {
           style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 17),
         ),
       ),
-      body: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 10, 20, 4),
-            child: Row(
-              children: [
-                ClipOval(
-                  child: SizedBox(
-                    width: 104,
-                    height: 104,
-                    // 头像走共用多地址入口（2026-11-29）：
-                    // 本家地址死了按名换潮流同人头像。
-                    child: ActressAvatarImage(
-                      name: actor.name,
-                      candidates: [actor.avatarUrl],
-                      placeholder: Container(
-                        color: AvStyle.softBg,
-                        alignment: Alignment.center,
-                        child: Icon(
-                          Icons.image_outlined,
-                          color: AvStyle.dim,
-                          size: 22,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 18),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        actor.name,
-                        style: TextStyle(
-                          fontSize: 17,
-                          fontWeight: FontWeight.w700,
-                          color: AvStyle.text,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      // 部数只认实际合并到的总数（本地库实际
-                      // 作品数 + 去重后 JavDB 实际条数），不用
-                      // 站方声称数字；合并后一张脸（2026-11-29
-                      // 用户令），不再分家报数。
-                      Text(
-                        _loading
-                            ? '作品加载中…'
-                            : '共 ${_localWorks.length + _mergedMovies.length} 部',
-                        style: TextStyle(color: AvStyle.dim, fontSize: 13),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: EdgeInsets.fromLTRB(20, 14, 20, 4),
-            child: Text(
-              '她的作品',
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w700,
-                color: AvStyle.text,
-              ),
-            ),
-          ),
-          Expanded(child: _worksBody()),
-        ],
-      ),
+      body: body,
     );
   }
 

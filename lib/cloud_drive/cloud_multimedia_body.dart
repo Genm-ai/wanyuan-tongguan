@@ -172,6 +172,11 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
   PanMediaWallData? _wallData;
   var _wallLoading = false;
 
+  /// 当前页看作品（2026-12-16 用户令：点女优头像不跳转）：
+  /// 点墙上女优头像卡把她的作品网格内嵌覆盖墙面，返回行/
+  /// 系统返回关覆盖层回墙，不推新路由。null = 没打开。
+  ({PanMediaWallEntry person, List<PanMediaWallEntry> works})? _inlineActress;
+
   /// 后台队列上一帧是否在跑（由活转闲＝一轮刮完，重组墙）。
   var _queueWasActive = false;
   final _pageCache = <String, ({List<_PanEntry> entries, String warning})>{};
@@ -850,18 +855,8 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
       final works = wall == null
           ? const <PanMediaWallEntry>[]
           : panActressWorksFor(wall, entry);
-      unawaited(
-        Navigator.of(context).push(
-          MaterialPageRoute<void>(
-            builder: (_) => PanActressWorksPage(
-              person: entry,
-              works: works,
-              onTapWork: _onTapWallEntry,
-              onLongPressWork: (work) => unawaited(_rescrapeWallEntry(work)),
-            ),
-          ),
-        ),
-      );
+      // 当前页看作品：内嵌覆盖墙面，不推新路由。
+      setState(() => _inlineActress = (person: entry, works: works));
       return;
     }
     // 刮好的 TG 套字段种进详情覆盖层（12.92）：详情页
@@ -995,9 +990,32 @@ class _CloudMultimediaBodyState extends State<CloudMultimediaBody> {
     // 未识别/广告组）。页眉杂项不画（刮削进度、网盘 chip、
     // 搜索框、媒体库/文件夹切换、面包屑）；刮削设置与网盘
     // 登入在设置页，首页不挂入口。
-    return Column(
-      key: const ValueKey('pan-multimedia-body'),
-      children: [Expanded(child: _wallBody())],
+    final inline = _inlineActress;
+    return PopScope(
+      canPop: inline == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) setState(() => _inlineActress = null);
+      },
+      // 墙面与作品同页切换（IndexedStack 保活墙面；
+      // Visibility 保活层会挡上层点击，不用）。
+      child: IndexedStack(
+        key: const ValueKey('pan-multimedia-body'),
+        index: inline == null ? 0 : 1,
+        children: [
+          Column(children: [Expanded(child: _wallBody())]),
+          inline == null
+              ? const SizedBox.shrink()
+              : PanActressWorksPage(
+                  person: inline.person,
+                  works: inline.works,
+                  onTapWork: _onTapWallEntry,
+                  onLongPressWork: (work) =>
+                      unawaited(_rescrapeWallEntry(work)),
+                  embedded: true,
+                  onClose: () => setState(() => _inlineActress = null),
+                ),
+        ],
+      ),
     );
   }
 

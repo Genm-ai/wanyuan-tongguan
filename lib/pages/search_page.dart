@@ -8,6 +8,7 @@ import '../actress/actress_adapter_repository.dart';
 import '../actress/actress_adapter_store.dart';
 import '../actress/actress_global_search.dart';
 import '../actress/actress_library_db.dart';
+import '../actress/actress_inline_works.dart';
 import '../actress/actress_list_page.dart';
 import '../actress/actress_nvku_page.dart';
 import '../actress/actress_work_detail_page.dart';
@@ -28,8 +29,7 @@ import '../widgets/series_detail/moyi_detail_theme.dart';
 import '../widgets/home/home_media_card.dart';
 import '../widgets/home/home_shelf.dart';
 import '../widgets/media_card.dart';
-import '../cloud_drive/cloud_drive_client.dart'
-    show CloudDriveContentClient;
+import '../cloud_drive/cloud_drive_client.dart' show CloudDriveContentClient;
 import '../cloud_drive/cloud_drive_engine.dart' show CloudDriveEngine;
 import '../services/drama_site_content.dart' show DramaSiteItem;
 import '../widgets/home_shuffle_rail.dart' show searchScrapedWorks;
@@ -164,6 +164,11 @@ class _SearchPageState extends State<SearchPage> {
   ActressGlobalSearchResult? _actressResult;
   bool _actressLoading = false;
   String _actressQuery = '';
+
+  /// 当前页看作品（2026-12-16 用户令：点女优头像不跳转）：
+  /// 点演员卡把她的作品内嵌覆盖搜索结果，返回行/系统返回
+  /// 关覆盖层回搜索结果，不推新路由。null = 没打开。
+  String? _inlineActressName;
 
   /// 全剧搜索的网盘段（2026-12-12 用户令「包括网盘在内」）：
   /// 刮削到的网盘视频与库内作品一起出，点开直达详情播放。
@@ -1112,96 +1117,150 @@ class _SearchPageState extends State<SearchPage> {
   Widget build(BuildContext context) {
     final feed = _feeds[_tabIndex];
 
-    return MoyiPageBackground(
-      child: Scaffold(
-        backgroundColor: Colors.transparent,
-        appBar: AppBar(
-          titleSpacing: 0,
+    return PopScope(
+      canPop: _inlineActressName == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) setState(() => _inlineActressName = null);
+      },
+      child: MoyiPageBackground(
+        child: Scaffold(
           backgroundColor: Colors.transparent,
-          elevation: 0,
-          scrolledUnderElevation: 0,
-          title: Container(
-            constraints: const BoxConstraints(minHeight: 40),
-            margin: const EdgeInsets.only(right: homeGutter),
-            decoration: BoxDecoration(
-              color: moyiDarkCardFill,
-              border: Border.all(color: moyiDarkCardBorder),
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: TextField(
-              controller: _ctrl,
-              autofocus: widget.autofocus,
-              textInputAction: TextInputAction.search,
-              style: const TextStyle(fontSize: 14, color: Colors.white),
-              decoration: InputDecoration(
-                isDense: true,
-                hintText: '搜索名称或作品 ID',
-                hintStyle: TextStyle(fontSize: 13.5, color: moyiMutedOnDark),
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 10,
-                ),
-                border: InputBorder.none,
-                enabledBorder: InputBorder.none,
-                focusedBorder: InputBorder.none,
-                suffixIconConstraints: const BoxConstraints(minWidth: 48),
-                suffixIcon: ValueListenableBuilder<TextEditingValue>(
-                  valueListenable: _ctrl,
-                  builder: (context, value, _) => Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (value.text.isNotEmpty)
-                        IconButton(
-                          tooltip: '清空',
-                          icon: Icon(
-                            LucideIcons.x,
-                            size: 16,
-                            color: moyiMutedOnDark,
+          appBar: AppBar(
+            titleSpacing: 0,
+            backgroundColor: Colors.transparent,
+            elevation: 0,
+            scrolledUnderElevation: 0,
+            title: Container(
+              constraints: const BoxConstraints(minHeight: 40),
+              margin: const EdgeInsets.only(right: homeGutter),
+              decoration: BoxDecoration(
+                color: moyiDarkCardFill,
+                border: Border.all(color: moyiDarkCardBorder),
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: TextField(
+                controller: _ctrl,
+                autofocus: widget.autofocus,
+                textInputAction: TextInputAction.search,
+                style: const TextStyle(fontSize: 14, color: Colors.white),
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: '搜索名称或作品 ID',
+                  hintStyle: TextStyle(fontSize: 13.5, color: moyiMutedOnDark),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
+                  border: InputBorder.none,
+                  enabledBorder: InputBorder.none,
+                  focusedBorder: InputBorder.none,
+                  suffixIconConstraints: const BoxConstraints(minWidth: 48),
+                  suffixIcon: ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: _ctrl,
+                    builder: (context, value, _) => Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (value.text.isNotEmpty)
+                          IconButton(
+                            tooltip: '清空',
+                            icon: Icon(
+                              LucideIcons.x,
+                              size: 16,
+                              color: moyiMutedOnDark,
+                            ),
+                            onPressed: _clearSearchInput,
                           ),
-                          onPressed: _clearSearchInput,
+                        IconButton(
+                          tooltip: '搜索',
+                          icon: Icon(
+                            LucideIcons.search,
+                            size: 17,
+                            color: moyiGold,
+                          ),
+                          onPressed: () => _search(_ctrl.text),
                         ),
-                      IconButton(
-                        tooltip: '搜索',
-                        icon: Icon(
-                          LucideIcons.search,
-                          size: 17,
-                          color: moyiGold,
-                        ),
-                        onPressed: () => _search(_ctrl.text),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
+                onChanged: _onQueryChanged,
+                onSubmitted: _search,
               ),
-              onChanged: _onQueryChanged,
-              onSubmitted: _search,
             ),
           ),
-        ),
-        body: Column(
-          children: [
-            SearchScopeBar(
-              categories: [for (final category in _categories) category.title],
-              selectedIndex: _tabIndex,
-              shuqi: _shuqiSource,
-              onSelectCategory: _selectTab,
-              onSelectSource: _selectSource,
-            ),
-            Expanded(
-              child: Align(
-                alignment: Alignment.topCenter,
-                // 与首页同一个阅读宽度：非 Windows 压到 840dp 并居中。
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxWidth: isWindowsDesktop ? double.infinity : 840,
+          // 结果与作品同页切换（IndexedStack 保活结果；
+          // Visibility 保活层会挡上层点击，不用）。
+          body: IndexedStack(
+            index: _inlineActressName == null ? 0 : 1,
+            children: [
+              Column(
+                children: [
+                  SearchScopeBar(
+                    categories: [
+                      for (final category in _categories) category.title,
+                    ],
+                    selectedIndex: _tabIndex,
+                    shuqi: _shuqiSource,
+                    onSelectCategory: _selectTab,
+                    onSelectSource: _selectSource,
                   ),
-                  child: _content(context, feed),
-                ),
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.topCenter,
+                      // 与首页同一个阅读宽度：非 Windows 压到 840dp 并居中。
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: isWindowsDesktop ? double.infinity : 840,
+                        ),
+                        child: _content(context, feed),
+                      ),
+                    ),
+                  ),
+                ],
               ),
-            ),
-          ],
+              _inlineActressName == null
+                  ? const SizedBox.shrink()
+                  : _inlineActressWorks(context),
+            ],
+          ),
         ),
       ),
+    );
+  }
+
+  /// 当前页作品覆盖层：测试注入 builder 时摆注入件（带返回
+  /// 行），生产走按名内嵌作品（本地有人详情、没人按名搜）。
+  Widget _inlineActressWorks(BuildContext context) {
+    final name = _inlineActressName!;
+    final builder = widget.actressPageBuilder;
+    if (builder != null) {
+      return ColoredBox(
+        key: const ValueKey('search-inline-actress'),
+        color: moyiSheetFillNow,
+        child: Column(
+          children: [
+            Row(
+              children: [
+                TextButton.icon(
+                  key: const ValueKey('search-inline-actress-back'),
+                  onPressed: () => setState(() => _inlineActressName = null),
+                  icon: const Icon(Icons.arrow_back_rounded),
+                  label: const Text('返回'),
+                ),
+                Expanded(child: Text(name)),
+              ],
+            ),
+            Expanded(child: builder(context, name)),
+          ],
+        ),
+      );
+    }
+    return ActressInlineWorks(
+      key: ValueKey('search-inline-actress-$name'),
+      name: name,
+      repository: XiuxianAppRepository.shared,
+      store: LocalStore.instance,
+      onClose: () => setState(() => _inlineActressName = null),
     );
   }
 
@@ -1477,21 +1536,10 @@ class _SearchPageState extends State<SearchPage> {
     Navigator.of(context).push(MaterialPageRoute(builder: (_) => page));
   }
 
-  /// 演员卡落点：女优名单页按名筛选停在她那一行（点行进人
-  /// 物页看作品，与演员库页内同一条路）。【整搬批切片 4 接
-  /// 线】退役原生页的 initialActress 直达下钻随整搬撤下，
-  /// 名单页以预置搜索词承接（筛选口径与「更多演员」一致）。
+  /// 演员卡落点：当前页看她的作品（2026-12-16 用户令：
+  /// 点女优头像不跳转页面），内嵌覆盖搜索结果，返回回结果。
   void _openActressFromSearch(String name) {
-    final builder = widget.actressPageBuilder;
-    _pushActressRoute(
-      builder != null
-          ? builder(context, name)
-          : ActressListPage(
-              repository: XiuxianAppRepository.shared,
-              store: LocalStore.instance,
-              externalSearch: TextEditingController(text: name),
-            ),
-    );
+    setState(() => _inlineActressName = name);
   }
 
   /// 作品卡落点：作品详情页（页内起播那条现行链）。详情页里

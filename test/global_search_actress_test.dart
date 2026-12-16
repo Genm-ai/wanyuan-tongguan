@@ -290,11 +290,16 @@ void main() {
       // 番茄结果照常在。
       expect(find.text('番茄结果一'), findsOneWidget);
 
+      // 点演员卡当前页看作品（2026-12-16 用户令不跳转）：
+      // 内嵌覆盖搜索结果，返回行关覆盖层回结果。
       await tester.tap(find.byKey(const ValueKey('global-actress-三上悠亚')));
       await tester.pumpAndSettle();
       expect(find.text('演员页：三上悠亚'), findsOneWidget);
-      tester.state<NavigatorState>(find.byType(Navigator)).pop();
+      await tester.tap(
+        find.byKey(const ValueKey('search-inline-actress-back')),
+      );
       await tester.pumpAndSettle();
+      expect(find.text('演员页：三上悠亚'), findsNothing);
 
       await tester.tap(find.byKey(const ValueKey('global-actress-more')));
       await tester.pumpAndSettle();

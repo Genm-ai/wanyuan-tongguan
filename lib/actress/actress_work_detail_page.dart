@@ -34,6 +34,7 @@ import 'actress_adapter_http.dart'
 import 'actress_adapter_repository.dart' show AppRepository;
 import 'actress_adapter_store.dart' show LocalStore;
 import 'actress_error_text.dart';
+import 'actress_inline_works.dart';
 import 'actress_inline_player.dart';
 import 'actress_crosssite_probe.dart'
     show
@@ -407,6 +408,11 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   var _typeName = '';
   var _tags = <String>[];
   var _cast = <({String name, String avatar})>[];
+
+  /// 当前页看作品（2026-12-16 用户令：点女优头像不跳转）：
+  /// 点演员行头像把她的作品内嵌覆盖详情页，返回行/系统
+  /// 返回关覆盖层回本片详情，不推新路由、不退详情页。
+  String? _inlineActressName;
 
   /// 同番号互补头像表（归一化名 → 地址）：开页后从本地库其
   /// 他同番号行查回，演员区 ActressAvatar 第三级用；只存显
@@ -2652,54 +2658,78 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   @override
   Widget build(BuildContext context) {
     final backdrop = _backdropUrl;
-    return Scaffold(
-      // 全透明口径：底只用中性黑，不带主题红。
-      backgroundColor: Colors.black,
-      body: Stack(
-        children: [
-          const Positioned.fill(child: ColoredBox(color: Colors.black)),
-          // 背景图全页面显示（2026-12-13 用户令）：原只铺在
-          // 滚动区上半（contain 顶对齐），选集/推荐区黑底；
-          // 改整页底层 cover 铺满，顶栏/海报区/滚动区全程
-          // 透出同一张背景，滚动到哪背景都在。
-          if (backdrop.isNotEmpty)
-            Positioned.fill(
-              key: const ValueKey('work-detail-backdrop'),
-              child: ActressNetImage(
-                url: backdrop,
-                fit: BoxFit.cover,
-                alignment: Alignment.topCenter,
-              ),
-            ),
-          // 中性黑渐变罩保文字可读：上部透明透出原图，向下
-          // 渐深但背景仍透出，不带红色、不黑死下半页。
-          const Positioned.fill(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    Colors.transparent,
-                    Color(0x59000000),
-                    Color(0x8C000000),
-                  ],
-                  stops: [0.0, 0.45, 1.0],
-                ),
-              ),
-            ),
-          ),
-          SafeArea(
-            bottom: false,
-            child: Column(
+    return PopScope(
+      canPop: _inlineActressName == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) setState(() => _inlineActressName = null);
+      },
+      child: Scaffold(
+        // 全透明口径：底只用中性黑，不带主题红。
+        backgroundColor: Colors.black,
+        // 详情与女优作品同页切换（IndexedStack 保活详情；
+        // 覆盖层叠放时下层按钮会挡上层点击，不用 Stack 叠）。
+        body: IndexedStack(
+          index: _inlineActressName == null ? 0 : 1,
+          children: [
+            Stack(
               children: [
-                _topBar(),
-                _posterArea(),
-                Expanded(child: _scrollBody()),
+                const Positioned.fill(child: ColoredBox(color: Colors.black)),
+                // 背景图全页面显示（2026-12-13 用户令）：原只铺在
+                // 滚动区上半（contain 顶对齐），选集/推荐区黑底；
+                // 改整页底层 cover 铺满，顶栏/海报区/滚动区全程
+                // 透出同一张背景，滚动到哪背景都在。
+                if (backdrop.isNotEmpty)
+                  Positioned.fill(
+                    key: const ValueKey('work-detail-backdrop'),
+                    child: ActressNetImage(
+                      url: backdrop,
+                      fit: BoxFit.cover,
+                      alignment: Alignment.topCenter,
+                    ),
+                  ),
+                // 中性黑渐变罩保文字可读：上部透明透出原图，向下
+                // 渐深但背景仍透出，不带红色、不黑死下半页。
+                const Positioned.fill(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          Colors.transparent,
+                          Color(0x59000000),
+                          Color(0x8C000000),
+                        ],
+                        stops: [0.0, 0.45, 1.0],
+                      ),
+                    ),
+                  ),
+                ),
+                SafeArea(
+                  bottom: false,
+                  child: Column(
+                    children: [
+                      _topBar(),
+                      _posterArea(),
+                      Expanded(child: _scrollBody()),
+                    ],
+                  ),
+                ),
               ],
             ),
-          ),
-        ],
+            _inlineActressName == null
+                ? const SizedBox.shrink()
+                : ActressInlineWorks(
+                    key: ValueKey(
+                      'work-detail-inline-actress-$_inlineActressName',
+                    ),
+                    name: _inlineActressName!,
+                    repository: widget.repository,
+                    store: LocalStore.instance,
+                    onClose: () => setState(() => _inlineActressName = null),
+                  ),
+          ],
+        ),
       ),
     );
   }
@@ -4287,7 +4317,8 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
           final person = _cast[index];
           return InkWell(
             key: ValueKey('work-detail-cast-${person.name}'),
-            onTap: () => widget.onActress?.call(person.name),
+            // 当前页看她的作品：内嵌覆盖详情页，不跳转。
+            onTap: () => setState(() => _inlineActressName = person.name),
             borderRadius: BorderRadius.circular(10),
             child: Container(
               width: 84,

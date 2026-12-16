@@ -51,7 +51,16 @@ class ActressDetailPage extends StatefulWidget {
     this.filmDb,
     this.verifyFetch,
     this.javdbClient,
+    this.embedded = false,
+    this.onClose,
   });
+
+  /// 当前页内嵌形态（2026-12-16 用户令：所有视频列表点女优
+  /// 头像不要跳转页面、在当前页面看作品）：不套 Scaffold/
+  /// AppBar，宿主列表页把本页摆进自己的 body，顶部只留一条
+  /// 返回名单行（[onClose] 关内嵌、回原列表，滚动位置不丢）。
+  final bool embedded;
+  final VoidCallback? onClose;
 
   final int localId;
   final AppRepository repository;
@@ -485,11 +494,7 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
             )
             .timeout(_firstPageTimeout);
         final filteredTotal = await widget.database
-            .countWorks(
-              person.localId,
-              category: category,
-              videoTag: videoTag,
-            )
+            .countWorks(person.localId, category: category, videoTag: videoTag)
             .timeout(_firstPageTimeout);
         if (!mounted || generation != _generation || seq != _loadSeq) {
           return;
@@ -788,11 +793,227 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
   Widget build(BuildContext context) {
     final person = _person;
     final colors = Theme.of(context).colorScheme;
+    // 2026-11-26 照 AvPlay 详情页截图改浅色：白底 + 返回/
+    // 名字顶栏；右上宫格切换（作品列数）+ 星标（女优收藏，
+    // 批6 落地 ActressFavStore 后补的真按钮，此前无对应功能
+    // 故不编假按钮）。内嵌形态（当前页看作品）共用同一套
+    // 动作，只把 AppBar 换成返回名单行。
+    final actions = <Widget>[
+      if (person != null)
+        ListenableBuilder(
+          listenable: ActressFavStore.instance.listenable,
+          builder: (context, _) {
+            final faved = ActressFavStore.instance.containsName(
+              person.displayName,
+            );
+            return IconButton(
+              key: const ValueKey('actress-detail-fav-toggle'),
+              tooltip: faved ? '取消收藏' : '收藏女优',
+              icon: Icon(
+                faved ? Icons.star_rounded : Icons.star_border_rounded,
+                color: faved ? Colors.amber : null,
+              ),
+              onPressed: () => unawaited(_toggleFav(person)),
+            );
+          },
+        ),
+      if (person != null)
+        ListenableBuilder(
+          listenable: MpAutoOfflineStore.instance,
+          builder: (context, _) {
+            final subbed = MpAutoOfflineStore.instance.isSubscribed(
+              'actress:${person.localId}',
+            );
+            return IconButton(
+              key: const ValueKey('actress-detail-mp-subscribe'),
+              tooltip: subbed ? '取消订阅自动化' : '订阅自动化',
+              icon: Icon(
+                subbed ? Icons.auto_awesome : Icons.auto_awesome_outlined,
+                color: subbed ? AvStyle.accent : null,
+              ),
+              onPressed: () async {
+                await MpAutoOfflineStore.instance.toggleActress(
+                  personId: person.localId,
+                  name: person.displayName,
+                );
+                unawaited(MpAutoOfflineService.instance.runOnce());
+              },
+            );
+          },
+        ),
+      IconButton(
+        key: const ValueKey('actress-detail-view-toggle'),
+        tooltip: '切换作品列数',
+        icon: Icon(
+          _worksWide ? Icons.grid_view_rounded : Icons.view_module_rounded,
+        ),
+        onPressed: () => setState(() => _worksWide = !_worksWide),
+      ),
+    ];
+    final body = Stack(
+      children: [
+        _loading
+            ? Center(child: CircularProgressIndicator(color: AvStyle.accent))
+            : person == null
+            ? Center(
+                child: Text(
+                  _noDatabase
+                      ? '未找到外置数据库：请把 女优库.db 放进 MYTV/db/，再点“重新加载数据库”'
+                      : '人物不存在',
+                  style: TextStyle(color: AvStyle.text),
+                ),
+              )
+            : CustomScrollView(
+                controller: _scrollController,
+                slivers: [
+                  SliverToBoxAdapter(child: _buildHeader(person, colors)),
+                  // 分类标签筛选（2026-11-20 用户令新增）：另起一行，
+                  // 与头顶“无码”“推荐”人物标签无关。只显示该女优
+                  // 作品里实际存在的分类；无分类的作品只在“全部”
+                  // 里，不产生标签。
+                  // 2026-12-12 分类切换修复：胶囊行只看分类表，
+                  // 不看当前作品是否为空——分类×标签筛出 0 部时
+                  // 胶囊行此前整行消失，用户切不回全部。
+                  if (_categories.isNotEmpty)
+                    SliverToBoxAdapter(child: _buildCategoryFilter()),
+                  if (_works.isNotEmpty)
+                    SliverToBoxAdapter(child: _worksTitle(person)),
+                  // 播放地址池一直不显示（2026-11-20 用户定：内置
+                  // 播放源不能让别人看出来），只做后台点播用（只读
+                  // 女优库.db，见 _playWork）。本地零作品时只显示
+                  // “暂无作品”，不再为地址池留位置。
+                  if (_works.isEmpty)
+                    _worksError != null
+                        ? SliverFillRemaining(
+                            // 2026-11-26 加载优化：作品加载失败态
+                            // （原因 + 重试），替代抛错后永久转圈/
+                            // 误报「暂无作品」。
+                            child: Center(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '加载失败：$_worksError',
+                                    key: const ValueKey(
+                                      'actress-detail-load-error',
+                                    ),
+                                    style: TextStyle(color: AvStyle.dim),
+                                  ),
+                                  const SizedBox(height: 12),
+                                  FilledButton(
+                                    key: const ValueKey('actress-detail-retry'),
+                                    onPressed: () =>
+                                        unawaited(_loadPage(reset: true)),
+                                    child: const Text('重试'),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          )
+                        : SliverFillRemaining(
+                            child: Center(
+                              child: Text(
+                                '暂无作品',
+                                style: TextStyle(color: AvStyle.dim),
+                              ),
+                            ),
+                          )
+                  else
+                    SliverPadding(
+                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                      sliver: SliverGrid(
+                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: _worksWide ? 2 : 3,
+                          mainAxisSpacing: 14,
+                          crossAxisSpacing: 10,
+                          childAspectRatio: _worksWide ? 0.60 : 0.53,
+                        ),
+                        delegate: SliverChildBuilderDelegate((context, index) {
+                          if (index >= _works.length) {
+                            return Center(
+                              child: CircularProgressIndicator(
+                                color: AvStyle.accent,
+                              ),
+                            );
+                          }
+                          final work = _works[index];
+                          // 2026-11-26 照 AvPlay 详情页作品卡：与
+                          // 列表屏同款 AvWorkCard（竖版封面 + 标题
+                          // 一行 + 番号酒红 + 日期灰字），点卡走
+                          // _playWork（行为不变）。原 DramaTile +
+                          // 海报中央播放键叠层随浅色版式撤下（全站
+                          // 共用的 DramaTile 本体不动）。
+                          // 合并后一张脸（2026-11-29 用户令）：
+                          // JavDB 补进来的作品也不再挂来源角标。
+                          return AvWorkCard(
+                            key: ValueKey('actress-work-${work.id}'),
+                            cover: work.coverUrl,
+                            title: work.displayTitle,
+                            code: work.codeDisplay,
+                            date: work.date,
+                            hasHd: work.category.contains('高清'),
+                            onTap: () => _playWork(work),
+                          );
+                        }, childCount: _works.length + (_hasMore ? 1 : 0)),
+                      ),
+                    ),
+                ],
+              ),
+        // 2026-12-12 分类切换修复：切换分类/标签刷新中盖遮罩
+        // 转圈（旧网格留着防闪空），查询被堵时界面有明确反馈，
+        // 不再纹丝不动像没点中。遮罩不挡点击，连点胶囊靠
+        // _loadSeq 序号丢弃旧结果。
+        if (_refreshing)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: ColoredBox(
+                color: Colors.black.withValues(alpha: 0.25),
+                child: Center(
+                  child: CircularProgressIndicator(
+                    key: const ValueKey('actress-detail-refreshing'),
+                    color: AvStyle.accent,
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+    if (widget.embedded) {
+      return ColoredBox(
+        key: const ValueKey('actress-detail-inline'),
+        color: AvStyle.bg,
+        child: Column(
+          children: [
+            Row(
+              children: [
+                IconButton(
+                  key: const ValueKey('actress-detail-inline-back'),
+                  tooltip: '返回列表',
+                  icon: Icon(Icons.arrow_back_rounded, color: AvStyle.text),
+                  onPressed: widget.onClose,
+                ),
+                Expanded(
+                  child: Text(
+                    person?.displayName ?? '女优详情',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: AvStyle.text,
+                      fontWeight: FontWeight.w800,
+                      fontSize: 17,
+                    ),
+                  ),
+                ),
+                ...actions,
+              ],
+            ),
+            Expanded(child: body),
+          ],
+        ),
+      );
+    }
     return Scaffold(
-      // 2026-11-26 照 AvPlay 详情页截图改浅色：白底 + 返回/
-      // 名字顶栏；右上宫格切换（作品列数）+ 星标（女优收藏，
-      // 批6 落地 ActressFavStore 后补的真按钮，此前无对应功能
-      // 故不编假按钮）。
       backgroundColor: AvStyle.bg,
       appBar: AppBar(
         backgroundColor: AvStyle.bg,
@@ -803,194 +1024,9 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
           person?.displayName ?? '女优详情',
           style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 19),
         ),
-        actions: [
-          if (person != null)
-            ListenableBuilder(
-              listenable: ActressFavStore.instance.listenable,
-              builder: (context, _) {
-                final faved =
-                    ActressFavStore.instance.containsName(person.displayName);
-                return IconButton(
-                  key: const ValueKey('actress-detail-fav-toggle'),
-                  tooltip: faved ? '取消收藏' : '收藏女优',
-                  icon: Icon(
-                    faved ? Icons.star_rounded : Icons.star_border_rounded,
-                    color: faved ? Colors.amber : null,
-                  ),
-                  onPressed: () => unawaited(_toggleFav(person)),
-                );
-              },
-            ),
-          if (person != null)
-            ListenableBuilder(
-              listenable: MpAutoOfflineStore.instance,
-              builder: (context, _) {
-                final subbed = MpAutoOfflineStore.instance
-                    .isSubscribed('actress:${person.localId}');
-                return IconButton(
-                  key: const ValueKey('actress-detail-mp-subscribe'),
-                  tooltip: subbed ? '取消订阅自动化' : '订阅自动化',
-                  icon: Icon(
-                    subbed
-                        ? Icons.auto_awesome
-                        : Icons.auto_awesome_outlined,
-                    color: subbed ? AvStyle.accent : null,
-                  ),
-                  onPressed: () async {
-                    await MpAutoOfflineStore.instance.toggleActress(
-                      personId: person.localId,
-                      name: person.displayName,
-                    );
-                    unawaited(MpAutoOfflineService.instance.runOnce());
-                  },
-                );
-              },
-            ),
-          IconButton(
-            key: const ValueKey('actress-detail-view-toggle'),
-            tooltip: '切换作品列数',
-            icon: Icon(
-              _worksWide ? Icons.grid_view_rounded : Icons.view_module_rounded,
-            ),
-            onPressed: () => setState(() => _worksWide = !_worksWide),
-          ),
-        ],
+        actions: actions,
       ),
-      body: Stack(
-        children: [
-          _loading
-              ? Center(child: CircularProgressIndicator(color: AvStyle.accent))
-              : person == null
-              ? Center(
-                  child: Text(
-                    _noDatabase
-                        ? '未找到外置数据库：请把 女优库.db 放进 MYTV/db/，再点“重新加载数据库”'
-                        : '人物不存在',
-                    style: TextStyle(color: AvStyle.text),
-                  ),
-                )
-              : CustomScrollView(
-                  controller: _scrollController,
-                  slivers: [
-                    SliverToBoxAdapter(child: _buildHeader(person, colors)),
-                    // 分类标签筛选（2026-11-20 用户令新增）：另起一行，
-                    // 与头顶“无码”“推荐”人物标签无关。只显示该女优
-                    // 作品里实际存在的分类；无分类的作品只在“全部”
-                    // 里，不产生标签。
-                    // 2026-12-12 分类切换修复：胶囊行只看分类表，
-                    // 不看当前作品是否为空——分类×标签筛出 0 部时
-                    // 胶囊行此前整行消失，用户切不回全部。
-                    if (_categories.isNotEmpty)
-                      SliverToBoxAdapter(child: _buildCategoryFilter()),
-                    if (_works.isNotEmpty)
-                      SliverToBoxAdapter(child: _worksTitle(person)),
-                    // 播放地址池一直不显示（2026-11-20 用户定：内置
-                    // 播放源不能让别人看出来），只做后台点播用（只读
-                    // 女优库.db，见 _playWork）。本地零作品时只显示
-                    // “暂无作品”，不再为地址池留位置。
-                    if (_works.isEmpty)
-                      _worksError != null
-                          ? SliverFillRemaining(
-                              // 2026-11-26 加载优化：作品加载失败态
-                              // （原因 + 重试），替代抛错后永久转圈/
-                              // 误报「暂无作品」。
-                              child: Center(
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      '加载失败：$_worksError',
-                                      key: const ValueKey(
-                                        'actress-detail-load-error',
-                                      ),
-                                      style: TextStyle(color: AvStyle.dim),
-                                    ),
-                                    const SizedBox(height: 12),
-                                    FilledButton(
-                                      key: const ValueKey(
-                                        'actress-detail-retry',
-                                      ),
-                                      onPressed: () =>
-                                          unawaited(_loadPage(reset: true)),
-                                      child: const Text('重试'),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            )
-                          : SliverFillRemaining(
-                              child: Center(
-                                child: Text(
-                                  '暂无作品',
-                                  style: TextStyle(color: AvStyle.dim),
-                                ),
-                              ),
-                            )
-                    else
-                      SliverPadding(
-                        padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-                        sliver: SliverGrid(
-                          gridDelegate:
-                              SliverGridDelegateWithFixedCrossAxisCount(
-                                crossAxisCount: _worksWide ? 2 : 3,
-                                mainAxisSpacing: 14,
-                                crossAxisSpacing: 10,
-                                childAspectRatio: _worksWide ? 0.60 : 0.53,
-                              ),
-                          delegate: SliverChildBuilderDelegate((
-                            context,
-                            index,
-                          ) {
-                            if (index >= _works.length) {
-                              return Center(
-                                child: CircularProgressIndicator(
-                                  color: AvStyle.accent,
-                                ),
-                              );
-                            }
-                            final work = _works[index];
-                            // 2026-11-26 照 AvPlay 详情页作品卡：与
-                            // 列表屏同款 AvWorkCard（竖版封面 + 标题
-                            // 一行 + 番号酒红 + 日期灰字），点卡走
-                            // _playWork（行为不变）。原 DramaTile +
-                            // 海报中央播放键叠层随浅色版式撤下（全站
-                            // 共用的 DramaTile 本体不动）。
-                            // 合并后一张脸（2026-11-29 用户令）：
-                            // JavDB 补进来的作品也不再挂来源角标。
-                            return AvWorkCard(
-                              key: ValueKey('actress-work-${work.id}'),
-                              cover: work.coverUrl,
-                              title: work.displayTitle,
-                              code: work.codeDisplay,
-                              date: work.date,
-                              hasHd: work.category.contains('高清'),
-                              onTap: () => _playWork(work),
-                            );
-                          }, childCount: _works.length + (_hasMore ? 1 : 0)),
-                        ),
-                      ),
-                  ],
-                ),
-          // 2026-12-12 分类切换修复：切换分类/标签刷新中盖遮罩
-          // 转圈（旧网格留着防闪空），查询被堵时界面有明确反馈，
-          // 不再纹丝不动像没点中。遮罩不挡点击，连点胶囊靠
-          // _loadSeq 序号丢弃旧结果。
-          if (_refreshing)
-            Positioned.fill(
-              child: IgnorePointer(
-                child: ColoredBox(
-                  color: Colors.black.withValues(alpha: 0.25),
-                  child: Center(
-                    child: CircularProgressIndicator(
-                      key: const ValueKey('actress-detail-refreshing'),
-                      color: AvStyle.accent,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
+      body: body,
     );
   }
 

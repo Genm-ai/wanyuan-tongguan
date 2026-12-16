@@ -114,7 +114,13 @@ class ActressNvkuPage extends StatefulWidget {
     this.initialQuery = '',
     this.mountedWorksLoader,
     this.onlineDbAutoLoader,
+    this.embedded = false,
   });
+
+  /// 当前页内嵌形态（2026-12-16 用户令：点女优头像不跳转、
+  /// 当前页看作品）：宿主已摆返回行，本页藏顶栏搜索行/入口
+  /// 行/在线库条，只出作品流（initialQuery 按名搜作品）。
+  final bool embedded;
 
   final AppRepository repository;
   final LocalStore store;
@@ -1684,15 +1690,15 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
           bottom: false,
           child: Column(
             children: [
-              _topBar(),
-              _onlineDbAutoStrip(),
+              if (!widget.embedded) _topBar(),
+              if (!widget.embedded) _onlineDbAutoStrip(),
               // 入口行提升到页面级常驻（2026-11-29 用户令删底部
               // 导航后，这里是唯一的页签切换入口）：它原来埋在
               // 首页列表内部，切到女优页就看不见，先对齐
               // 再删底栏。
               // 源切换条已撤（2026-11-29 合并令）：合并视图是
               // 唯一门面，顶部不再有按来源切换的入口。
-              if (_query.isEmpty) _entranceRow(),
+              if (_query.isEmpty && !widget.embedded) _entranceRow(),
               Expanded(
                 // 进库不重载（内层）：三个页签用 IndexedStack 常驻，切走
                 // 再回来状态还在——女优列表页不再每次重跑 _bootstrap，

@@ -84,6 +84,11 @@ class _FavDashboardPageState extends State<FavDashboardPage>
   ActressFavSort _actressSort = ActressFavSort.recentAdded;
   String _actressQuery = '';
 
+  /// 当前页看作品（2026-12-16 用户令：点女优头像不跳转）：
+  /// 点女优行把她的作品内嵌覆盖本页，返回行/系统返回关
+  /// 覆盖层回收藏列表，不推新路由。0/null = 没打开。
+  int? _inlineActressLocalId;
+
   @override
   void initState() {
     super.initState();
@@ -202,36 +207,64 @@ class _FavDashboardPageState extends State<FavDashboardPage>
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.transparent,
-      appBar: AppBar(
-        title: const Text('收藏与观影'),
-        centerTitle: false,
+    return PopScope(
+      canPop: _inlineActressLocalId == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) setState(() => _inlineActressLocalId = null);
+      },
+      child: Scaffold(
         backgroundColor: Colors.transparent,
-        surfaceTintColor: Colors.transparent,
-        scrolledUnderElevation: 0,
-        foregroundColor: moyiInkNow,
-        bottom: TabBar(
-          controller: _tabs,
-          labelColor: moyiInkNow,
-          unselectedLabelColor: moyiMutedNow,
-          tabs: const [
-            Tab(text: '收藏'),
-            Tab(text: '女优收藏'),
-            Tab(text: '观影'),
-          ],
-        ),
-      ),
-      body: MoyiPageBackground(
-        child: ListenableBuilder(
-          listenable: Listenable.merge([
-            ShelfStore.instance.listenable,
-            ActressFavStore.instance.listenable,
-          ]),
-          builder: (context, _) => TabBarView(
+        appBar: AppBar(
+          title: const Text('收藏与观影'),
+          centerTitle: false,
+          backgroundColor: Colors.transparent,
+          surfaceTintColor: Colors.transparent,
+          scrolledUnderElevation: 0,
+          foregroundColor: moyiInkNow,
+          bottom: TabBar(
             controller: _tabs,
-            children: [_buildFavTab(), _buildActressTab(), _buildWatchTab()],
+            labelColor: moyiInkNow,
+            unselectedLabelColor: moyiMutedNow,
+            tabs: const [
+              Tab(text: '收藏'),
+              Tab(text: '女优收藏'),
+              Tab(text: '观影'),
+            ],
           ),
+        ),
+        // 收藏与作品同页切换（IndexedStack 保活收藏页；
+        // Visibility 保活层会挡上层点击，不用）。
+        body: IndexedStack(
+          index: _inlineActressLocalId == null ? 0 : 1,
+          children: [
+            MoyiPageBackground(
+              child: ListenableBuilder(
+                listenable: Listenable.merge([
+                  ShelfStore.instance.listenable,
+                  ActressFavStore.instance.listenable,
+                ]),
+                builder: (context, _) => TabBarView(
+                  controller: _tabs,
+                  children: [
+                    _buildFavTab(),
+                    _buildActressTab(),
+                    _buildWatchTab(),
+                  ],
+                ),
+              ),
+            ),
+            _inlineActressLocalId == null
+                ? const SizedBox.shrink()
+                : ActressDetailPage(
+                    key: ValueKey('fav-inline-actress-$_inlineActressLocalId'),
+                    localId: _inlineActressLocalId!,
+                    repository: XiuxianAppRepository.shared,
+                    store: LocalStore.instance,
+                    database: SqfliteActressDatabase.instance,
+                    embedded: true,
+                    onClose: () => setState(() => _inlineActressLocalId = null),
+                  ),
+          ],
         ),
       ),
     );
@@ -810,7 +843,7 @@ class _FavDashboardPageState extends State<FavDashboardPage>
     );
   }
 
-  /// 点进女优作品网格：就是女优详情页（头像 + 作品网格）。
+  /// 当前页看女优作品网格：内嵌女优详情（头像 + 作品网格）。
   /// localId 快捷定位；失效/为 0 时按名回查库，查不到如实提示
   /// （库未导入或该人不在库里），不编造页面。
   Future<void> _openActress(ActressFav fav) async {
@@ -850,17 +883,8 @@ class _FavDashboardPageState extends State<FavDashboardPage>
       ).showSnackBar(SnackBar(content: Text('女优库里没找到 ${fav.name}，导入数据库后再试')));
       return;
     }
-    await Navigator.push(
-      context,
-      MaterialPageRoute<void>(
-        builder: (_) => ActressDetailPage(
-          localId: localId,
-          repository: XiuxianAppRepository.shared,
-          store: LocalStore.instance,
-          database: SqfliteActressDatabase.instance,
-        ),
-      ),
-    );
+    // 当前页看作品：内嵌覆盖收藏页，不推新路由。
+    setState(() => _inlineActressLocalId = localId);
   }
 
   // -------------------------------------------------------------------------
