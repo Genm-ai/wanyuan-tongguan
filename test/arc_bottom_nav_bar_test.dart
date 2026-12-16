@@ -307,6 +307,78 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('arc_dial_listen')), findsNothing);
   });
+
+  group('测试版导航核心（核心替换散状态）', () {
+    test('开合与顶心：打开以选中页签为顶心，关闭不丢旋转', () {
+      final core = TestNavCore(selectedId: 'novel');
+      expect(core.isOpen, isFalse);
+      expect(core.apexId, 'novel');
+      core.open('film');
+      expect(core.isOpen, isTrue);
+      expect(core.apexId, 'film');
+      core.close();
+      expect(core.isOpen, isFalse);
+      expect(core.apexId, 'film');
+      // 底栏页签打开：顶心停在上次位置不跳。
+      core.open('home');
+      expect(core.apexId, 'film');
+      core.dispose();
+    });
+
+    test('长按横移转动：换顶心才回报，360绕回，松手吸附不关', () {
+      final core = TestNavCore(selectedId: 'drama')..open('drama');
+      // 屏宽 390 约 32.5 像素一位：左滑一位到点播。
+      expect(core.rotateByLongPressPixels(-33, 390), 'film');
+      // 没跨顶心不回报。
+      expect(core.rotateByLongPressPixels(-40, 390), isNull);
+      // 右滑过头绕回尾（书架）。
+      expect(core.rotateByLongPressPixels(33, 390), 'library');
+      // 松手吸附到书架、弧不消失。
+      core.snapToApex();
+      expect(core.apexId, 'library');
+      expect(core.rotation, -1);
+      expect(core.isOpen, isTrue);
+      core.dispose();
+    });
+
+    test('外部切页同步：回声不吸附，外部切签就近转不跳圈', () {
+      final core = TestNavCore(selectedId: 'drama')..open('drama');
+      core.rotateByLongPressPixels(-50, 390); // 旋转约 1.54，顶心演员库
+      expect(core.apexId, 'actress');
+      final before = core.rotation;
+      core.syncSelected('actress'); // 滑动切页回声
+      expect(core.rotation, before, reason: '回声不动连续旋转');
+      core.syncSelected('home'); // 底栏页签不进弧
+      expect(core.rotation, before);
+      // 转一整圈后外部切到小说：就近等价位置，不跳回 0 圈。
+      for (var i = 0; i < 9; i++) {
+        core.rotateByLongPressPixels(-33.0 * (i + 2), 390);
+      }
+      core.snapToApex();
+      core.syncSelected('novel');
+      expect(core.apexId, 'novel');
+      expect(core.rotation, greaterThan(9), reason: '留在当前圈数就近转');
+      core.dispose();
+    });
+
+    test('拖弧转动与几何：核心算位置，超出可见区不画', () {
+      final core = TestNavCore(selectedId: 'drama')..open('drama');
+      const center = Offset(195, 780);
+      final geo = core.itemGeometry(0, center, 179, 179 * 0.74);
+      expect(geo, isNotNull);
+      expect(geo!.pos.dx, closeTo(195, 0.001), reason: '顶心居中');
+      expect(
+        core.itemGeometry(4, center, 179, 179 * 0.74),
+        isNull,
+        reason: '半圈外不画',
+      );
+      core.panStart(const Offset(195, 600), center);
+      final changed = core.panUpdate(const Offset(120, 640), center);
+      expect(changed, isNotNull);
+      expect(core.apexId, changed);
+      core.dispose();
+    });
+  });
 }
 
 class _Host extends StatefulWidget {
