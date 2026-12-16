@@ -9,6 +9,7 @@ import '../models/audio_extra.dart';
 import '../models/audio_time_track.dart';
 import '../models/chapter_media.dart';
 import '../models/media_item.dart';
+import '../services/builtin_music.dart';
 import '../services/drama_site_content.dart';
 import '../services/drama_sites.dart';
 import '../services/drama_site_play.dart';
@@ -27,8 +28,9 @@ import 'source_management_page.dart';
 /// 麦动是 Android TV 横屏点歌台；这里按它的点歌组织方式
 /// 自研竖屏版：顶部搜索、音乐源/分类切换、点歌列表、已点
 /// 队列（顶歌/调整/删除/清空）、收藏、本地歌曲导入。歌曲
-/// 只来自用户已安装的音乐源（ContentType.music）与用户自己
-/// 的本地文件，不内置麦动的第三方曲库与取歌协议，代码也
+/// 来自内置音乐源（酷我/网易云，纯 Dart 随热补丁下发）、
+/// 用户已安装的音乐源（ContentType.music）与本地文件，
+/// 不内置麦动的第三方曲库与取歌协议，代码也
 /// 不搬上游。站点歌曲播放走既有站内详情取流链（代理头/
 /// 鉴权不绕），本地音频进听书播放器队列、本地 KTV 视频进
 /// 视频播放器队列，下一首/上一首照常。
@@ -97,18 +99,32 @@ class _MusicPageState extends State<MusicPage> {
 
   Future<List<SourceEntry>> _loadEntries() async {
     if (widget.entriesLoader != null) return widget.entriesLoader!();
-    await SourceRegistry.instance.load();
-    final entries = await SourceRegistry.instance
-        .customWithBundledRosterFallback();
-    return [
-      for (final entry in entries)
-        if (entry.enabled && entry.contentType == ContentType.music) entry,
-    ];
+    // 内置音乐源恒在（2026-12-16 用户令内置打补丁）：不依赖
+    // 插件市场安装，登记表读失败也先给内置源，不落回只有
+    // 本地歌曲。
+    var installed = const <SourceEntry>[];
+    try {
+      await SourceRegistry.instance.load();
+      final entries = await SourceRegistry.instance
+          .customWithBundledRosterFallback();
+      installed = [
+        for (final entry in entries)
+          if (entry.enabled &&
+              entry.contentType == ContentType.music &&
+              !isBuiltinMusicSite(entry.id))
+            entry,
+      ];
+    } catch (_) {
+      installed = const [];
+    }
+    return [...builtinMusicEntries, ...installed];
   }
 
   Future<DramaSiteContentClient?> _clientFor(String siteId) {
     final resolver = widget.clientResolver;
     if (resolver != null) return resolver(siteId);
+    final builtin = builtinMusicClientFor(siteId);
+    if (builtin != null) return Future.value(builtin);
     return SourceRegistry.instance.clientFor(siteId);
   }
 
@@ -127,9 +143,11 @@ class _MusicPageState extends State<MusicPage> {
       _entries = results[1] as List<SourceEntry>;
       if (_entries.isEmpty) {
         _sourceId = _localSource;
+      } else if (_entries.any((e) => e.id == builtinMusicKuwoId)) {
+        // 默认直进内置酷我，分类条立刻可见；全部聚合要等
+        // 每家都回，慢源会拖住首屏，用户可手动切全部。
+        _sourceId = builtinMusicKuwoId;
       } else if (_entries.length == 1) {
-        // 只有一个音乐源时直接进该源，分类条立刻可见；
-        // 多源才默认全部聚合。
         _sourceId = _entries.single.id;
       }
       await _loadBrowse(reset: true);
@@ -416,6 +434,10 @@ class _MusicPageState extends State<MusicPage> {
       await opener(context, track);
       return;
     }
+    if (!track.isLocal && isBuiltinMusicSite(track.siteId)) {
+      await _openBuiltinTrack(track, queue: queue);
+      return;
+    }
     if (!track.isLocal) {
       await openDramaSiteItem(
         context,
@@ -484,6 +506,59 @@ class _MusicPageState extends State<MusicPage> {
             return AudioSource(
               itemId: itemId,
               url: Uri.file(item.localPath).toString(),
+              toneId: toneId ?? '0',
+            );
+          },
+          voicesLoader: () async => const [AudioVoice(id: '0', label: '原声')],
+          extrasLoader: (_) async => const AudioExtras(),
+          subtitleLoader: (_, _) async => SubtitleTrack.empty,
+          timePointLoader: (_, _) async => AudioTimeTrack.empty,
+          directoryLoader: (_) async => chapters,
+        ),
+      ),
+    );
+  }
+
+  /// 内置源歌曲进听书播放器队列（上一首/下一首照常），
+  /// 不走视频详情页；取流在切歌时现取，不预取整队。
+  Future<void> _openBuiltinTrack(
+    MusicTrack track, {
+    List<MusicTrack>? queue,
+  }) async {
+    final pool = queue ?? _tracks;
+    final sameSite = [
+      for (final item in pool)
+        if (item.siteId == track.siteId && item.itemId.isNotEmpty) item,
+    ];
+    final tracks = sameSite.isEmpty ? [track] : sameSite;
+    final start = tracks.indexWhere((item) => item.key == track.key);
+    final chapters = [
+      for (final item in tracks)
+        Chapter(itemId: item.key, title: item.title, volumeName: '音乐'),
+    ];
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => AudioPage(
+          bookId: 'music-builtin-${track.siteId}',
+          title: track.title,
+          cover: track.cover,
+          coverHeaders: track.coverHeaders,
+          chapters: chapters,
+          startIndex: start < 0 ? 0 : start,
+          resumeSession: false,
+          sourceLoader: (itemId, {toneId}) async {
+            final item = tracks.firstWhere(
+              (candidate) => candidate.key == itemId,
+              orElse: () => track,
+            );
+            final client = await _clientFor(item.siteId);
+            if (client == null) throw StateError('该音乐源当前不可用');
+            final source = await client.playSource(
+              DramaSiteEpisode(videoId: item.itemId, title: item.title),
+            );
+            return AudioSource(
+              itemId: itemId,
+              url: source.url,
               toneId: toneId ?? '0',
             );
           },

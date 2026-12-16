@@ -1,0 +1,290 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import 'drama_playback.dart';
+import 'drama_site_content.dart';
+import 'drama_sites.dart';
+import 'source_registry.dart';
+
+/// 内置音乐源（2026-12-16 用户令「内置打补丁」：音乐页只有
+/// 本地歌曲、没有在线源）。
+///
+/// 纯 Dart 实现、随热补丁下发，不依赖插件市场安装，也不
+/// 内置麦动 KTV 的第三方曲库/取歌协议。两家都是公开网页
+/// 接口：酷我搜索接口 + 网页播放地址接口、网易云搜索接口
+/// + 官方外链播放地址。分类用热词目录（热歌/新歌/经典/
+/// 抖音热歌/粤语/英文），目录与搜索同走搜索接口翻页。
+/// 取不到播放地址时如实抛错，不编造链接。
+const String builtinMusicKuwoId = 'builtin_music_kuwo';
+const String builtinMusicNeteaseId = 'builtin_music_netease';
+
+const List<SourceEntry> builtinMusicEntries = [
+  SourceEntry(
+    id: builtinMusicKuwoId,
+    name: '酷我音乐',
+    kind: SourceKind.builtinDrama,
+    detail: '内置音乐源',
+    extra: {'contentType': 'music', 'builtin': true},
+  ),
+  SourceEntry(
+    id: builtinMusicNeteaseId,
+    name: '网易云音乐',
+    kind: SourceKind.builtinDrama,
+    detail: '内置音乐源',
+    extra: {'contentType': 'music', 'builtin': true},
+  ),
+];
+
+bool isBuiltinMusicSite(String siteId) =>
+    siteId == builtinMusicKuwoId || siteId == builtinMusicNeteaseId;
+
+typedef BuiltinMusicFetcher =
+    Future<String> Function(Uri uri, Map<String, String> headers);
+
+DramaSiteContentClient? builtinMusicClientFor(
+  String siteId, {
+  BuiltinMusicFetcher? fetcher,
+}) {
+  if (!isBuiltinMusicSite(siteId)) return null;
+  return BuiltinMusicClient(siteId, fetcher: fetcher);
+}
+
+const List<({String id, String name, String keyword})> _categories = [
+  (id: 'hot', name: '热歌', keyword: '热门歌曲'),
+  (id: 'new', name: '新歌', keyword: '新歌'),
+  (id: 'classic', name: '经典老歌', keyword: '经典老歌'),
+  (id: 'douyin', name: '抖音热歌', keyword: '抖音热歌'),
+  (id: 'cantonese', name: '粤语经典', keyword: '粤语经典'),
+  (id: 'english', name: '英文歌曲', keyword: '英文歌曲'),
+];
+
+String _unescape(String value) => value
+    .replaceAll(r"\'", "'")
+    .replaceAll('&amp;', '&')
+    .replaceAll('&quot;', '"')
+    .trim();
+
+/// 酷我搜索接口回的是单引号伪 JSON，不能 jsonDecode；
+/// 按字段逐条抽取，缺歌名或 id 的条目丢弃。
+List<DramaSiteItem> parseKuwoSearch(String body) {
+  final items = <DramaSiteItem>[];
+  final seen = <String>{};
+  // 每首歌一条 abslist 对象，以 MUSICRID 为锚切段。
+  final anchors = RegExp(r"'MUSICRID':'([^']*)'").allMatches(body).toList();
+  String field(String segment, String key) {
+    final match = RegExp("'$key':'([^']*)'").firstMatch(segment);
+    return match == null ? '' : _unescape(match.group(1)!);
+  }
+
+  for (var i = 0; i < anchors.length; i++) {
+    final start = anchors[i].start;
+    final end = i + 1 < anchors.length ? anchors[i + 1].start : body.length;
+    // 段首往前找本条对象开头，歌名/歌手字段在 MUSICRID 前后都有。
+    final objStart = body.lastIndexOf("{'", start);
+    final segment = body.substring(objStart < 0 ? start : objStart, end);
+    final rid = anchors[i].group(1)!.replaceFirst('MUSIC_', '').trim();
+    final title = field(segment, 'SONGNAME');
+    if (rid.isEmpty || title.isEmpty || !seen.add(rid)) continue;
+    final artist = field(segment, 'ARTIST');
+    final album = field(segment, 'ALBUM');
+    var cover = field(segment, 'web_albumpic_short');
+    if (cover.isNotEmpty && !cover.startsWith('http')) {
+      cover = 'https://img1.kuwo.cn/star/albumcover/$cover';
+    }
+    items.add(
+      DramaSiteItem(
+        id: rid,
+        title: title,
+        cover: cover,
+        remark: [artist, album].where((e) => e.isNotEmpty).join(' · '),
+        category: '音乐',
+      ),
+    );
+  }
+  return items;
+}
+
+List<DramaSiteItem> parseNeteaseSearch(String body) {
+  final decoded = jsonDecode(body);
+  if (decoded is! Map) return const [];
+  final result = decoded['result'];
+  if (result is! Map) return const [];
+  final songs = result['songs'];
+  if (songs is! List) return const [];
+  final items = <DramaSiteItem>[];
+  for (final song in songs) {
+    if (song is! Map) continue;
+    final id = '${song['id'] ?? ''}'.trim();
+    final title = '${song['name'] ?? ''}'.trim();
+    if (id.isEmpty || title.isEmpty) continue;
+    final artists = <String>[];
+    final rawArtists = song['artists'] ?? song['ar'];
+    if (rawArtists is List) {
+      for (final artist in rawArtists) {
+        if (artist is Map) {
+          final name = '${artist['name'] ?? ''}'.trim();
+          if (name.isNotEmpty) artists.add(name);
+        }
+      }
+    }
+    var cover = '';
+    final album = song['album'] ?? song['al'];
+    if (album is Map) cover = '${album['picUrl'] ?? ''}'.trim();
+    items.add(
+      DramaSiteItem(
+        id: id,
+        title: title,
+        cover: cover,
+        remark: artists.join(' / '),
+        category: '音乐',
+      ),
+    );
+  }
+  return items;
+}
+
+/// 酷我网页播放地址接口：`{"code":200,"data":{"url":"..."}}`。
+String parseKuwoPlayUrl(String body) {
+  try {
+    final decoded = jsonDecode(body);
+    if (decoded is Map) {
+      final data = decoded['data'];
+      if (data is Map) {
+        final url = '${data['url'] ?? ''}'.trim();
+        if (url.startsWith('http')) return url;
+      }
+    }
+  } catch (_) {
+    // 非 JSON 时下面按纯文本直链兜底。
+  }
+  final text = body.trim();
+  return text.startsWith('http') ? text.split(RegExp(r'\s')).first : '';
+}
+
+class BuiltinMusicClient extends DramaSiteContentClient {
+  BuiltinMusicClient(this.siteId, {BuiltinMusicFetcher? fetcher})
+    : _fetcher = fetcher ?? _defaultFetch;
+
+  final String siteId;
+  final BuiltinMusicFetcher _fetcher;
+
+  bool get _isKuwo => siteId == builtinMusicKuwoId;
+
+  static const _ua =
+      'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36';
+
+  static Future<String> _defaultFetch(
+    Uri uri,
+    Map<String, String> headers,
+  ) async {
+    final response = await http
+        .get(uri, headers: headers)
+        .timeout(const Duration(seconds: 20));
+    if (response.statusCode != 200) {
+      throw StateError('音乐源请求失败（${response.statusCode}）');
+    }
+    return utf8.decode(response.bodyBytes, allowMalformed: true);
+  }
+
+  Map<String, String> get _headers => {
+    'User-Agent': _ua,
+    'Referer': _isKuwo ? 'https://www.kuwo.cn/' : 'https://music.163.com/',
+  };
+
+  @override
+  Future<List<DramaSiteCategory>> categories() async => [
+    for (final category in _categories)
+      DramaSiteCategory(category.id, category.name),
+  ];
+
+  Future<List<DramaSiteItem>> _searchPage(String keyword, int page) async {
+    final pn = page < 1 ? 0 : page - 1;
+    if (_isKuwo) {
+      final uri = Uri.parse('http://search.kuwo.cn/r.s').replace(
+        queryParameters: {
+          'all': keyword,
+          'ft': 'music',
+          'itemset': 'web_2013',
+          'client': 'kt',
+          'pn': '$pn',
+          'rn': '30',
+          'rformat': 'json',
+          'encoding': 'utf8',
+        },
+      );
+      return parseKuwoSearch(await _fetcher(uri, _headers));
+    }
+    final uri = Uri.parse('https://music.163.com/api/search/get/web').replace(
+      queryParameters: {
+        'csrf_token': '',
+        's': keyword,
+        'type': '1',
+        'offset': '${pn * 30}',
+        'total': 'true',
+        'limit': '30',
+      },
+    );
+    return parseNeteaseSearch(await _fetcher(uri, _headers));
+  }
+
+  @override
+  Future<DramaSiteCatalogPage> catalog(String categoryId, int page) async {
+    final category = _categories.where((e) => e.id == categoryId).firstOrNull;
+    final items = await _searchPage(category?.keyword ?? '热门歌曲', page);
+    return DramaSiteCatalogPage(items: items, hasMore: items.length >= 30);
+  }
+
+  @override
+  Future<List<DramaSiteItem>> search(String query) async {
+    final keyword = query.trim();
+    if (keyword.isEmpty) return const [];
+    return _searchPage(keyword, 1);
+  }
+
+  @override
+  Future<DramaSiteDetail> detail(String seriesId) async => DramaSiteDetail(
+    id: seriesId,
+    title: '音乐',
+    cover: '',
+    episodes: [DramaSiteEpisode(videoId: seriesId, title: '播放')],
+  );
+
+  @override
+  Future<DramaPlaySource> playSource(DramaSiteEpisode episode) async {
+    final id = episode.videoId.trim();
+    if (id.isEmpty) throw StateError('歌曲 id 为空');
+    if (!_isKuwo) {
+      return DramaPlaySource(
+        url: 'https://music.163.com/song/media/outer/url?id=$id.mp3',
+        headers: _headers,
+      );
+    }
+    final uri = Uri.parse('https://www.kuwo.cn/api/v1/www/music/playUrl')
+        .replace(
+          queryParameters: {'mid': id, 'type': 'music', 'httpsStatus': '1'},
+        );
+    var url = '';
+    try {
+      url = parseKuwoPlayUrl(await _fetcher(uri, _headers));
+    } catch (_) {
+      url = '';
+    }
+    if (url.isEmpty) {
+      // 老转换接口兜底：回纯文本直链。
+      final fallback = Uri.parse('http://antiserver.kuwo.cn/anti.s').replace(
+        queryParameters: {
+          'format': 'mp3',
+          'rid': 'MUSIC_$id',
+          'type': 'convert_url',
+          'response': 'res',
+        },
+      );
+      url = parseKuwoPlayUrl(await _fetcher(fallback, _headers));
+    }
+    if (url.isEmpty) throw StateError('这首歌取不到播放地址');
+    return DramaPlaySource(url: url, headers: _headers);
+  }
+}
