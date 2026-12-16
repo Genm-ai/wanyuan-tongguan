@@ -17,7 +17,6 @@ import '../services/music_library_store.dart';
 import '../services/poster_cache.dart';
 import '../services/shell_proxy_url.dart';
 import '../services/source_registry.dart';
-import '../widgets/tab_picker_return_bar.dart';
 import 'audio_page.dart';
 import 'player_page.dart';
 import 'source_management_page.dart';
@@ -45,17 +44,12 @@ enum _MusicSection { browse, queue, favorites }
 class MusicPage extends StatefulWidget {
   const MusicPage({
     super.key,
-    this.tabPickerIds = const [],
-    this.onPickTab,
     this.entriesLoader,
     this.clientResolver,
     this.store,
     this.localPicker,
     this.trackOpener,
   });
-
-  final List<String> tabPickerIds;
-  final ValueChanged<String>? onPickTab;
 
   /// 测试注入缝；生产走登记表/本地文件选择/既有播放链。
   final MusicEntriesLoader? entriesLoader;
@@ -511,12 +505,9 @@ class _MusicPageState extends State<MusicPage> {
         bottom: false,
         child: Column(
           children: [
-            if (widget.tabPickerIds.isNotEmpty && widget.onPickTab != null)
-              TabPickerReturnBar(
-                currentId: 'music',
-                tabIds: widget.tabPickerIds,
-                onSelect: widget.onPickTab!,
-              ),
+            // 顶部不挂「返回选择页签」黑底条（2026-12-16 用户报
+            // 音乐顶部那个怎么回来了）：各区顶部黑底返回条已删，
+            // 返回走底栏，音乐页与点播/网盘等区同口径。
             _header(scheme),
             _sourceStrip(scheme),
             if (_categories.isNotEmpty && _section == _MusicSection.browse)

@@ -121,6 +121,9 @@ void main() {
 
     expect(find.text('音乐'), findsOneWidget);
     expect(find.text('竖屏点歌台'), findsOneWidget);
+    // 顶部黑底「返回选择页签」条各区已删，音乐页不得回来。
+    expect(find.byKey(const Key('tab_picker_return')), findsNothing);
+    expect(find.text('返回选择页签'), findsNothing);
     expect(find.text('热门歌曲'), findsOneWidget);
     expect(find.byKey(const ValueKey('music_category_hot')), findsOneWidget);
 
