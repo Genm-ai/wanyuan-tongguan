@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../services/app_update.dart';
+import '../services/builtin_site_update.dart';
 import '../services/hot_update.dart';
 import '../widgets/series_detail/moyi_detail_theme.dart';
 import '../widgets/settings/settings_widgets.dart';
@@ -17,11 +18,18 @@ import '../widgets/settings/settings_widgets.dart';
 /// 就摆在本页（当前补丁/检查中/已下载待重启+立即重启/已是
 /// 最新），不用重装；此前热更新只有启动静默查、页面上看不见。
 class AppUpdatePage extends StatefulWidget {
-  const AppUpdatePage({super.key, this.checker, this.bridge, this.hotUpdate});
+  const AppUpdatePage({
+    super.key,
+    this.checker,
+    this.bridge,
+    this.hotUpdate,
+    this.builtinSiteUpdate,
+  });
 
   final AppUpdateChecker? checker;
   final AppUpdateBridge? bridge;
   final HotUpdateService? hotUpdate;
+  final BuiltinSiteUpdateService? builtinSiteUpdate;
 
   @override
   State<AppUpdatePage> createState() => _AppUpdatePageState();
@@ -34,6 +42,8 @@ class _AppUpdatePageState extends State<AppUpdatePage> {
       widget.bridge ?? AppUpdateBridge.instance;
   late final HotUpdateService _hot =
       widget.hotUpdate ?? HotUpdateService.instance;
+  late final BuiltinSiteUpdateService _builtinSites =
+      widget.builtinSiteUpdate ?? BuiltinSiteUpdateService.instance;
 
   AppVersion? _current;
   AppReleaseInfo? _latest;
@@ -57,11 +67,13 @@ class _AppUpdatePageState extends State<AppUpdatePage> {
   void initState() {
     super.initState();
     _hot.state.addListener(_onHotState);
+    _builtinSites.state.addListener(_onHotState);
     _loadCurrent();
     // 进页自动更新：整包查新版 + 热更新查补丁并自动下载落盘，
     // 用户不用再点检查；失败各自在本页明示、可点检查更新重试。
     _check();
     _hot.checkManually();
+    _builtinSites.checkManually();
   }
 
   void _onHotState() {
@@ -81,6 +93,19 @@ class _AppUpdatePageState extends State<AppUpdatePage> {
     };
   }
 
+  String get _builtinSiteSubtitle {
+    final sites = _builtinSites.state.value;
+    return switch (sites.phase) {
+      BuiltinSiteUpdatePhase.checking => '正在检查内置站点更新…',
+      BuiltinSiteUpdatePhase.updated => sites.message,
+      BuiltinSiteUpdatePhase.failed => '检查失败，点检查更新重试',
+      BuiltinSiteUpdatePhase.upToDate =>
+        sites.installedVersion == null
+            ? '已是最新（随包站点，支持热更新）'
+            : '已是最新（热更新 ${sites.stationCount ?? ''} 站）',
+    };
+  }
+
   Future<void> _loadCurrent() async {
     final version = await _checker.currentVersion();
     if (!mounted) return;
@@ -88,8 +113,9 @@ class _AppUpdatePageState extends State<AppUpdatePage> {
   }
 
   Future<void> _check() async {
-    // 检查更新一钮两查：热更新不受整包忙碌态挡。
+    // 检查更新一钮三查：热补丁/内置站点热更新不受整包忙碌态挡。
     _hot.checkManually();
+    _builtinSites.checkManually();
     if (_busy) return;
     setState(() {
       _busy = true;
@@ -164,6 +190,7 @@ class _AppUpdatePageState extends State<AppUpdatePage> {
   @override
   void dispose() {
     _hot.state.removeListener(_onHotState);
+    _builtinSites.state.removeListener(_onHotState);
     _downloader?.cancel();
     super.dispose();
   }
@@ -213,6 +240,12 @@ class _AppUpdatePageState extends State<AppUpdatePage> {
                                 child: const Text('立即重启'),
                               )
                             : null,
+                      ),
+                      SettingsRow(
+                        icon: LucideIcons.globe,
+                        iconTile: true,
+                        title: '内置站点',
+                        subtitle: _builtinSiteSubtitle,
                       ),
                       SettingsRow(
                         icon: LucideIcons.download,

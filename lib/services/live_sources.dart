@@ -6,6 +6,8 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
+import 'site_library_hot_files.dart';
+
 enum LiveProtocol { pingtai, list, api }
 
 /// 内置片库源 id：与 services/whos_live_bridge.dart 的桥层共用。
@@ -699,6 +701,15 @@ class LiveSources {
     _ensureBuiltinFlight = null;
   }
 
+  /// 内置站点热更新装完后清内置直播内存态，下一程
+  /// ensureBuiltinLoaded 按热库名单/内容重抽（名单指纹变了
+  /// 落盘清单自动作废），直播源与内置站点同版生效。
+  static void resetBuiltinForHotUpdate() {
+    assetBuiltin = <LiveSource>[];
+    assetBuiltinExpected = 0;
+    _lastBuiltinAttemptAt = null;
+  }
+
   /// 直播源内置就绪：单飞抽取随包 27 源。失败不抛（原生两源
   /// 仍可用），下次调用重试自愈。抽齐才算就绪；残缺时下次
   /// 调用重试（两次重试至少隔 30 秒，防永久残缺时每程重解
@@ -808,8 +819,18 @@ class LiveSources {
     Future<Directory> Function()? supportDirProvider,
   }) async {
     try {
+      final support =
+          await (supportDirProvider ?? getApplicationSupportDirectory)();
+      // 内置站点热更新（2026-12-16）：生产路（没注入资产
+      // 加载器）优先读热库整套验过的名单+站点库，直播内置
+      // 源随热更新同版；没装/残套回落随包资产。测试注入
+      // 加载器时不读热库，保持夹具确定性。
+      final hot = (assetTextLoader == null && assetBytesLoader == null)
+          ? await readVerifiedBuiltinSiteHotFiles(support)
+          : null;
       final loadText = assetTextLoader ?? (a) => rootBundle.loadString(a);
-      final rosterText = await loadText('assets/site_library/roster.json');
+      final rosterText =
+          hot?.rosterText ?? await loadText('assets/site_library/roster.json');
       final roster = jsonDecode(rosterText);
       final rows = roster is Map ? roster['stations'] : null;
       final liveRows = <Map<String, dynamic>>[
@@ -821,8 +842,6 @@ class LiveSources {
       ];
       if (liveRows.isEmpty) return;
       assetBuiltinExpected = liveRows.length;
-      final support =
-          await (supportDirProvider ?? getApplicationSupportDirectory)();
       final dir = Directory('${support.path}/live_builtin');
       await dir.create(recursive: true);
       // 快路：上次抽取的清单齐全且 m3u 文件都在，直接还原。
@@ -880,7 +899,9 @@ class LiveSources {
       final loadBytes =
           assetBytesLoader ??
           (a) async => (await rootBundle.load(a)).buffer.asUint8List();
-      final gz = await loadBytes('assets/site_library/site_library.sql.gz');
+      final gz =
+          hot?.sqlBytes ??
+          await loadBytes('assets/site_library/site_library.sql.gz');
       final sql = utf8.decode(gzip.decode(gz));
       final sources = <LiveSource>[];
       final manifest = <Map<String, dynamic>>[];

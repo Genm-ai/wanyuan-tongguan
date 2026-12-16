@@ -53,6 +53,7 @@ import 'widgets/xp/minimized_windows.dart';
 import 'widgets/startup_gate.dart';
 import 'pages/bottom_nav_manage_page.dart';
 import 'services/app_log.dart';
+import 'services/builtin_site_update.dart';
 import 'services/hot_update.dart';
 import 'services/logging/application_exit_info.dart';
 import 'services/bottom_nav_prefs.dart';
@@ -548,6 +549,9 @@ class _FqAppState extends State<FqApp> {
       // 热更新（2026-12-15 用户令从仓库热更新）：启动确认补丁
       // 启动成功并查仓库补丁、下载完从根导航弹重启确认。
       HotUpdatePresenter.instance.bind(_navigatorKey);
+      // 内置站点热更新（2026-12-16 用户令）：启动/回前台/
+      // 定时自动查内置站点清单，装完当场生效不用重启。
+      BuiltinSiteUpdatePresenter.instance.bind(_navigatorKey);
       // 海阔口令剪贴板全局监听（二期）：回前台＋冷启首帧各查
       // 一次，任意页面都能弹导入确认（三护栏在检测函数里）。
       HaikuoClipboardMonitor.instance.install(

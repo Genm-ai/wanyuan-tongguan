@@ -338,6 +338,9 @@ class AppBackupService {
     if (normalized.startsWith('site_library/bundled_site_library/')) {
       return true;
     }
+    // 内置站点热更新文件可按清单重新下载，不入备份：旧备份
+    // 还原不许把新热库顶回旧版（版本只进不退）。
+    if (normalized.startsWith('site_library/hot_builtin/')) return true;
     if (normalized.startsWith('site_library/') &&
         (base == 'site_library.db' ||
             base.startsWith('site_library.db-') ||
