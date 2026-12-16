@@ -1042,17 +1042,34 @@ class LiveSources {
 
   /// 从站点库 SQL 文本抽一行 station_code（file/code/ext）。
   /// SQL 字符串字面量 '' 转义按标准解析；找不到回 null。
+  /// 兼容新旧两版转储格式（2026-12-16 直播内置恢复定根）：
+  /// 旧版表名带引号 `INSERT INTO "station_code"`，新版不带
+  /// 引号且代码列裹 `replace('...\n...','\n',char(10))`——
+  /// 旧解析器只认旧格式，随包库换新格式后 27 个内置直播源
+  /// 全抽不到、直播内置整表消失。
   @visibleForTesting
   static ({String? file, String? code, String? ext})? parseStationCodeRow(
     String sql,
     String siteId,
   ) {
-    final marker = 'INSERT INTO "station_code" VALUES(\'$siteId\',';
-    var i = sql.indexOf(marker);
+    var i = -1;
+    for (final marker in [
+      'INSERT INTO "station_code" VALUES(\'$siteId\',',
+      'INSERT INTO station_code VALUES(\'$siteId\',',
+    ]) {
+      final at = sql.indexOf(marker);
+      if (at >= 0) {
+        i = at + marker.length;
+        break;
+      }
+    }
     if (i < 0) return null;
-    i += marker.length;
     final values = <String?>[];
     while (values.length < 5) {
+      // 新版代码列：replace('...\n...','\n',char(10))，取内层
+      // 字面量并把字面 \n 还原成真换行。
+      final isReplace = sql.startsWith('replace(', i);
+      if (isReplace) i += 'replace('.length;
       if (sql.startsWith('NULL', i)) {
         values.add(null);
         i += 4;
@@ -1071,7 +1088,14 @@ class LiveSources {
             break;
           }
         }
-        values.add(buf.toString());
+        var value = buf.toString();
+        if (isReplace) {
+          // 跳过 replace 的后两参 ','\n',char(10))'。
+          const suffix = ",'\\n',char(10))";
+          if (sql.startsWith(suffix, i)) i += suffix.length;
+          value = value.replaceAll('\\n', '\n');
+        }
+        values.add(value);
       } else {
         var j = i;
         while (j < sql.length && sql[j] != ',' && sql[j] != ')') {

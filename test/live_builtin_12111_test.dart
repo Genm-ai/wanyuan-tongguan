@@ -30,6 +30,22 @@ void main() {
     expect(LiveSources.parseStationCodeRow(sql, 'zzz'), isNull);
   });
 
+  test('parseStationCodeRow 认新版转储格式（无引号表名+replace裹代码）', () {
+    // 2026-12-16 直播内置恢复定根：随包库换新格式后旧解析器
+    // 抽不到 27 源，直播内置整表消失。
+    const sql =
+        "INSERT INTO station_code VALUES('m','m.m3u',"
+        "replace('#EXTM3U\\n#EXTINF:-1,频道\\nhttp://x/1.m3u8',"
+        "'\\n',char(10)),'sha',NULL,NULL,0);"
+        "INSERT INTO station_code VALUES('p',NULL,NULL,'sha2',"
+        '\'{"protocol":"pingtai","endpoints":["http://h/mf"]}\',NULL,0);';
+    final m = LiveSources.parseStationCodeRow(sql, 'm');
+    expect(m?.file, 'm.m3u');
+    expect(m?.code, contains('#EXTINF:-1,频道\nhttp://x/1.m3u8'));
+    final p = LiveSources.parseStationCodeRow(sql, 'p');
+    expect(p?.ext, contains('pingtai'));
+  });
+
   test('ensureBuiltinLoaded 直读随包资产抽 27 源且自愈', () async {
     final dir = await Directory.systemTemp.createTemp('live_builtin_test');
     addTearDown(() => dir.delete(recursive: true));
