@@ -219,7 +219,7 @@ void main() {
     });
   });
 
-  group('公开整包清单兜底（测试仓私有 404）', () {
+  group('公开整包清单兜底（只鉴权版，测试版私有）', () {
     Map<String, dynamic> manifest() => <String, dynamic>{
       'version': 1,
       'releases': <Map<String, dynamic>>[
@@ -267,7 +267,7 @@ void main() {
       expect(parseAppUpdateManifest(null, 'test'), isNull);
     });
 
-    test('Releases API 404 时走清单兜底，测试版也查得到新版', () async {
+    test('Releases API 404 时走清单兜底，鉴权版查得到新版', () async {
       // flutter test 默认 mock HttpClient 恒回 400，关掉走真 loopback。
       HttpOverrides.global = null;
       SharedPreferences.setMockInitialValues(<String, Object>{});
@@ -286,7 +286,7 @@ void main() {
       final checker = AppUpdateChecker(
         releasesApiUrl: '$base/releases',
         manifestUrls: <String>['$base/missing.json', '$base/manifest.json'],
-        flavor: 'test',
+        flavor: 'auth',
       );
       final latest = await checker.fetchLatest();
       expect(latest?.version, const AppVersion(2026, 12, 139, 202612139));
@@ -306,13 +306,43 @@ void main() {
       final checker = AppUpdateChecker(
         releasesApiUrl: '$base/releases',
         manifestUrls: <String>['$base/manifest.json'],
-        flavor: 'test',
+        flavor: 'auth',
       );
       await expectLater(
         checker.fetchLatest(),
         throwsA(predicate<Object>((e) => appUpdateErrorText(e) == '更新源返回 404')),
       );
       expect(appUpdateErrorText(StateError('更新源返回 404')), '更新源返回 404');
+    });
+
+    test('测试版私有不走公开清单，整包私发明示', () async {
+      HttpOverrides.global = null;
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      var manifestHits = 0;
+      server.listen((request) async {
+        if (request.uri.path == '/manifest.json') {
+          manifestHits++;
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(jsonEncode(manifest()));
+        } else {
+          request.response.statusCode = HttpStatus.notFound;
+        }
+        await request.response.close();
+      });
+      final base = 'http://${server.address.host}:${server.port}';
+      final checker = AppUpdateChecker(
+        releasesApiUrl: '$base/releases',
+        manifestUrls: <String>['$base/manifest.json'],
+        flavor: 'test',
+      );
+      await expectLater(
+        checker.fetchLatest(),
+        throwsA(predicate<Object>(
+            (e) => appUpdateErrorText(e).contains('测试版为私有版'))),
+      );
+      expect(manifestHits, 0);
     });
   });
 

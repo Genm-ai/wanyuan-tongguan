@@ -145,6 +145,10 @@ void main() {
     expect(find.text('热更新已自动下载'), findsNothing);
   });
 
+  test('热补丁通道恒鉴权版，测试版转私有走鉴权版热更新', () {
+    expect(kHotPatchFlavor, 'auth');
+  });
+
   test('版本展示带补丁号', () {
     expect(HotUpdateService.versionLabel('2026.12.134', null), '2026.12.134');
     expect(HotUpdateService.versionLabel('2026.12.134', 3), '2026.12.134·补丁3');

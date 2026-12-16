@@ -18,7 +18,10 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
 import 'app_log.dart';
-import 'app_variant.dart';
+
+/// 热补丁通道恒鉴权版：测试版转私有后走鉴权版热更新
+/// （用户 2026-12-16 令），公开清单不再有 test 条目。
+const String kHotPatchFlavor = 'auth';
 
 enum HotUpdatePhase {
   /// 本包不带更新器（非 Android）：静默。
@@ -111,7 +114,8 @@ class HotPatchEntry {
     this.notes = '',
   });
 
-  /// auth=鉴权版鸿蒙视界，test=测试版鸿蒙影视，两版补丁不串。
+  /// 恒 auth：测试版已转私有（用户 2026-12-16 令），走鉴权版
+  /// 热更新通道，不再单独发测试版补丁进公开仓。
   final String flavor;
 
   /// 补丁绑定的基线整包 versionCode，不等不下。
@@ -239,7 +243,7 @@ class RepoHotUpdateGateway implements HotUpdateGateway {
   @override
   bool get isAvailable => Platform.isAndroid;
 
-  String get _flavor => kHmysTest ? 'test' : 'auth';
+  String get _flavor => kHotPatchFlavor;
 
   Future<Map<String, Object?>> _readStatus({bool refresh = false}) async {
     if (!refresh && _status != null) return _status!;

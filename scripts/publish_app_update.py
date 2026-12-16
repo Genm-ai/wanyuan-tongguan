@@ -15,9 +15,9 @@ AppUpdateChecker 先查本版发布仓、失败走清单兜底。鉴权版也
       --notes-file release-notes.md
   --dry-run 只算清单条目不上传。
 
-注意：APK 进公开仓后任何人可下载。测试版整包自动更新与
-「私发」不可兼得，用户 2026-12-16 令测试版也要在版本号
-自动更新，按此口径发布。
+注意：APK 进公开仓后任何人可下载。测试版已转私有
+（用户 2026-12-16 令），本脚本只许发鉴权版，测试版整包
+私发、热更新走鉴权版通道。
 """
 import argparse
 import base64
@@ -56,7 +56,8 @@ def api(token, method, url, data=None, ctype="application/json"):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--flavor", choices=["auth", "test"], required=True)
+    # 测试版已转私有(用户2026-12-16令):公开仓只许发鉴权版
+    parser.add_argument("--flavor", choices=["auth"], required=True)
     parser.add_argument("--version", required=True, help="如 2026.12.139")
     parser.add_argument("--version-code", type=int, required=True)
     parser.add_argument("--apk", required=True)

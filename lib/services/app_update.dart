@@ -37,14 +37,12 @@ String get appUpdateReleasesPageUrl =>
 /// 影视（与热补丁清单 flavor 同口径，两版不串）。
 String get kAppUpdateFlavor => kHmysTest ? 'test' : 'auth';
 
-/// 整包更新公开清单（2026-12-16 用户报测试版软件更新页
-/// 「更新源返回 404」定根）：测试仓 hongmeng-yingshi 是私有
-/// 仓，未登录调 GitHub Releases API 恒回 404，测试版整包
-/// 自动更新永远查不到。清单与整包 APK 放公开仓
-/// fanren-apk-plugins（app-update/manifest.json + Release
-/// 资产，与热补丁同仓同镜像口径），双版都走它兜底：鉴权仓
-/// API 限流/连不上时也查得到。发布走
-/// scripts/publish_app_update.py 上传 APK 并并入清单。
+/// 整包更新公开清单：只放鉴权版。测试版已转私有（用户
+/// 2026-12-16 令「赶紧把测试版转私有」），测试 APK 不再进
+/// 公开仓 fanren-apk-plugins，整包走私发；测试版热更新走
+/// 鉴权版通道（见 hot_update.dart kHotPatchFlavor）。鉴权仓
+/// API 限流/连不上时走清单兜底。发布走
+/// scripts/publish_app_update.py（只许 auth）。
 const List<String> kAppUpdateManifestUrls = <String>[
   'https://raw.githubusercontent.com/hoyittvggfh45/fanren-apk-plugins/main/app-update/manifest.json',
   'https://cdn.jsdelivr.net/gh/hoyittvggfh45/fanren-apk-plugins@main/app-update/manifest.json',
@@ -484,10 +482,9 @@ class AppUpdateChecker {
 
   Future<AppVersion> currentVersion() => _bridge.currentVersion();
 
-  /// 查整包最新版：先查本版发布仓 Releases API；查不到
-  /// （测试仓私有恒 404、鉴权仓限流 403、断网）再走公开仓
-  /// app-update 清单兜底，双版同口径自动更新。两路都失败
-  /// 才抛错，文案带第一路状态码方便定位。
+  /// 查整包最新版：先查本版发布仓 Releases API；鉴权版查不到
+  /// （限流 403、断网）再走公开仓 app-update 清单兜底。
+  /// 测试版已转私有，不走公开清单，整包私发。
   Future<AppReleaseInfo?> fetchLatest() async {
     Object? firstError;
     try {
@@ -501,6 +498,13 @@ class AppUpdateChecker {
       // 继续兜底查一遍，查不到才回 null（已是最新口径）。
     } catch (error) {
       firstError = error;
+    }
+    if ((_flavor ?? kAppUpdateFlavor) == 'test') {
+      // 测试版私有：不查公开清单（公开仓已撤 test 条目与 APK）。
+      if (firstError != null) {
+        throw StateError('测试版为私有版，整包走私发，热更新走鉴权版通道');
+      }
+      return null;
     }
     final fromManifest = await _fetchLatestFromManifest();
     if (fromManifest != null) return _cacheLatest(fromManifest);
