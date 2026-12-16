@@ -1583,10 +1583,25 @@ class SiteLibraryService {
         // 站代码永久缺席（exists 跳过、装载照常算成功）。
         for (var attempt = 0; attempt < 2; attempt++) {
           try {
-            final exists = await target.exists();
-            if (!exists || await target.length() == 0) {
+            // 已存在不等于完好：旧写法 exists 且非空就跳过，
+            // 进程在 writeAsString 中途被杀留下的半截文件会
+            // 永久毒化这一站（每次装载都认半截代码、py 语法
+            // 错整站打不开）。路径里带 code_sha256，现存文件
+            // 必须实算哈希对上才复用；写新文件走临时文件+
+            // 改名原子就位，中途被杀只留临时文件不留半截正本
+            // （2026-12-16 分片D定根）。
+            var reusable = false;
+            if (await target.exists() && await target.length() > 0) {
+              reusable =
+                  codeSha256 == null ||
+                  codeSha256.isEmpty ||
+                  await _streamedSha256(target) == codeSha256;
+            }
+            if (!reusable) {
               await codeDir.create(recursive: true);
-              await target.writeAsString(codeText, flush: true);
+              final temp = File('${target.path}.tmp');
+              await temp.writeAsString(codeText, flush: true);
+              await temp.rename(target.path);
             }
             codeFilePath = target.path;
             break;
@@ -1600,9 +1615,17 @@ class SiteLibraryService {
       if (ext != null && ext.length > siteLibraryExtInlineLimit) {
         final extTarget = File('${dir.path}/code/$hashKey.ext');
         try {
-          if (!await extTarget.exists()) {
+          // 同代码文件口径：现存 ext 与库里原文逐字对上才
+          // 复用（半截 ext 同样永久毒化），写走临时+改名。
+          var reusable = false;
+          if (await extTarget.exists()) {
+            reusable = await extTarget.readAsString() == ext;
+          }
+          if (!reusable) {
             await Directory('${dir.path}/code').create(recursive: true);
-            await extTarget.writeAsString(ext);
+            final temp = File('${extTarget.path}.tmp');
+            await temp.writeAsString(ext, flush: true);
+            await temp.rename(extTarget.path);
           }
           extFilePath = extTarget.path;
           ext = null;

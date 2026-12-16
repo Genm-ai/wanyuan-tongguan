@@ -71,7 +71,10 @@ void main() {
       final report = await SourcePurgeService.run(
         [
           entry('imported'),
-          entry('builtin', extra: {'sqlManaged': true}),
+          entry(
+            'builtin',
+            extra: {'sqlManaged': true, 'siteZone': 'builtin', 'bundled': true},
+          ),
           entry('alive'),
         ],
         detectOne: (e) async => e.id == 'alive'
@@ -142,11 +145,15 @@ void main() {
           outcomeOf('alive', DetectState.ok, '可用'),
         ],
         lookup: (id) => switch (id) {
-          'builtin' => entry(id, extra: {'sqlManaged': true}),
+          'builtin' => entry(
+            id,
+            extra: {'sqlManaged': true, 'siteZone': 'builtin', 'bundled': true},
+          ),
           'hope' => SourceEntry(id: id, name: id, kind: SourceKind.hopePlugin),
           _ => entry(id),
         },
         addToBin: (entries) async => binned.addAll(entries),
+        detectOne: (e) async => outcomeOf(e.id, DetectState.dead, '分类没出数据'),
       );
       expect(result.removed, 3);
       expect(result.shieldedSkipped, 1);
@@ -171,6 +178,70 @@ void main() {
       expect(result.networkAbort, isTrue);
       expect(result.removed, 0);
       expect(binned, isEmpty);
+    });
+
+    test('单轮快检失效但复核活着不卸载', () async {
+      final binned = <SiteRecycleEntry>[];
+      var rounds = 0;
+      final result = await uninstallDeadOutcomes(
+        [outcomeOf('flaky', DetectState.dead, '分类没出数据')],
+        lookup: entry,
+        addToBin: (entries) async => binned.addAll(entries),
+        detectOne: (e) async {
+          rounds++;
+          return outcomeOf(
+            e.id,
+            rounds < 3 ? DetectState.dead : DetectState.ok,
+            '复核',
+          );
+        },
+      );
+      expect(result.removed, 0);
+      expect(binned, isEmpty);
+    });
+
+    test('壳侧失败（客户端建不出来）不判死不卸载', () async {
+      final binned = <SiteRecycleEntry>[];
+      final result = await uninstallDeadOutcomes(
+        [
+          outcomeOf('a', DetectState.dead, '站源当前不可用（客户端建不出来）'),
+          outcomeOf('b', DetectState.dead, 'py 文件不存在'),
+        ],
+        lookup: entry,
+        addToBin: (entries) async => binned.addAll(entries),
+        detectOne: (e) async => outcomeOf(e.id, DetectState.dead, 'x'),
+      );
+      expect(result.removed, 0);
+      expect(binned, isEmpty);
+      expect(
+        purgeVerdictOf([
+          outcomeOf('a', DetectState.dead, 'jar MD5 校验不符'),
+          outcomeOf('a', DetectState.dead, 'jar MD5 校验不符'),
+          outcomeOf('a', DetectState.dead, 'jar MD5 校验不符'),
+        ]),
+        PurgeVerdict.unknown,
+      );
+    });
+
+    test('插件区 sqlManaged 行 zone 归 plugin 不连累内置', () {
+      expect(
+        purgeRecycleZoneOf(
+          entry(
+            'plugin:seed_x',
+            extra: {'sqlManaged': true, 'siteZone': 'plugin'},
+          ),
+        ),
+        'plugin',
+      );
+      expect(
+        purgeRecycleZoneOf(
+          entry(
+            'seed_x',
+            extra: {'sqlManaged': true, 'siteZone': 'builtin', 'bundled': true},
+          ),
+        ),
+        'builtin',
+      );
     });
   });
 }

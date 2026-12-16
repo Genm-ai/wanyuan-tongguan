@@ -38,6 +38,13 @@ PurgeVerdict purgeVerdictOf(List<DetectOutcome> rounds) {
   for (final outcome in rounds) {
     if (_looksShielded(outcome)) return PurgeVerdict.unknown;
   }
+  // 壳侧失败（客户端建不出来/代码文件缺失/jar 指纹或类对不上/
+  // 运行时未就绪）：这是 app 链路或装载状态坏，不是站点死了，
+  // 任一轮命中就不判死——否则一次装载事故会被源检测放大成
+  // 整批活站被卸载（2026-12-16 分片D定根）。
+  for (final outcome in rounds) {
+    if (purgeLooksShellFailure(outcome)) return PurgeVerdict.unknown;
+  }
   if (rounds.every((o) => o.state == DetectState.dead)) {
     return PurgeVerdict.dead;
   }
@@ -75,28 +82,63 @@ bool purgeLooksNetworkFailure(DetectOutcome outcome) {
       text.contains('remote end closed') ||
       text.contains('handshake') ||
       text.contains('dns') ||
-      text.contains('failed host lookup');
+      text.contains('failed host lookup') ||
+      text.contains('failed to resolve') ||
+      text.contains('name or service not known') ||
+      text.contains('ssl') ||
+      text.contains('certificate') ||
+      text.contains('proxyerror') ||
+      text.contains('proxy error') ||
+      text.contains('bad gateway') ||
+      text.contains('service unavailable') ||
+      text.contains('gateway timeout') ||
+      text.contains('http 502') ||
+      text.contains('http 503') ||
+      text.contains('http 504') ||
+      text.contains('remote disconnected') ||
+      text.contains('broken pipe') ||
+      text.contains('eof occurred') ||
+      text.contains('请求不通') ||
+      text.contains('无网络');
 }
 
-/// 内置站判定：回收站 zone 归 builtin，清空时走真删模块口径。
-bool purgeIsBuiltin(SourceEntry entry) {
-  return entry.kind == SourceKind.builtinDrama ||
-      entry.extra['builtin'] == true ||
-      entry.extra['sqlManaged'] == true ||
-      entry.extra['seedId'] != null;
+/// 壳侧失败特征：失败在 app 链路/装载状态，不在站点本身。
+/// 这类结果一律「无法判定」不判死（见 purgeVerdictOf）。
+bool purgeLooksShellFailure(DetectOutcome outcome) {
+  final text = [
+    outcome.detail,
+    for (final step in outcome.steps) step.detail,
+  ].join(' ').toLowerCase();
+  return text.contains('客户端建不出来') ||
+      text.contains('站源当前不可用') ||
+      text.contains('py 文件不存在') ||
+      text.contains('js 文件不存在') ||
+      text.contains('书源文件不存在') ||
+      text.contains('缺少 jar 规格') ||
+      text.contains('缺少插件指针') ||
+      text.contains('jar md5') ||
+      text.contains('jar 文件不存在') ||
+      text.contains('未找到站点类') ||
+      text.contains('运行时未就绪') ||
+      text.contains('桥未就绪') ||
+      text.contains('检测出错') ||
+      text.contains('检测异常');
 }
 
 /// 回收站 zone 口径：内置站 builtin（清空真删模块）、指针型
 /// 插件站 plugin（清空卸插件本体防对账复活）、其余 import。
 String purgeRecycleZoneOf(SourceEntry? entry) {
   if (entry == null) return 'import';
-  if (purgeIsBuiltin(entry)) return 'builtin';
-  return switch (entry.kind) {
-    SourceKind.hopePlugin ||
-    SourceKind.idjPlugin ||
-    SourceKind.wasmPlugin => 'plugin',
-    _ => 'import',
-  };
+  // zone 以登记行权威标记为准（siteZoneOfEntry）：插件库装的
+  // sqlManaged 行归 plugin，不许按「sqlManaged=内置」误归
+  // builtin——误归后清空回收站会走 uninstallBuiltinSite 真删
+  // 内置同站模块，连累内置区（2026-12-16 分片D定根）。
+  final zone = siteZoneOfEntry(entry);
+  if (zone != 'import') return zone;
+  if (entry.kind == SourceKind.builtinDrama || entry.extra['seedId'] != null) {
+    return 'builtin';
+  }
+  return 'import';
 }
 
 SiteRecycleEntry _recycleEntryOf(
@@ -116,14 +158,20 @@ SiteRecycleEntry _recycleEntryOf(
 );
 
 /// 一键检测报告「卸载失效站」执行口（2026-12-16 用户令）：
-/// 失效站移入回收站卸载（可恢复），盾挡站不删（站还活着）、
-/// 网盘站不删；整批多数连接失败按断网论整批不删。
+/// 报告里的失效只是单轮快检（deep=false、不验播放）结果，
+/// 不许直接卸载——先按判死口径三轮深检复核（与源检测页
+/// 同一 SourcePurgeService.run），三轮全失效才移入回收站
+/// （可恢复）；盾挡/壳侧失败不删、网盘站不删；整批多数
+/// 连接失败按断网论整批不删。单轮快检里客户端建不出来/
+/// 代码文件缺失这类 app 链路失败此前会被直接当死站整批
+/// 卸载（2026-12-16 分片D定根）。
 /// 返回 (卸载数, 是否断网中止, 盾挡跳过数)。
 Future<({int removed, bool networkAbort, int shieldedSkipped})>
 uninstallDeadOutcomes(
   List<DetectOutcome> outcomes, {
   SourceEntry? Function(String id)? lookup,
   Future<void> Function(List<SiteRecycleEntry> entries)? addToBin,
+  Future<DetectOutcome> Function(SourceEntry entry)? detectOne,
 }) async {
   final dead = [
     for (final outcome in outcomes)
@@ -144,18 +192,37 @@ uninstallDeadOutcomes(
         registry.builtinEntries().where((e) => e.id == id).firstOrNull;
   }
 
-  final now = DateTime.now().millisecondsSinceEpoch;
-  final entries = <SiteRecycleEntry>[];
   var shielded = 0;
+  final targets = <SourceEntry>[];
+  final seen = <String>{};
   for (final outcome in dead) {
-    if (_looksShielded(outcome)) {
+    if (_looksShielded(outcome) || purgeLooksShellFailure(outcome)) {
       shielded++;
       continue;
     }
+    if (!seen.add(outcome.siteId)) continue;
     final entry = find(outcome.siteId);
-    if (entry?.kind == SourceKind.cloudDrive) continue;
-    entries.add(_recycleEntryOf(outcome.siteId, outcome.name, entry, now));
+    if (entry == null || entry.kind == SourceKind.cloudDrive) continue;
+    targets.add(entry);
   }
+  if (targets.isEmpty) {
+    return (removed: 0, networkAbort: false, shieldedSkipped: shielded);
+  }
+  final report = await SourcePurgeService.run(
+    targets,
+    detectOne: detectOne,
+    // 回收站条目由本口按 zone 组装后统一入箱，run 的默认
+    // 入箱关掉防重复。
+    deleteBatch: (_) async => 0,
+  );
+  if (report.networkAbort) {
+    return (removed: 0, networkAbort: true, shieldedSkipped: shielded);
+  }
+  final now = DateTime.now().millisecondsSinceEpoch;
+  final entries = [
+    for (final site in report.deleted)
+      _recycleEntryOf(site.entry.id, site.entry.name, site.entry, now),
+  ];
   if (entries.isNotEmpty) {
     if (addToBin != null) {
       await addToBin(entries);
@@ -287,7 +354,7 @@ class SourcePurgeService {
             outcome.state != DetectState.dead) {
           break;
         }
-        if (_looksShielded(outcome)) break;
+        if (_looksShielded(outcome) || purgeLooksShellFailure(outcome)) break;
       }
       done++;
       onProgress?.call(done, targets.length, entry.name);

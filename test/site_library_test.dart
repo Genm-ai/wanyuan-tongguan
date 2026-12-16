@@ -171,8 +171,7 @@ class _FakeExecutor implements SiteLibrarySqlExecutor {
   Future<List<Map<String, Object?>>> query(String sql) async {
     if (sql.contains('FROM schema_meta')) {
       return [
-        for (final e in fixture.meta.entries)
-          {'key': e.key, 'value': e.value},
+        for (final e in fixture.meta.entries) {'key': e.key, 'value': e.value},
       ];
     }
     if (sql.contains('FROM manifest')) return [fixture.manifestRow];
@@ -228,10 +227,7 @@ void main() {
     });
 
     test('签名与独立 HMAC 一致', () {
-      expect(
-        computeSiteLibrarySignature('abc123'),
-        _specSignature('abc123'),
-      );
+      expect(computeSiteLibrarySignature('abc123'), _specSignature('abc123'));
     });
 
     test('拆分器：字符串里的分号与 -- 不切', () {
@@ -247,8 +243,19 @@ void main() {
     test('数组与对象两种顶层都认', () async {
       final entries = parseSiteLibraryRoster(
         jsonEncode([
-          {'id': 'hongguo', 'name': '红果', 'zone': 'drama', 'kind': 'nativeGate'},
-          {'id': 'demo', 'name': '演示站', 'zone': 'video', 'kind': 'pyImport', 'adult': 1},
+          {
+            'id': 'hongguo',
+            'name': '红果',
+            'zone': 'drama',
+            'kind': 'nativeGate',
+          },
+          {
+            'id': 'demo',
+            'name': '演示站',
+            'zone': 'video',
+            'kind': 'pyImport',
+            'adult': 1,
+          },
         ]),
       );
       expect(entries, hasLength(2));
@@ -342,9 +349,7 @@ void main() {
     });
 
     test('核心版本任意值照常放行（2026-11-28 取消核心门）', () async {
-      final outcome = await runImport(
-        _LibFixture(coreVersion: '1999.01.01'),
-      );
+      final outcome = await runImport(_LibFixture(coreVersion: '1999.01.01'));
       expect(outcome.ok, isTrue);
       expect(outcome.error, isNull);
     });
@@ -420,6 +425,22 @@ void main() {
       expect(channels.single.title, '台一');
     });
 
+    test('半截代码/ext 文件不毒化：装载时哈希对不上重写正本', () async {
+      await File('${libDir.path}/site_library.db').writeAsString('DB');
+      const demoCode = "# demo spider\nprint('hi')\n";
+      final hash = _sha(demoCode);
+      final codeDir = Directory('${libDir.path}/code/$hash')
+        ..createSync(recursive: true);
+      // 模拟进程中途被杀留下的半截文件（非空、哈希对不上）。
+      await File('${codeDir.path}/demo.py').writeAsString('# demo spi');
+      await File('${libDir.path}/code/$hash.ext').writeAsString('xxx');
+      final service = makeService(_LibFixture());
+      await service.load();
+      final demo = service.stations.first;
+      expect(await File(demo.codeFilePath!).readAsString(), demoCode);
+      expect(await File(demo.extFilePath!).readAsString(), 'x' * 5000);
+    });
+
     test('落盘库格式版本任意值：照常激活（2026-11-28 拆版本门）', () async {
       final dbFile = File('${libDir.path}/site_library.db');
       await dbFile.writeAsString('DB');
@@ -433,9 +454,7 @@ void main() {
     test('落盘库核心版本任意值：照常激活（2026-11-28 取消核心门）', () async {
       final dbFile = File('${libDir.path}/site_library.db');
       await dbFile.writeAsString('DB');
-      final service = makeService(
-        _LibFixture(coreVersion: '1999.01.01'),
-      );
+      final service = makeService(_LibFixture(coreVersion: '1999.01.01'));
       await service.load();
       expect(service.imported, isTrue);
       expect(service.loadRejectionReason, isNull);
@@ -452,18 +471,13 @@ void main() {
       expect(service.stations, isEmpty);
       expect(LiveSources.sqlSources, isEmpty);
       expect(await File('${libDir.path}/site_library.db').exists(), isFalse);
-      expect(
-        await Directory('${libDir.path}/code').exists(),
-        isFalse,
-      );
+      expect(await Directory('${libDir.path}/code').exists(), isFalse);
     });
 
     test('经服务导入（版本匹配）后立即激活', () async {
       final fixture = _LibFixture();
       final sql = File('${root.path}/站点库.sql');
-      await sql.writeAsString(
-        'CREATE TABLE stations(site_id TEXT);\n',
-      );
+      await sql.writeAsString('CREATE TABLE stations(site_id TEXT);\n');
       final service = SiteLibraryService(
         supportDirectoryProvider: () async => root,
         readExecutorFactory: (_) async => _FakeExecutor(fixture),
@@ -500,6 +514,7 @@ void main() {
         importRuns++;
         return _factoryFor(_FakeExecutor(fixture))(tempPath);
       }
+
       final gzBytes = gzip.encode(
         utf8.encode('CREATE TABLE stations(site_id TEXT);\n'),
       );
