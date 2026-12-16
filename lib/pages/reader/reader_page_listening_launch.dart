@@ -124,8 +124,10 @@ extension _ReaderPageListeningLaunch on _ReaderPageState {
       );
       await _persistProgress();
       if (!mounted || chapterId != _chapter.itemId) return;
-      // Preserve the menu state so its borrowed capsule remains accessible
-      // when system TTS starts; do not reopen a menu the user has dismissed.
+      // 起播就收起工具条：跟随翻页在工具条展开时让位（用户操作页面不抢），
+      // 留着菜单起播等于朗读开始了文字页却不跟随，要手动翻页找朗读处。
+      // 胶囊在工具条里，点正文中央随时能再打开。
+      _setControlsVisible(false);
       await AudioPlaybackScope.startSystemTts(context, book);
     } catch (e) {
       if (mounted) _showMessage(SystemTts.errorMessage(e));

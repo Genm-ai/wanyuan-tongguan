@@ -63,6 +63,68 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('系统朗读无字幕轨时文字页跟随当前句翻页', (tester) async {
+    await _mount(tester);
+    final layout = _pager(tester).layout;
+    // TTS 会话只有 sentenceRange、没有字幕轨：句首落在后面几页。
+    _seedTts(sentenceStart: 1200);
+    await tester.pump(const Duration(milliseconds: 250));
+    final narration = _pager(tester).narrationRange;
+    expect(narration, isNotNull, reason: '系统朗读当前句应点亮');
+    expect(
+      _pager(tester).pageIndex,
+      layout.pageForOffset(narration!.$1),
+      reason: '文字页应自动跟到正在朗读的那一页，不用手动翻页找',
+    );
+    expect(_pager(tester).pageIndex, greaterThan(0));
+
+    // 朗读继续前进到更后面的句子，页面继续跟。
+    _seedTts(sentenceStart: 1600);
+    await tester.pump(const Duration(milliseconds: 250));
+    final later = _pager(tester).narrationRange;
+    expect(later, isNotNull);
+    expect(
+      _pager(tester).pageIndex,
+      layout.pageForOffset(later!.$1),
+      reason: '朗读句前进后文字页应继续跟随',
+    );
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('关掉朗读句高亮后系统朗读文字页仍跟随翻页', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'reader_narration_highlight': false,
+    });
+    await _mount(tester);
+    _seedTts(sentenceStart: 1200);
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(_pager(tester).narrationRange, isNull, reason: '高亮关着就不画底色');
+    expect(
+      _pager(tester).pageIndex,
+      greaterThan(0),
+      reason: '高亮开关只管底色，不能连带关掉跟随翻页',
+    );
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('滚动模式系统朗读文字页跟随当前句滚动', (tester) async {
+    SharedPreferences.setMockInitialValues({'reader_page_mode': 'scroll'});
+    await _mount(tester);
+    final reader = tester.widget<ReaderJoinedScroll>(
+      find.byType(ReaderJoinedScroll),
+    );
+    final position = reader.controller.position;
+    expect(position.pixels, 0);
+    _seedTts(sentenceStart: 1200);
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(position.pixels, greaterThan(0), reason: '滚动模式下朗读到后面几屏，文字页应自动滚到朗读处');
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('工具条展开时 10Hz 跟随不抢页面', (tester) async {
     await _mount(tester);
     ListeningSession.instance.setFollowArmed(true);
@@ -494,6 +556,21 @@ void _seed({
     subtitles: track,
     cue: cue,
     audioParaRange: audioParaRange,
+  );
+}
+
+/// 系统 / 自带朗读会话的等价物：只有字符区间，没有字幕轨、没有音频位置。
+void _seedTts({required int sentenceStart, String chapterId = 'c1'}) {
+  ListeningSession.instance.update(
+    bookId: 'b1',
+    chapterId: chapterId,
+    chapterTitle: '第一章 山间来信',
+    position: Duration.zero,
+    duration: Duration.zero,
+    playing: true,
+    textProgress: sentenceStart / _longParagraph().length,
+    textReplacementRevision: 0,
+    sentenceRange: (start: sentenceStart, end: sentenceStart + 20),
   );
 }
 

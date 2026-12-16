@@ -102,7 +102,12 @@ extension _ReaderPageListening on _ReaderPageState {
   /// onto the wrong paragraph.
   (int, int)? _narrationLayoutRange(ReaderChapterLayout layout) {
     final session = ListeningSession.instance;
-    if (!session.matches(widget.bookId, _chapter.itemId)) return null;
+    // 不要求正在播放：暂停时朗读标记仍留在正文上（官方口径），跟随寻址
+    // （定位键）也要能算出当前句。会话关闭时 bookId 已清空，自然算不出。
+    if (!session.matchesBook(widget.bookId) ||
+        !session.matchesChapter(_chapter.itemId)) {
+      return null;
+    }
     // Keep highlighting on the same sentence as _addressToPlayback. Upstream
     // paragraph coordinates are a fallback when no current cue can be mapped.
     _ensureCueIndex(layout);
@@ -310,9 +315,15 @@ extension _ReaderPageListening on _ReaderPageState {
     // 开始（`[3025, 0]`）时，位置 0 查不到句，用它寻址会把页面停到本章最后
     // 一句上，而且再也回不来。只有整章没有字幕表（官方时间点是唯一锚点）时
     // 才退回它。
+    // 无字幕轨（系统 / 自带朗读）时锚点现算当前句，不能只认显示状态
+    // [_narrationRange]：它受「朗读句高亮」开关管，关掉高亮就恒为 null，
+    // 跟随翻页会跟着一起死，文字页停在原地要手动翻页找朗读处。现算不到
+    // （这一拍句对不上正文）才退回上一拍的显示区间。
     final offset =
         span?.spokenOffset(positionMs) ??
-        (_cueIndex.isEmpty ? _narrationRange?.$1 : null);
+        (_cueIndex.isEmpty
+            ? _narrationLayoutRange(layout)?.$1 ?? _narrationRange?.$1
+            : null);
     if (offset == null) {
       if (!quiet) _showMessage('找不到当前朗读句');
       return false;
