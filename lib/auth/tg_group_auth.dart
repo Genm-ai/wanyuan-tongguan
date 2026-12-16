@@ -15,6 +15,7 @@ import '../services/app_variant.dart';
 import '../services/shell_only.dart';
 import 'auth_gate.dart';
 import 'package_auth.dart';
+import 'preset_pool.dart';
 import 'tg_auth_config.dart';
 
 export 'tg_auth_config.dart';
@@ -615,14 +616,18 @@ class TgGroupAuth {
     final prefs = await SharedPreferences.getInstance();
     final voided = prefs.getStringList(_kHashVoided) ?? const <String>[];
     if (voided.contains(hash)) return false;
-    // 节流：30 万条全清单约 20MB，只拉哈希首字符分片（约 1/16），
-    // 分片拉不到才回落全清单（旧口径兼容）。
-    var list = await _fetchHashShard(prefs, hash);
-    list ??= await _fetchHashList(prefs);
-    if (list == null) return false;
-    final hashes = (list['hashes'] as List?)?.cast<String>() ?? const [];
-    if (!hashes.contains(hash)) return false;
-    final exp = (list['exp'] as num?)?.toInt() ?? 0;
+    // 预置加密池优先（2026-12-16 用户令）：30 万 ID 哈希加密预置
+    // 进包，机器人抽中 ID 壳本地解密比对，不靠公开仓拉清单。
+    // 池里没有（旧池 ID）才回落公开仓哈希分片旧口径。
+    var exp = await presetPoolExpForHash(hash) ?? 0;
+    if (exp == 0) {
+      var list = await _fetchHashShard(prefs, hash);
+      list ??= await _fetchHashList(prefs);
+      if (list == null) return false;
+      final hashes = (list['hashes'] as List?)?.cast<String>() ?? const [];
+      if (!hashes.contains(hash)) return false;
+      exp = (list['exp'] as num?)?.toInt() ?? 0;
+    }
     if (exp > 0 && DateTime.now().millisecondsSinceEpoch ~/ 1000 > exp) {
       return false;
     }
