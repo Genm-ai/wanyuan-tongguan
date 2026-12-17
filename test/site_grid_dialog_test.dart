@@ -122,7 +122,7 @@ void main() {
       expect(find.text('普通影视区（4）'), findsOneWidget);
       expect(find.text('成人区（1）'), findsOneWidget);
       expect(find.text('扩展区（2）'), findsOneWidget);
-      expect(find.textContaining('内置区'), findsNothing);
+      expect(find.text('内置区（0）'), findsOneWidget);
       expect(find.text('导入区（2）'), findsOneWidget);
       expect(find.text('红果短剧'), findsOneWidget);
       expect(find.text('导入影视站'), findsNothing);
@@ -171,7 +171,7 @@ void main() {
       expect(find.text('午夜内置'), findsOneWidget);
     });
 
-    testWidgets('导入区空时给去处提示', (tester) async {
+    testWidgets('初始区空时落在有站的扩展区（市场装了看不见定根）', (tester) async {
       await _pumpHost(
         tester,
         const _Host(
@@ -188,7 +188,7 @@ void main() {
       );
       await _openDialog(tester);
 
-      expect(find.text('导入区还没有站，去「站源管理」导入一个'), findsOneWidget);
+      expect(find.text('红果短剧'), findsOneWidget);
     });
   });
 
