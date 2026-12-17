@@ -7,6 +7,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/main.dart' as app;
 import 'package:fqapp/services/library_store.dart';
 import 'package:hive_ce/hive.dart';
+// Hive.initFlutter 由 hive_ce_flutter 的 HiveX 扩展提供；这里只取扩展，
+// 免得和上面的 HiveInterface/Box 同名符号打架。
+import 'package:hive_ce_flutter/hive_flutter.dart' show HiveX;
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {

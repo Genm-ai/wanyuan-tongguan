@@ -1,31 +1,31 @@
 {
   "schema": 1,
-  "updated": "2026-12-03",
+  "updated": "2026-12-17",
   "cores": [
     {
-      "id": "2026.12.20",
-      "version": "2026.12.20",
-      "released": "2026-12-03",
+      "id": "2026.12.144",
+      "version": "2026.12.144",
+      "released": "2026-12-17",
       "min_app": "2026.12.20",
-      "notes": "首个独立发布的核心：短剧区随机起点、阅读 F2/F3 分流、智能去广告接进播放链。",
+      "notes": "短剧取流修复核：Medusa field21 改现行 369、匿名门 flags 全零（旧 377/312 已被服务端黑名单，一律回 200 空体＝短剧不能播放）；阶梯单门预算切片、身份轮换后同单重试匿名门。",
       "artifacts": {
         "android-arm64": {
-          "file": "fqapi_core-2026.12.20-android-arm64.so",
-          "url": "https://cdn.jsdelivr.net/gh/hoyittvggfh45/fqapi-core@main/core/fqapi_core-2026.12.20-android-arm64.so",
-          "size": 8684888,
-          "sha256": "6da63a0971fa39d874905bd5113faf3cb18b390964b2fa7f1bc7912c17384046"
+          "file": "fqapi_core-2026.12.144-android-arm64.so",
+          "url": "https://cdn.jsdelivr.net/gh/hoyittvggfh45/fqapi-core@main/core/fqapi_core-2026.12.144-android-arm64.so",
+          "size": 8691632,
+          "sha256": "e45b606f3d02690b97b45a0bd29e1214a920b2abcfa2ea4d30b5dd3f260bfd34"
         },
         "android-armv7": {
-          "file": "fqapi_core-2026.12.20-android-armv7.so",
-          "url": "https://cdn.jsdelivr.net/gh/hoyittvggfh45/fqapi-core@main/core/fqapi_core-2026.12.20-android-armv7.so",
-          "size": 5793848,
-          "sha256": "ee460e61a4004a76057b9bc98552bda86c4b679006150344c5d5fe85681cb488"
+          "file": "fqapi_core-2026.12.144-android-armv7.so",
+          "url": "https://cdn.jsdelivr.net/gh/hoyittvggfh45/fqapi-core@main/core/fqapi_core-2026.12.144-android-armv7.so",
+          "size": 5795184,
+          "sha256": "704f6fd980249c86d78b3a2f0d636eeef1f7cdeaa642a2de46b502b19fed12a4"
         },
         "android-x86_64": {
-          "file": "fqapi_core-2026.12.20-android-x86_64.so",
-          "url": "https://cdn.jsdelivr.net/gh/hoyittvggfh45/fqapi-core@main/core/fqapi_core-2026.12.20-android-x86_64.so",
-          "size": 9693040,
-          "sha256": "b134dea32ed139f88d6d7ca4d3360deb51c10e8f02eea814ce1110271d993a8b"
+          "file": "fqapi_core-2026.12.144-android-x86_64.so",
+          "url": "https://cdn.jsdelivr.net/gh/hoyittvggfh45/fqapi-core@main/core/fqapi_core-2026.12.144-android-x86_64.so",
+          "size": 9696944,
+          "sha256": "57b966301697faf36d6d80bd4b60fea30eef95954a2816dbaa35f374770bb55f"
         }
       }
     }

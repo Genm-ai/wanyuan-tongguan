@@ -1,0 +1,3 @@
+e45b606f3d02690b97b45a0bd29e1214a920b2abcfa2ea4d30b5dd3f260bfd34  fqapi_core-2026.12.144-android-arm64.so
+704f6fd980249c86d78b3a2f0d636eeef1f7cdeaa642a2de46b502b19fed12a4  fqapi_core-2026.12.144-android-armv7.so
+57b966301697faf36d6d80bd4b60fea30eef95954a2816dbaa35f374770bb55f  fqapi_core-2026.12.144-android-x86_64.so

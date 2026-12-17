@@ -1892,3 +1892,21 @@ master 200 → 变体 403（或变体侥幸 200、分片全 403）→ 播放器�
 - 本地出包 `output/hmtomato-2026.12.65-release.apk`，82.8MB，arm64-v8a，
   包名 com.hongmeng.shijie，versionCode 20261265，签名 SHA-256 b32c4f7a…a290（与原签名一致）。
 - 云端（GitHub workflow/tag）本轮未推，按要求不在本机 push。
+
+## 2026.12.144（202612144）短剧不能播放修复
+- **根因（真网实测，不是猜）**：短剧取流门 `multi_video_model/video_model` 对旧签名回 **200 空包**。
+  用真网探针跑同一段 Rust：`FIELD21=369` → 拿到 `video_url` + 1080P/720P/540P/480P/360P 五档直链（CDN 206）；
+  改回 `FIELD21=377`（旧核的值）→ 立刻 `video 取流失败（200 空体）`。即：**核里的签名参数过期＝短剧播不了**。
+- **为什么旧核混进来**：`android/app/src/main/jniLibs/*/libfqapi_core.so` 是 `prebuilt/core` 里 2026.12.20 那份
+  （field21=377/匿名门 312+flags 4480…，早已被服务端拉黑）。CI 每次当场编 Rust 没问题，但**不走 Rust 的本地打包
+  （scripts/stage_core.sh 铺 prebuilt）会把这套旧核装进包**，于是那几版 APK 短剧一律取流失败。
+- **修了什么**
+  1. 用 `scripts/build_rust_backend.sh` 现编三 ABI（arm64/armv7/x86_64），产物铺进 jniLibs 与 `prebuilt/core`，
+     新核版本 `2026.12.144`：field21=369、匿名门 flags 全零、单门预算切片、身份轮换后同单重试匿名门。
+  2. `prebuilt/core/manifest.json` 只留 2026.12.144，去掉会复现空包的 2026.12.20 条目（换核市场不再能把人切回坏核）；
+     `prebuilt/core/SHA256SUMS.txt` 同步三份摘要。
+  3. 版本 2026.12.144+202612144。
+- **验证**：`flutter analyze` 0 error（库代码）；`flutter test` hongguo_fallback / core_market_parse /
+  episode_source_cache 共 41 条全过；真网探针（369）取到播放地址且 CDN 206；旧参数（377）复现空体。
+  真机未验（本机没有设备）：装上点一集短剧看是否出画面。
+- **注意**：手机里如果之前从市场导入过旧核，装上后要先「插件市场 → 内核 → 换回内置核心」再重启，否则用的还是旧签名核。
