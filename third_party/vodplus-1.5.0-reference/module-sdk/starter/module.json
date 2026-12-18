@@ -1,0 +1,13 @@
+{
+  "id": "org.example.notes",
+  "name": "随手记",
+  "description": "保存一条本机便签，可从桌面直接打开。",
+  "developer": "示例作者",
+  "version": "1.0.0",
+  "versionCode": 1,
+  "sdk": 8,
+  "minSdk": 26,
+  "kind": "ui",
+  "entry": "org.example.notes.NotesModule",
+  "desktopRoute": "note"
+}

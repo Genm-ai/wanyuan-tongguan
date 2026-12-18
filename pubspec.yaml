@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 2026.12.149+202612149
+version: 2026.12.150+202612150
 
 environment:
   sdk: ^3.12.2
@@ -166,6 +166,9 @@ flutter:
     - assets/haikuo_builtin_rules.json
     - assets/py_tools/yijianxiepy.py
     - assets/py_tools/universal_spider_template.py
+    # VodPlus 1.5.0 融合批：Anime4K 画质增强着色器（6 个 GLSL），
+    # MPV 内核走 mpv 的 glsl-shaders 属性加载（lib/services/anime4k_shaders.dart）。
+    - assets/vodplus/shaders/anime4k/
     - assets/images/app_logo.webp
     - assets/images/bubble/
     # 评论/回复正文的官方表情（`emoji_config.json` 的 53 个令牌），

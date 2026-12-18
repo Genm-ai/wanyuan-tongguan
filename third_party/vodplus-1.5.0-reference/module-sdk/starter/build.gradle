@@ -1,0 +1,15 @@
+// 生成可安装的通用 VPM，宿主接口仅用于编译。
+plugins { id 'com.android.library' }
+android {
+    namespace 'org.example.notes'
+    compileSdk 36
+    defaultConfig { minSdk 26 }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+ext.moduleAbi = 'any'
+def sdk = file(findProperty('moduleSdk') ?: '../sdk')
+apply from: new File(sdk, 'tools/host-api.gradle')
+apply from: new File(sdk, 'tools/module-package.gradle')
