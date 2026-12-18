@@ -148,9 +148,9 @@ Future<void> _bootSequence() async {
   } catch (_) {}
   // 网络容灾（DoH）先装再跑鉴权，失败不挡。
   try {
-    await NetResiliencePreferences.instance
-        .load()
-        .timeout(const Duration(seconds: 3));
+    await NetResiliencePreferences.instance.load().timeout(
+      const Duration(seconds: 3),
+    );
     HttpOverrides.global = ResilientHttpOverrides();
   } catch (_) {}
   // 鉴权门（包名/签名自检 → 解密核心，本地运算无联网）：
@@ -159,6 +159,11 @@ Future<void> _bootSequence() async {
     const Duration(seconds: 10),
     onTimeout: () => throw TimeoutException('鉴权自检超时'),
   );
+  if (auth.verdict == AuthVerdict.retryable) {
+    // 通道未就绪/读数为空：进启动错误页可重试，不按改包闪退
+    // （149卡完了还闪退定根之一）。
+    throw StateError('鉴权自检暂时不可用（${auth.channelState}），点重试');
+  }
   if (!auth.allowed) {
     await AuthGate.instance.killProcess();
   }
@@ -168,11 +173,27 @@ Future<void> _bootSequence() async {
   TgGroupAuth.instance.armExitDeadline(
     onExpire: () => unawaited(AuthGate.instance.killProcess()),
   );
-  try {
-    await _prepareRuntime().timeout(const Duration(seconds: 15));
-  } catch (error, stack) {
-    AppLog.e('main', '启动装配失败，继续挂载界面', error: error, stack: stack);
-  }
+  // 首启分阶段重构（2026-12-18 用户令重构，149卡死闪退
+  // 热补丁打不进去）：阶段1首屏壳(StartupGate已绘)→阶段2
+  // 鉴权(上方)→阶段3后台装载。热补丁检查提前到鉴权后
+  // 立即跑，不等站点库/女优库/检测装载，装载再卡补丁也
+  // 能先下载；下载完弹窗由 HotUpdatePresenter 首帧绑定接。
+  unawaited(() async {
+    try {
+      await HotUpdateService.instance.pollPushSignal();
+      await HotUpdateService.instance.checkAutomatically();
+    } catch (error, stack) {
+      AppLog.w('main', '首启热更新检查失败，定时轮询兜底', error: error, stack: stack);
+    }
+  }());
+  // 运行时装配全后台：失败只记日志，绝不挡主界面挂载。
+  unawaited(() async {
+    try {
+      await _prepareRuntime().timeout(const Duration(seconds: 15));
+    } catch (error, stack) {
+      AppLog.e('main', '启动装配失败，继续挂载界面', error: error, stack: stack);
+    }
+  }());
   unawaited(ImportJobService.instance.ensureStartupChecked());
   unawaited(PanScrapeAutoBootstrap.startIfEnabled());
 }
@@ -192,11 +213,15 @@ Future<void> _prepareRuntime() async {
   );
   // 书架/收藏点开站内条目要用的目录落盘缓存：冷启动读回内存，
   // 之后点开立刻能开页（上游刷新退到后台）。文件读失败不影响启动。
-  try {
-    await DramaSiteDetailCache.instance.hydrate();
-  } catch (error, stack) {
-    AppLog.w('main', '目录缓存读回失败，点开时按需再取', error: error, stack: stack);
-  }
+  // 后台读回不挡首屏（2026-12-18 录屏首启慢）：鉴权页/主
+  // 界面先出，目录缓存读好点开即用，没读好点开按需再取。
+  unawaited(() async {
+    try {
+      await DramaSiteDetailCache.instance.hydrate();
+    } catch (error, stack) {
+      AppLog.w('main', '目录缓存读回失败，点开时按需再取', error: error, stack: stack);
+    }
+  }());
   // 启动就自动生成 MYTV/db 与 MYTV/m3u（2026-11-24 用户令，魔蚁 v63
   // 同款）：以前只在进演员库时才建目录，不进演员库文件夹就一直没有；
   // 启动先建一次，不等启动、不抛错，没权限时等用户授权后点“重新绑定”再建。
@@ -271,24 +296,38 @@ Future<void> _initializeLocalData() async {
   // 模块层回空表，`drama_sites.dart` 用极小兜底表顶上，不挡启动。
   // 内置核心模式（默认空壳只番茄红果，市场装核心包全开）：
   // 必须在读站表前定模式，否则首帧会把摘除站露出来。
-  await BuiltinCoreMode.load();
-  await ActressModuleGate.load();
+  // 分阶段降级：每步带超时，失败退默认值继续，任一环节
+  // 卡住不拖死首屏（150重构）。
+  await optional(() => BuiltinCoreMode.load().timeout(const Duration(seconds: 5)));
+  await optional(() => ActressModuleGate.load().timeout(const Duration(seconds: 5)));
   // TG 频道鉴权（唯一鉴权）：缓存凭证有效直接解锁免退出；无有效
   // 凭证未绑定/锁定，内置模块不装载，2 分钟倒计时已在 main 武装，
   // 断网不宽限。
-  await TgGroupAuth.instance.ensureStartupState();
+  await optional(
+    () => TgGroupAuth.instance.ensureStartupState().timeout(
+      const Duration(seconds: 8),
+    ),
+  );
   // 完整性自检点（启动+鉴权后）：签名/关键文件哈希/软检测
   // 只记录降级，不挡启动不硬崩（2026-12-18 A 档）。
   unawaited(HardeningService.instance.check('startup-auth'));
-  await BuiltinSiteModules.load();
+  // 内置模块清单解密装载全后台（150重构）：revision 通知
+  // 页面刷新，装好前页面走极小兜底表，不挡首屏。
+  unawaited(() async {
+    try {
+      await BuiltinSiteModules.load();
+    } catch (error, stack) {
+      AppLog.w('startup', '内置模块后台装载失败，页面走兜底表', error: error, stack: stack);
+    }
+  }());
 
+  // 全部本地箱降级装载（150重构）：书架/历史/收藏任一箱
+  // 卡住或损坏只退化该功能，不再整屏「正在读取本地数据」
+  // 卡死；每箱8秒超时。
   await Future.wait<void>([
-    LibraryStore.instance.init(),
-    // The 加入书架 collection is optional data: a failure here must not block
-    // startup, which is why it shares the retryable bootstrap with the history.
-    ShelfStore.instance.init(),
-    // 女优收藏（批6）：与书架同为可选本地数据，开箱失败降级空收藏不挡启动。
-    ActressFavStore.instance.init(),
+    optional(() => LibraryStore.instance.init().timeout(const Duration(seconds: 8))),
+    optional(() => ShelfStore.instance.init().timeout(const Duration(seconds: 8))),
+    optional(() => ActressFavStore.instance.init().timeout(const Duration(seconds: 8))),
     // 短剧 feed 的 点赞 也是可选本地数据，与书架同一处理：开箱失败不能让
     // 启动失败，否则一个纯装饰性的集合会拖住短剧页之外的所有功能。
     optional(() async {
@@ -388,6 +427,12 @@ Future<void> _initializeLocalData() async {
   // 内置源定根之一：抽取被装载拖住、弹窗等满超时只剩两源）。
   unawaited(LiveSources.ensureBuiltinLoaded());
   unawaited(() async {
+    // 首屏先可交互再装库（2026-12-18 群报149进软件卡死）：
+    // 149换签名卸载重装=首装，站点库976站全量装载+登记对账
+    // 与首帧同抢主线程，界面冻结拉丝。延后1.2秒让首屏先出、
+    // 可点，再后台装；用户先点站/弹窗时读路径自己共飞同一程
+    // ensureLoadedForRead，不等这个延时。
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
     // 走读路径共用的就绪口：与切站弹窗/直播/管理页的补装共
     // 飞同一程（见 SiteLibraryService.ensureLoadedForRead）。
     await MidnightGate.load();
@@ -397,20 +442,22 @@ Future<void> _initializeLocalData() async {
   // 内置 jar 启动时校验一次落盘：覆盖安装后指纹变了就重解，避免用户
   // 第一次点站才解包、还撞上并发（见 jar_bridge 的竞态修复说明）。
   // 尽力而为，不挡启动；已落盘且指纹对得上时只是两次 MD5 读盘。
-  unawaited(
-    JarBridge.verifyBuiltinJar(
+  // jar校验延后错峰（2026-12-18卡死定根）：zakatv.jar 8.4MB
+  // 解密+MD5与装库同抢首帧。首屏可交互后6秒再验、两jar错开，
+  // 用户先点jar站时取流链自己按需装，不等校验。
+  unawaited(() async {
+    await Future<void>.delayed(const Duration(seconds: 6));
+    await JarBridge.verifyBuiltinJar(
       assetPath: zakatvJarAsset,
       configId: zakatvJarId,
       md5: zakatvJarMd5,
-    ),
-  );
-  unawaited(
-    JarBridge.verifyBuiltinJar(
+    );
+    await JarBridge.verifyBuiltinJar(
       assetPath: youtubeJarAsset,
       configId: youtubeJarId,
       md5: youtubeJarMd5,
-    ),
-  );
+    );
+  }());
   // （内置导入站的 ensureBuiltinImportedSites 启动调用同样已解除，
   // 见上方站点库对账说明。）
   // 插件系统接线（用户 2026-11-26 令）：试加载走 QuickJS 运行时
@@ -466,7 +513,11 @@ Future<void> _initializeLocalData() async {
     AppLog.w('startup', '连通性监听注册失败，自动暂停下载不可用');
   }
   // 海报缓存的字节预算清扫：超额时删最旧的图。失败不影响任何页面。
-  unawaited(PosterCache.instance.enforceBudget());
+  // 延后10秒错峰首帧（2026-12-18卡死定根：目录扫描不抢启动）。
+  unawaited(() async {
+    await Future<void>.delayed(const Duration(seconds: 10));
+    await PosterCache.instance.enforceBudget();
+  }());
   // 小米澎湃 OS 公平运行内存：注册 TRIM/KILL 通道回调。必须在启动时构造，
   // 否则广播到达时 Dart 侧还没有处理函数，原生侧只能按“未处理”回。
   // 注册失败只退化为「无公平内存回调」，不许拖住启动（20261129 加固）。
@@ -477,7 +528,7 @@ Future<void> _initializeLocalData() async {
   }
   // 偏好整体读不到（平台存储异常）时全部偏好退化为默认值继续
   // 启动：偏好与本地数据是两回事，不许互相挡门（20261129 加固）。
-  final sp = await _loadPreferencesOrNull();
+  final sp = await _loadPreferencesOrNull().timeout(const Duration(seconds: 5), onTimeout: () => null);
   if (sp != null) {
     // Note: Optional preference schemas cannot block local data startup; see
     // .agents/notes/implemented/bug-fix/2026-09-17-persistent-data-and-web-cancellation.md.
@@ -635,25 +686,25 @@ class _FqAppState extends State<FqApp> {
                       final scrim = isDark ? Colors.black : Colors.white;
                       return MinimizedWindowsHost(
                         child: ImportProgressMiniBarHost(
-                        navigatorKey: _navigatorKey,
-                        child: Stack(
-                          children: [
-                            Positioned.fill(
-                              child: Image.file(
-                                File(background.imagePath!),
-                                fit: BoxFit.cover,
-                                errorBuilder: (context, _, _) =>
-                                    Container(color: scrim),
+                          navigatorKey: _navigatorKey,
+                          child: Stack(
+                            children: [
+                              Positioned.fill(
+                                child: Image.file(
+                                  File(background.imagePath!),
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (context, _, _) =>
+                                      Container(color: scrim),
+                                ),
                               ),
-                            ),
-                            Positioned.fill(
-                              child: Container(
-                                color: scrim.withValues(alpha: 0.55),
+                              Positioned.fill(
+                                child: Container(
+                                  color: scrim.withValues(alpha: 0.55),
+                                ),
                               ),
-                            ),
-                            framed,
-                          ],
-                        ),
+                              framed,
+                            ],
+                          ),
                         ),
                       );
                     }
@@ -695,7 +746,8 @@ class _FqAppState extends State<FqApp> {
                   home: ValueListenableBuilder<TgAuthState>(
                     valueListenable: TgGroupAuth.instance.state,
                     builder: (context, tgState, _) {
-                      final tgLocked = TgGroupAuth.instance.enforced &&
+                      final tgLocked =
+                          TgGroupAuth.instance.enforced &&
                           (tgState == TgAuthState.unbound ||
                               tgState == TgAuthState.locked);
                       return Stack(
@@ -711,12 +763,12 @@ class _FqAppState extends State<FqApp> {
                             // 签到盖签到提示页去群里签到，签完轮询
                             // 自动撤页进界面；已签到当天不提示。
                             ValueListenableBuilder<bool>(
-                              valueListenable:
-                                  TgGroupAuth.instance.checkinGate,
-                              builder: (context, gate, _) => gate &&
-                                      TgGroupAuth.instance.enforced
+                              valueListenable: TgGroupAuth.instance.checkinGate,
+                              builder: (context, gate, _) =>
+                                  gate && TgGroupAuth.instance.enforced
                                   ? const Positioned.fill(
-                                      child: TgCheckinGatePage())
+                                      child: TgCheckinGatePage(),
+                                    )
                                   : const SizedBox.shrink(),
                             ),
                         ],
@@ -800,7 +852,17 @@ class _AppBootstrapState extends State<AppBootstrap> {
     // the original future still observes the error.
     unawaited(_backendFuture?.then<void>((_) {}, onError: (_) {}));
     try {
-      await (widget.initializer ?? _initializeLocalData)();
+      // 装载超时先挂主界面（150重构）：本地数据20秒没装完
+      // 不再整屏转圈卡死，界面先出可交互，装载在后台续跑，
+      // 各箱就绪后页面按 revision/缓存刷新；真失败才错误页。
+      var timedOut = false;
+      await (widget.initializer ?? _initializeLocalData)().timeout(
+        const Duration(seconds: 20),
+        onTimeout: () => timedOut = true,
+      );
+      if (timedOut) {
+        AppLog.w('startup', '本地数据装载超时，先挂主界面后台续跑');
+      }
       if (mounted) setState(() => _ready = true);
     } catch (_) {
       // 这里不写日志：启动失败发生在持久化开启之前，而 AppLog 的写入会排到
@@ -892,8 +954,7 @@ class _RootShellState extends State<RootShell>
       return const Center(
         child: Padding(
           padding: EdgeInsets.all(32),
-          child: Text('演员库未安装\n到插件市场安装「演员库」插件后显示',
-              textAlign: TextAlign.center),
+          child: Text('演员库未安装\n到插件市场安装「演员库」插件后显示', textAlign: TextAlign.center),
         ),
       );
     }
@@ -901,8 +962,7 @@ class _RootShellState extends State<RootShell>
       return const Center(
         child: Padding(
           padding: EdgeInsets.all(32),
-          child: Text('18 成人内容未开启\n到设置里打开后显示演员库',
-              textAlign: TextAlign.center),
+          child: Text('18 成人内容未开启\n到设置里打开后显示演员库', textAlign: TextAlign.center),
         ),
       );
     }
@@ -974,8 +1034,7 @@ class _RootShellState extends State<RootShell>
   /// 18 开关切换即时生效：关时若停在演员库页回首页，底栏入口随之显隐。
   void _onAdultToggleChanged() {
     if (!mounted) return;
-    if (!MidnightGate.activated.value &&
-        _pageTabIds[_index] == 'actress') {
+    if (!MidnightGate.activated.value && _pageTabIds[_index] == 'actress') {
       _index = 0;
     }
     // 开 18 演员库必显：清覆盖装残留的隐藏集（测试版界面默认
@@ -1040,6 +1099,7 @@ class _RootShellState extends State<RootShell>
       }
       _selectTab(_pageTabIds.indexOf(picked));
     }
+
     final zoneLabel = kHmysUi ? kHmysZoneTabLabels[id] : null;
     if (zoneLabel != null) {
       return HomePage(
@@ -1345,36 +1405,37 @@ class _RootShellState extends State<RootShell>
               },
             )
           : EditableBottomNavBar(
-            showLabels: true,
-            tabs: bottomNavTabDefs(
-              // 18 开关关：演员库底栏入口隐藏。
-              bottomNavVisibleIdsFor(
-                _bottomNavPrefs.state,
-                adultEnabled: MidnightGate.activated.value,
+              showLabels: true,
+              tabs: bottomNavTabDefs(
+                // 18 开关关：演员库底栏入口隐藏。
+                bottomNavVisibleIdsFor(
+                  _bottomNavPrefs.state,
+                  adultEnabled: MidnightGate.activated.value,
+                ),
+                actressIconBuilder: (fallback) =>
+                    ActressNavAvatarIcon(fallback: fallback),
               ),
-              actressIconBuilder: (fallback) =>
-                  ActressNavAvatarIcon(fallback: fallback),
-            ),
-            // 当前页页签已被隐藏时 _pageTabIds[_index] 不在可见列表里，
-            // 控件内无页签命中即无选中态，不会崩。
-            selectedId: _pageTabIds[_index],
-            editing: editingNav,
-            selectedColor: eink ? Colors.black : HomePalette.accent,
-            selectedIconColor: eink ? Colors.white : HomePalette.accent,
-            selectedLabelColor: eink
-                ? Colors.black
-                : (glassDark ? HomePalette.accent : palette.accentText),
-            unselectedColor: navUnselectedColor,
-            indicatorColor: eink
-                ? Colors.black
-                : HomePalette.accent.withValues(
-                    alpha: glassDark ? navTokens.navIndicatorAlpha : 0.12,
-                  ),
-            onSelect: (id) => _selectTab(_pageTabIds.indexOf(id)),
-            onEnterEdit: () => setState(() => _editingNav = true),
-            onHide: (id) => unawaited(_onHideNavTab(id)),
-            onMove: (id, target) => unawaited(_bottomNavPrefs.move(id, target)),
-          );
+              // 当前页页签已被隐藏时 _pageTabIds[_index] 不在可见列表里，
+              // 控件内无页签命中即无选中态，不会崩。
+              selectedId: _pageTabIds[_index],
+              editing: editingNav,
+              selectedColor: eink ? Colors.black : HomePalette.accent,
+              selectedIconColor: eink ? Colors.white : HomePalette.accent,
+              selectedLabelColor: eink
+                  ? Colors.black
+                  : (glassDark ? HomePalette.accent : palette.accentText),
+              unselectedColor: navUnselectedColor,
+              indicatorColor: eink
+                  ? Colors.black
+                  : HomePalette.accent.withValues(
+                      alpha: glassDark ? navTokens.navIndicatorAlpha : 0.12,
+                    ),
+              onSelect: (id) => _selectTab(_pageTabIds.indexOf(id)),
+              onEnterEdit: () => setState(() => _editingNav = true),
+              onHide: (id) => unawaited(_onHideNavTab(id)),
+              onMove: (id, target) =>
+                  unawaited(_bottomNavPrefs.move(id, target)),
+            );
 
       // 皮肤决定「深色 chrome」的色系：仙侠沿用魔蚁深紫 #1A0F3C；霓虹换成
       // 更冷的近黑紫，配玫红细线，与仙侠的紫金气质一眼区分开。
@@ -1535,96 +1596,91 @@ class _RootShellState extends State<RootShell>
           ),
         ),
         bottomNavigationBar: SafeArea(
-                top: false,
-                left: false,
-                right: false,
-                // 贴底通栏（霓虹皮肤）时底部安全区不再由 SafeArea 推上面，改成
-                // 底栏自己的内边距，否则手势条下方会露出一条画布色缝。
-                bottom: navFloating,
-                child: Padding(
-                  padding: navPadding,
-                  child: RepaintBoundary(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (editingNav) navEditBar,
-                        if (editingNav) const SizedBox(height: 8),
-                        Container(
-                          decoration: BoxDecoration(
-                            borderRadius: navRadius,
-                            // 贴底形态没有悬浮阴影，改用一条顶边把底栏和内容分开。
-                            border: navFloating
-                                ? null
-                                : Border(
-                                    top: BorderSide(
-                                      color: palette.line.withValues(
-                                        alpha: 0.9,
-                                      ),
-                                      width: 0.8,
-                                    ),
-                                  ),
-                            // 墨水屏：阴影是灰阶 + 刷新残影来源，直接去掉，改用实线边框。
-                            boxShadow: eink || !navFloating
-                                ? null
-                                : [
-                                    BoxShadow(
-                                      color: Colors.black.withValues(
-                                        alpha: glassDark ? 0.38 : 0.08,
-                                      ),
-                                      blurRadius: 22,
-                                      offset: const Offset(0, 8),
-                                    ),
-                                    BoxShadow(
-                                      color: HomePalette.accent.withValues(
-                                        alpha: glassDark ? 0.06 : 0.03,
-                                      ),
-                                      blurRadius: 14,
-                                      offset: const Offset(0, 2),
-                                    ),
-                                  ],
-                          ),
-                          child: ClipRRect(
-                            borderRadius: navRadius,
-                            // 实验版（用户 2026-12-14 18:28 令「底部导航栏
-                            // 全部使用透明玻璃」）：主/组内底栏、短剧全屏流、
-                            // OLED、墨水屏全走透明玻璃外壳，无实色例外。
-                            // 正式版口径不变：墨水屏实色；短剧 tab 背后是每帧
-                            // 变化的视频流，BackdropFilter 每帧重算模糊 GPU
-                            // 满负荷，改同色静态半透明底，切出后恢复毛玻璃。
-                            child: kHmysUi
-                                ? GroupedGlassNavShell(
-                                    borderRadius: navRadius,
-                                    bottomInset: restingBottomInset,
-                                    child: navBar,
-                                  )
-                                : eink
-                                ? Container(
-                                    decoration: BoxDecoration(
-                                      color: Colors.white,
-                                      borderRadius: navRadius,
-                                      border: Border.all(
-                                        color: Colors.black,
-                                        width: 0.8,
-                                      ),
-                                    ),
-                                    child: navBar,
-                                  )
-                                : isDramaTab || oled
-                                ? staticNavBar
-                                : BackdropFilter(
-                                    filter: ImageFilter.blur(
-                                      sigmaX: 16,
-                                      sigmaY: 16,
-                                    ),
-                                    child: staticNavBar,
-                                  ),
-                          ),
-                        ),
-                      ],
+          top: false,
+          left: false,
+          right: false,
+          // 贴底通栏（霓虹皮肤）时底部安全区不再由 SafeArea 推上面，改成
+          // 底栏自己的内边距，否则手势条下方会露出一条画布色缝。
+          bottom: navFloating,
+          child: Padding(
+            padding: navPadding,
+            child: RepaintBoundary(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (editingNav) navEditBar,
+                  if (editingNav) const SizedBox(height: 8),
+                  Container(
+                    decoration: BoxDecoration(
+                      borderRadius: navRadius,
+                      // 贴底形态没有悬浮阴影，改用一条顶边把底栏和内容分开。
+                      border: navFloating
+                          ? null
+                          : Border(
+                              top: BorderSide(
+                                color: palette.line.withValues(alpha: 0.9),
+                                width: 0.8,
+                              ),
+                            ),
+                      // 墨水屏：阴影是灰阶 + 刷新残影来源，直接去掉，改用实线边框。
+                      boxShadow: eink || !navFloating
+                          ? null
+                          : [
+                              BoxShadow(
+                                color: Colors.black.withValues(
+                                  alpha: glassDark ? 0.38 : 0.08,
+                                ),
+                                blurRadius: 22,
+                                offset: const Offset(0, 8),
+                              ),
+                              BoxShadow(
+                                color: HomePalette.accent.withValues(
+                                  alpha: glassDark ? 0.06 : 0.03,
+                                ),
+                                blurRadius: 14,
+                                offset: const Offset(0, 2),
+                              ),
+                            ],
+                    ),
+                    child: ClipRRect(
+                      borderRadius: navRadius,
+                      // 实验版（用户 2026-12-14 18:28 令「底部导航栏
+                      // 全部使用透明玻璃」）：主/组内底栏、短剧全屏流、
+                      // OLED、墨水屏全走透明玻璃外壳，无实色例外。
+                      // 正式版口径不变：墨水屏实色；短剧 tab 背后是每帧
+                      // 变化的视频流，BackdropFilter 每帧重算模糊 GPU
+                      // 满负荷，改同色静态半透明底，切出后恢复毛玻璃。
+                      child: kHmysUi
+                          ? GroupedGlassNavShell(
+                              borderRadius: navRadius,
+                              bottomInset: restingBottomInset,
+                              child: navBar,
+                            )
+                          : eink
+                          ? Container(
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: navRadius,
+                                border: Border.all(
+                                  color: Colors.black,
+                                  width: 0.8,
+                                ),
+                              ),
+                              child: navBar,
+                            )
+                          : isDramaTab || oled
+                          ? staticNavBar
+                          : BackdropFilter(
+                              filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                              child: staticNavBar,
+                            ),
                     ),
                   ),
-                ),
+                ],
               ),
+            ),
+          ),
+        ),
       );
     }
     final wrapped = _localDataDegraded ? _localDataDegradedShell(shell) : shell;
