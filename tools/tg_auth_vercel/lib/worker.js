@@ -289,19 +289,25 @@ async function signCredential(env, payload) {
 
 // 鸿蒙群号：用户不知群号、只有邀请链接。机器人被拉进鸿蒙群后
 // webhook（my_chat_member/群消息）自动识别 chat_id 存 KV
-// config:chat_id，鉴权查该群成员。未识别前不锁已绑定（放行），
-// env.CHAT_ID 仅作已识别值缺失时的旧兜底不启用——须先识别真群。
+// config:chat_id，鉴权查该群成员。群号未识别一律 fail-closed
+// （2026-12-17 核查 C-P1：旧口径未识别全放行，KV 配置丢失/
+// 新部署未识别时群外人也能注册绑定）。env.CHAT_ID 是运维显式
+// 配置的真群号，KV 缺失时作兜底；两者皆无回 lookup_failed
+// 不发码不续期不删绑定，机器人进群识别后自动恢复。空值只
+// 缓存 30 秒，识别写入后不被旧空缓存拖 10 分钟。
 async function groupChatId(env) {
   const hit = groupIdCache.get(env.TG_AUTH);
-  if (hit && Date.now() - hit.at < GROUP_ID_CACHE_MS) return hit.value;
-  const value = (await safeGet(env, 'config:chat_id')) || null;
+  if (hit && Date.now() - hit.at <
+      (hit.value ? GROUP_ID_CACHE_MS : 30 * 1000)) return hit.value;
+  const value = (await safeGet(env, 'config:chat_id')) ||
+    (env.CHAT_ID ? String(env.CHAT_ID) : null);
   groupIdCache.set(env.TG_AUTH, { value, at: Date.now() });
   return value;
 }
 
 async function checkMember(env, tgId, fetchImpl, { cachePositive = false } = {}) {
   const chatId = await groupChatId(env);
-  if (!chatId) return { ok: true, inGroup: true, status: 'undiscovered' };
+  if (!chatId) return { ok: false, inGroup: false, status: 'undiscovered' };
   if (cachePositive) {
     const hit = memberCache.get(env.TG_AUTH)?.get(String(tgId));
     if (hit && Date.now() - hit.at < MEMBER_CACHE_MS) return hit.value;
@@ -811,7 +817,8 @@ async function pumpBuildQueue(env, fetchImpl, now) {
 
 /// 验服务端签名令牌（凭证/个人包/下载链接同格式 body.sig，
 /// 双公钥任一验通；env 可覆盖公钥表供单测/轮换）。
-async function verifySignedPayload(env, token, now) {
+async function verifySignedPayload(env, token, now,
+  { allowExpired = false } = {}) {
   if (typeof token !== 'string') return null;
   const dot = token.lastIndexOf('.');
   if (dot <= 0) return null;
@@ -822,7 +829,9 @@ async function verifySignedPayload(env, token, now) {
     payload = JSON.parse(new TextDecoder().decode(b64urlDecode(bodyPart)));
     sig = b64urlDecode(token.slice(dot + 1));
   } catch (_) { return null; }
-  if (!payload?.tg_id || !(payload.exp > now())) return null;
+  if (!payload?.tg_id || (!allowExpired && !(payload.exp > now()))) {
+    return null;
+  }
   let keys = CREDENTIAL_PUBLIC_KEYS;
   if (env.CREDENTIAL_PUBLIC_KEYS_JWK) {
     try { keys = JSON.parse(env.CREDENTIAL_PUBLIC_KEYS_JWK); } catch (_) {}
@@ -905,7 +914,8 @@ async function claimPackage(env, body, now, fetchImpl) {
   if (!await bindCertFp()) {
     return { in_group: false, reason: 'quota_exceeded', tg_id: tgId };
   }
-  const wrote = await bindDevice(env, body.device_id, tgId, now, body.device_name);
+  const wrote = await bindDevice(env, body.device_id, tgId, now,
+    body.device_name, await deviceSecretHash(body.device_secret));
   if (!wrote) return { in_group: false, reason: 'quota_exceeded' };
   await safePut(env, `pkgdone:${payload.nonce}`,
     JSON.stringify({ device_id: body.device_id, tg_id: tgId }),
@@ -1155,11 +1165,35 @@ async function personalApkResponse(env, dlPayload, now, fetchImpl) {
 }
 
 
+// 设备密钥（2026-12-17 核查 C-P1：device_id 即凭证明文深链，
+// /check 只凭 device_id 就下发凭证+源密钥，深链/日志泄漏即可
+// 冒充续期）。壳本机生成 device_secret 只存本机，claim/check
+// 经 TLS 上报，服务端只存 sha256 前 16 hex；一键注册深链只带
+// hash 不带密钥，泄漏深链推不出密钥。已绑设备记录带
+// secret_hash 后 /check 必须对上密钥；存量无 hash 记录兼容
+// 老壳放行，新壳首次 check 带有效凭证（或刚绑定 10 分钟内）
+// 时登记 hash，之后深链泄漏不再能冒充。
+export async function deviceSecretHash(secret) {
+  if (typeof secret !== 'string' ||
+      !/^[A-Za-z0-9_-]{32,128}$/.test(secret)) return '';
+  return (await sha256Hex(secret)).slice(0, 16);
+}
+function validSecretHash(v) {
+  return typeof v === 'string' && /^[0-9a-f]{16}$/.test(v) ? v : '';
+}
+function secretHashEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 function cleanDeviceName(name) {
   return typeof name === 'string' ? name.trim().slice(0, 80) : '';
 }
 
-async function bindDevice(env, deviceId, tgId, now, deviceName = '') {
+async function bindDevice(env, deviceId, tgId, now, deviceName = '',
+  secretHash = '') {
   // 一号一设备防共享：该号旧绑定的设备记录清掉，新绑顶旧绑。
   const oldRaw = await safeGet(env, `tg:${tgId}`);
   let sameDeviceOld = null;
@@ -1173,7 +1207,13 @@ async function bindDevice(env, deviceId, tgId, now, deviceName = '') {
       // device: 没写成时面板显已绑定、壳 /check 恒 unbound
       // 重复弹窗，旧幂等口径还把半写当成功永不补。
       const devRaw = await safeGet(env, `device:${deviceId}`);
+      if (devRaw) {
+        try { sameDeviceOld.secret_hash =
+          JSON.parse(devRaw).secret_hash || ''; } catch (_) {}
+      }
       if (devRaw &&
+          (!secretHash ||
+           secretHashEqual(sameDeviceOld.secret_hash, secretHash)) &&
           (!cleanDeviceName(deviceName) ||
            old.device_name === cleanDeviceName(deviceName))) {
         return true; // 幂等重放：两条都在，算写成功
@@ -1187,10 +1227,16 @@ async function bindDevice(env, deviceId, tgId, now, deviceName = '') {
     sameDeviceOld?.device_name || '';
   // 两条记录缺一条都绑不成，所以这里必须都写成功才算成功；额度满时返回
   // false，由调用处回 busy（面板提示稍等），而不是抛 500 变「领取失败」。
+  // 密钥 hash：新绑/轮换用传入值，同设备重绑没传保留旧值，
+  // 换设备新记录不继承旧设备 hash。
+  const devSecretHash = validSecretHash(secretHash) ||
+    (sameDeviceOld ? validSecretHash(sameDeviceOld.secret_hash) : '');
   const okDevice = await safePut(
     env,
     `device:${deviceId}`,
-    JSON.stringify({ tg_id: tgId, bound_at: boundAt, last_seen: boundAt, device_name: name }),
+    JSON.stringify({ tg_id: tgId, bound_at: boundAt, last_seen: boundAt,
+      device_name: name,
+      ...(devSecretHash ? { secret_hash: devSecretHash } : {}) }),
   );
   const okTg = await safePut(
     env,
@@ -1210,6 +1256,7 @@ async function autoBindByDevice(env, tgId, deviceId, now, fetchImpl, {
   rebind = false,
   deviceName = '',
   member: prefetchedMember = null,
+  secretHash = '',
 } = {}) {
   if (!validDeviceId(deviceId)) return { error: 'bad_device' };
   const member = prefetchedMember ?? await checkMember(env, tgId, fetchImpl);
@@ -1222,8 +1269,18 @@ async function autoBindByDevice(env, tgId, deviceId, now, fetchImpl, {
       // tg: 写成 device: 没写成时面板显已绑定、壳 /check 恒
       // unbound 重复弹窗。已绑定再进面板顺手补齐 device: 一条。
       const devRaw = await safeGet(env, `device:${deviceId}`);
-      if (!devRaw) {
-        const wrote = await bindDevice(env, deviceId, tgId, now, deviceName);
+      let devHash = '';
+      if (devRaw) {
+        try { devHash = JSON.parse(devRaw).secret_hash || ''; }
+        catch (_) {}
+      }
+      // 面板带密钥 hash 来（深链只带 hash）：已绑本机顺手登记/
+      // 轮换。tg 身份已由 initData 验过，轮换只发生在绑定的
+      // 本人账号下，他人拿泄漏深链绑的是自己账号、走不到这。
+      if (!devRaw || (validSecretHash(secretHash) &&
+          !secretHashEqual(devHash, secretHash))) {
+        const wrote = await bindDevice(env, deviceId, tgId, now,
+          deviceName, secretHash);
         if (!wrote) return { error: 'busy' };
       }
       return { ok: true, already: true };
@@ -1232,7 +1289,8 @@ async function autoBindByDevice(env, tgId, deviceId, now, fetchImpl, {
     await safeDelete(env, `device:${bound.device_id}`);
     await safeDelete(env, `tg:${tgId}`);
   }
-  const wrote = await bindDevice(env, deviceId, tgId, now, deviceName);
+  const wrote = await bindDevice(env, deviceId, tgId, now, deviceName,
+    secretHash);
   if (!wrote) return { error: 'busy' };
   return { ok: true, already: false };
 }
@@ -1755,6 +1813,39 @@ async function doCheckin(env, fetchImpl, now, user,
   return card;
 }
 
+/// 现有未过期注册 ID 复用判定：分片池（现行 30 万池）→旧单
+/// key 池→随机码记录，三路都认。旧 reuse 只查旧单 key 池，
+/// 分片池下恒判无码，每开面板抽新码作废用户正在填的旧码
+/// （2026-12-17 核查）。回 {regId, expiresIn} 或 null。
+async function reuseCurrentRegId(env, tgId, oldId, now) {
+  if (!oldId) return null;
+  const meta = await presetMeta(env);
+  if (meta) {
+    const shard = await presetShard(
+      env, presetShardOf(oldId, Number(meta.shards)));
+    const exp = shard?.assigned?.[oldId] ?? 0;
+    if (shard && shard.ids[oldId] === tgId && exp > now()) {
+      return { regId: oldId, expiresIn: exp - now() };
+    }
+  } else {
+    const pool0 = await presetPool(env);
+    const exp = pool0?.assigned?.[oldId] ?? 0;
+    if (pool0 && pool0.ids[oldId] === tgId && exp > now()) {
+      return { regId: oldId, expiresIn: exp - now() };
+    }
+  }
+  const raw = await safeGet(env, `reg:${oldId}`);
+  if (raw) {
+    try {
+      const rec = JSON.parse(raw);
+      if (rec.tg_id === tgId && rec.exp > now()) {
+        return { regId: oldId, expiresIn: rec.exp - now() };
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
 // 发注册 ID：先查鸿蒙群成员，在鸿蒙群内才发（无需关注频道）；每人同时只留一个有效 ID（旧的作废）。
 // 一次性注册：已绑定默认不发（already_bound），只有换设备重绑
 // （rebind=true，面板/机器人二次确认后）才发，且发码即作废旧绑定
@@ -1774,20 +1865,8 @@ async function issueRegId(env, tgId, fetchImpl, now,
   // 面板自动发码：已有未过期码直接复用同一串，重开面板不作废
   // 用户正在软件里填的码；手动领取/重绑仍发新码作废旧码。
   if (reuse && oldId) {
-    const pool0 = await presetPool(env);
-    if (pool0 && pool0.ids[oldId] === tgId &&
-        (pool0.assigned?.[oldId] ?? 0) > now()) {
-      return { regId: oldId, expiresIn: pool0.assigned[oldId] - now(), rebound: false };
-    }
-    const raw = await safeGet(env, `reg:${oldId}`);
-    if (raw) {
-      try {
-        const rec = JSON.parse(raw);
-        if (rec.tg_id === tgId && rec.exp > now()) {
-          return { regId: oldId, expiresIn: rec.exp - now(), rebound: false };
-        }
-      } catch (_) {}
-    }
+    const reused = await reuseCurrentRegId(env, tgId, oldId, now);
+    if (reused) return { ...reused, rebound: false };
   }
   if (oldId) await env.TG_AUTH.delete(`reg:${oldId}`);
   // 预设池优先：随机抽一个未用 ID 私发本人（用户令「用户注册从帖子
@@ -1952,7 +2031,8 @@ export async function drawPresetId(env, tgId, oldId, now) {
 }
 
 // 返回 null=不是预设 ID（走原 invalid 口径）；否则 {ok,tgId} / {error}
-async function claimPreset(env, deviceId, regId, deviceName, now, fetchImpl) {
+async function claimPreset(env, deviceId, regId, deviceName, now, fetchImpl,
+  secretHash = '') {
   const meta = await presetMeta(env);
   let holder = null; // {ids, assigned, save()}
   if (meta) {
@@ -1989,7 +2069,8 @@ async function claimPreset(env, deviceId, regId, deviceName, now, fetchImpl) {
   await safePut(env, `regdone:${regId}`,
     JSON.stringify({ device_id: deviceId, tg_id: tgId }),
     { expirationTtl: REG_KV_TTL_SECONDS });
-  const wrote = await bindDevice(env, deviceId, tgId, now, deviceName);
+  const wrote = await bindDevice(env, deviceId, tgId, now, deviceName,
+    secretHash);
   if (!wrote) return { error: 'quota_exceeded' };
   holder.ids[regId] = -1;
   await holder.save();
@@ -2110,26 +2191,62 @@ export function releaseNotesExcerpt(body, tag) {
 /// 软件」入口（2026-12-14 用户令）。拉不到回 null，壳不显不锁。
 function latestSummary(release) {
   if (!release?.tag) return null;
-  // 恢复原方式（2026-12-17 用户令）：官方签名整包直接下载，
-  // 打开软件自动注册鉴权；机器人只下载，不签名、不注入、不排队。
+  // 2026-12-18 用户令：整包下载链接只在机器人网页面板里点
+  // 「下载最新版」时弹窗给出；壳更新提示/机器人私聊/群里都
+  // 不带下载链接，只引导打开面板。故摘要不再下发 apk_url/
+  // page_url，壳侧「直接下载安装包」按钮随之为 null 自动隐藏，
+  // 只剩「打开面板下载最新版」。
   return {
     tag: release.tag,
-    page_url: release.page_url ?? null,
-    apk_url: release.apk?.url ?? null,
     published_at: release.published_at ?? null,
   };
 }
 
-/// 面板回的 release：公开正式版直链照常下发，点下载直接下包。
+/// 面板载荷里的 release：只给版本/包名/大小/要点，不带任何
+/// 下载链接（打开面板不等于点下载）；链接只在点下载后经
+/// /api/download-personal 验 initData+查在群才回，面板弹窗显。
 function publicReleaseView(release) {
   if (!release) return release;
   return {
-    ...release,
+    tag: release.tag ?? null,
+    published_at: release.published_at ?? null,
+    notes: release.notes ?? '',
+    sha256: release.sha256 ?? null,
+    dynamic: !!release.dynamic,
     apk: release.apk
-      ? { name: release.apk.name, size: release.apk.size ?? null,
-          url: release.apk.url ?? null }
+      ? { name: release.apk.name, size: release.apk.size ?? null }
       : null,
-    assets: undefined,
+  };
+}
+
+/// 149 起换签名不覆盖安装（2026-12-18 用户令）：面板下载弹窗
+/// 内明示卸载旧版重装/装前导出备份/鉴权重绑。149 还没发布，
+/// 按 tag 版本判定，发布后自动生效；148 及以前仍是覆盖安装
+/// 数据保留，不误报。混装提示：旧版与新版签名不同不能共存
+/// 覆盖，装不上先卸旧版，别反复点覆盖安装。
+const RESIGN_FROM_TAG = 'v2026.12.149';
+function tagVersionNum(tag) {
+  const m = String(tag ?? '').match(/v?(\d+)\.(\d+)\.(\d+)/);
+  return m ? Number(m[1]) * 1000000 + Number(m[2]) * 1000 + Number(m[3]) : 0;
+}
+function installNotice(tag) {
+  if (tagVersionNum(tag) >= tagVersionNum(RESIGN_FROM_TAG)) {
+    return {
+      resign: true,
+      lines: [
+        '⚠ 本版换签名，不能覆盖安装：直接覆盖会报签名冲突/安装失败，须先卸载旧版再装新版。',
+        '卸载会清数据：书架/历史/收藏/已装站点/网盘登录态/鉴权绑定全部丢失，装前先在旧版里导出备份（女优库/书架等导出到 MYTV/db），装后导回。',
+        '装完打开软件自动注册鉴权、ID 自动填，须重新绑定（一号一台，旧绑定作废）；自动注册没通再点面板注册填 ID。',
+        '新旧版签名不同不能混装共存，装不上不要反复覆盖，先确认旧版已卸载。',
+      ],
+    };
+  }
+  return {
+    resign: false,
+    lines: [
+      '官方签名整包，覆盖安装数据保留。',
+      '装完打开软件自动注册鉴权：在鸿蒙群内自动绑定，不用输注册 ID。',
+    ],
   };
 }
 
@@ -2160,12 +2277,13 @@ async function maybeNotifyRelease(env, fetchImpl, now, release) {
       `📦 鸿蒙视界新版本 ${release.tag} 已发布`,
     ];
     if (release.notes) lines.push('', '更新要点：', release.notes);
+    // 2026-12-18 用户令：群里只通知有新版，不发包、不带下载
+    // 直链；下载链接只在网页面板点「下载最新版」时弹窗给出，
+    // 群通知只引导打开面板（换签名卸载重装等提示在面板弹窗内）。
     lines.push('',
-      '点下面「下载安装包」直接下载官方签名最新版，覆盖安装数据保留；' +
-      '装完打开软件自动注册鉴权（在鸿蒙群内自动绑定，不用输注册 ID）。');
+      '点下面「打开面板」进软件下载页签，点「下载最新版」弹窗里拿下载链接；' +
+      '群里不发安装包和下载链接。');
     const rows = [[
-      ...(release.apk?.url
-        ? [{ text: '下载安装包', url: release.apk.url }] : []),
       { text: '打开面板', url: `https://t.me/${botUsernameOf(env)}?start=panel` },
     ]];
     await tgApi(env, 'sendMessage', {
@@ -2287,7 +2405,7 @@ export async function latestRelease(env, fetchImpl, now, opts = {}) {
     }
     const rel = await res.json();
     const assets = Array.isArray(rel.assets) ? rel.assets : [];
-    const apk = assets.find((a) => /\.apk$/i.test(a.name ?? ''));
+    const apk = pickOfficialApk(assets);
     const shaAsset = assets.find((a) => /\.sha256$/i.test(a.name ?? ''));
     const data = {
       repo,
@@ -2371,6 +2489,27 @@ function classifyApkAsset(name) {
   return { device, arch };
 }
 
+/// 官方签名包挑选（2026-12-17 核查：旧口径资产取第一个 APK，
+/// Release 里混入测试版/未签名基础包/debug 包且排在前面时
+/// 直下会把错包发给用户）。测试/未签名/debug 资产一律不作
+/// 官方包；其余按 hmfq 前缀+arm64+手机版打分取最高。
+export function pickOfficialApk(apks) {
+  let best = null;
+  let bestScore = -Infinity;
+  for (const a of apks ?? []) {
+    const n = String(a?.name ?? '').toLowerCase();
+    if (!n.endsWith('.apk')) continue;
+    if (/unsigned|hmys|yingshi|test|debug/.test(n)) continue;
+    let score = 0;
+    if (n.startsWith('hmfq-')) score += 10;
+    if (n.includes('arm64')) score += 5;
+    if (/(^|[-_.])tv([-_.]|$)|leanback/.test(n)) score -= 3;
+    if (/armeabi|arm[-_]?v7|x86/.test(n)) score -= 3;
+    if (score > bestScore) { bestScore = score; best = a; }
+  }
+  return best;
+}
+
 function parseReleaseItem(rel, repo) {
   const assets = Array.isArray(rel.assets) ? rel.assets : [];
   const apks = assets
@@ -2390,8 +2529,9 @@ function parseReleaseItem(rel, repo) {
       `https://github.com/${repo}/releases/latest`,
     notes: releaseNotesExcerpt(rel.body, rel.tag_name),
     draft: !!rel.draft,
+    prerelease: !!rel.prerelease,
     apks,
-    apk: apks[0] ?? null,
+    apk: pickOfficialApk(apks),
   };
 }
 
@@ -2420,9 +2560,11 @@ async function releaseList(env, fetchImpl, now) {
     if (res.status === 200) {
       const arr = await res.json();
       if (Array.isArray(arr)) {
-        const list = arr.filter((r) => !r.draft)
+        // 直下只认正式版：草稿/预发布（热补丁、测试预发）不进
+        // 下载，tag 须是整包版本号形，资产须有官方签名包。
+        const list = arr.filter((r) => !r.draft && !r.prerelease)
           .map((r) => parseReleaseItem(r, repo))
-          .filter((r) => r.tag && r.apks.length)
+          .filter((r) => /^v\d+\.\d+\.\d+$/.test(r.tag ?? '') && r.apk)
           .slice(0, 1);
         if (list.length) {
           releaseListMemCache.set(env.TG_AUTH, { at: now(), data: list });
@@ -2730,9 +2872,9 @@ async function probeLines(env, fetchImpl, now, release) {
     ['cf', 'CF 兜底路',
       env.LINE_CF_URL || 'https://tgauth.ystv.top/api/ping'],
     ['panel', '鸿蒙面板', panelUrlOf(env)],
-    ['download', '下载分发',
-      env.LINE_DOWNLOAD_URL || release?.page_url ||
-      'https://github.com/hoyittvggfh45/wanyuan-tongguan/releases/latest'],
+    // 下载分发探活只探面板本身，不带安装包/Release 链接
+    // （2026-12-18：链接只在面板点下载时弹窗给出）。
+    ['download', '下载分发', panelUrlOf(env)],
   ];
   const lines = await Promise.all(targets.map(async ([key, name, url]) => {
     const t0 = Date.now();
@@ -3120,7 +3262,7 @@ const HELP_TEXT =
   '使用说明：\n' +
   '1. 在鸿蒙群内即可，无需关注频道；\n' +
   '2. 点底部「📝 注册」（群里点「直接注册」），在鸿蒙群内直接发一串一次性注册 ID（24 小时有效），不在群不发码；\n' +
-  '3. 点「软件下载」直接下载官方签名最新版，装完打开软件自动注册鉴权；自动注册没通再回软件填注册 ID 验证；\n' +
+  '3. 点底部「🏠 打开面板」进软件下载页签，点「下载最新版」弹窗里拿下载链接（机器人私聊/群里不发下载链接）；装完打开软件自动注册鉴权，自动注册没通再回软件填注册 ID 验证；\n' +
   '4. 验证通过正常使用；没验证软件 2 分钟后自动退出。\n' +
   '5. 每天打开面板点「签到保活」签到：没签到软件会提示去群里签到，签完才能进界面，签到完成战绩卡发群里。\n' +
   '6. 有问题发 /feedback 加文字说明（可发截图、写版本号），收进 bug 清单排队改善；面板个人中心也能反馈。\n' +
@@ -3224,11 +3366,10 @@ async function directRegReply(env, fetchImpl, now, tgId,
   };
 }
 
-/// 机器人只下载（2026-12-17 用户令恢复原方式）：点「软件下载」
-/// 直接私发最新版官方签名安装包下载按钮，不选版本/设备/架构、
-/// 不须知、不派云构建、不签名注入、不排队。装完打开软件自动
-/// 注册鉴权。只认公开正式版，草稿/未签名基础包绝不发。
-async function startDownloadSelection(env, fetchImpl, now, tgId) {
+/// 最新版官方签名包资产（只认公开正式版，草稿/未签名基础包
+/// 绝不发；只提供最新版一条，149 发布后自动指向新版）。
+/// 调用方只有面板点下载接口，链接只回面板弹窗。
+async function latestDownloadAsset(env, fetchImpl, now) {
   const rel = await latestRelease(env, fetchImpl, now);
   await maybeNotifyRelease(env, fetchImpl, now, rel);
   const list = await releaseList(env, fetchImpl, now);
@@ -3236,29 +3377,37 @@ async function startDownloadSelection(env, fetchImpl, now, tgId) {
   const asset = release?.apks?.find((a) =>
       a.device === 'phone' && (a.arch === 'arm64-v8a' || a.arch === 'universal')) ??
     release?.apk ?? null;
-  if (!release?.tag || !asset?.url) {
-    const sent = await tgApi(env, 'sendMessage', {
-      chat_id: tgId,
-      text: '暂时拿不到可下载的最新版，稍后再点「软件下载」重试。',
-    }, fetchImpl);
-    return { rel: release, sent };
-  }
-  await safeDelete(env, `dl:sel:${tgId}`);
-  const sizeMb = asset.size
-    ? `（${(asset.size / 1048576).toFixed(1)} MB）` : '';
+  if (!release?.tag || !asset?.url) return null;
+  return { release, asset };
+}
+
+/// 机器人下载引导（2026-12-18 用户令覆盖私发口径）：不用弹窗
+/// 私发，下载链接只在机器人网页面板里点下载时弹出；机器人
+/// 私聊/群里不发下载链接，只引导打开面板。私聊给 web_app
+/// 按钮直达面板，群里 web_app 发不了走 t.me 深链进私聊再点
+/// 面板按钮（带身份）。不选版本/设备/架构、不派云构建、
+/// 不签名注入、不排队——不是恢复已取消的个人包路线。
+async function sendDownloadPanelGuide(env, fetchImpl, now, tgId,
+  { fromGroup = false } = {}) {
+  // 只取版本号展示，链接不进机器人消息；与面板同源选包
+  // （只认公开正式版最新一条，草稿不展示）。
+  const got = await latestDownloadAsset(env, fetchImpl, now);
+  const rel = got?.release ?? null;
+  const ver = rel?.tag ? `最新版 ${rel.tag}。\n` : '';
+  const text = ver +
+    '下载链接只在机器人网页面板里弹出：打开面板进「软件下载」' +
+    '页签，点「下载最新版」，弹窗里就是官方签名包下载链接' +
+    '（换签名卸载重装等提示也在弹窗里）。\n' +
+    '机器人私聊和群里不发安装包、不发下载链接。';
+  const button = fromGroup
+    ? { text: '打开面板', url: `https://t.me/${botUsernameOf(env)}?start=panel` }
+    : { text: '🏠 打开面板', web_app: { url: panelUrlOf(env) } };
   const sent = await tgApi(env, 'sendMessage', {
-    chat_id: tgId,
-    text: `鸿蒙视界最新版 ${release.tag}${sizeMb}\n` +
-      '官方签名整包，点下面「下载安装包」直接下载，覆盖安装数据保留。\n' +
-      '装完打开软件自动注册鉴权：在鸿蒙群内自动绑定，不用输注册 ID。' +
-      (release.notes ? `\n\n更新要点：\n${release.notes}` : ''),
-    reply_markup: { inline_keyboard: [[
-      { text: '下载安装包', url: asset.url },
-    ], [
-      { text: '打开面板', url: `https://t.me/${botUsernameOf(env)}?start=panel` },
-    ]] },
+    chat_id: fromGroup ? tgId : tgId,
+    text,
+    reply_markup: { inline_keyboard: [[button]] },
   }, fetchImpl);
-  return { rel: { ...release, apk: asset }, sent };
+  return { rel, sent };
 }
 
 /// 选择第二步：选手机/电视（该版没包的明示暂无）。
@@ -3268,7 +3417,7 @@ async function sendDeviceSelection(env, fetchImpl, now, tgId, sel) {
   if (!release) {
     await botReply(env, fetchImpl, tgId,
       '只提供最新版下载，已为你切到最新版。');
-    return startDownloadSelection(env, fetchImpl, now, tgId);
+    return sendDownloadPanelGuide(env, fetchImpl, now, tgId);
   }
   const rows = DL_DEVICES.map((d) => [{
     text: `${d.label}${release.apks.some((a) => a.device === d.id)
@@ -3289,7 +3438,7 @@ async function sendDeviceSelection(env, fetchImpl, now, tgId, sel) {
 async function sendArchSelection(env, fetchImpl, now, tgId, sel) {
   const list = await releaseList(env, fetchImpl, now);
   const release = list.find((r) => r.tag === sel?.tag);
-  if (!release) return startDownloadSelection(env, fetchImpl, now, tgId);
+  if (!release) return sendDownloadPanelGuide(env, fetchImpl, now, tgId);
   const rows = DL_ARCHES.map((arch) => [{
     text: `${arch}${findSelAsset(release, { ...sel, arch })
       ? '' : '（暂无）'}`,
@@ -3567,14 +3716,26 @@ async function handleBotAction(env, fetchImpl, now, action, tgId, chatId, user =
     return true;
   }
   if (action === 'download' || action.startsWith('dl_')) {
-    // 旧消息的选设备/架构/签名/须知同意按钮一律改走直接下载，
-    // 不再派个人包任务、不签名注入。
-    await startDownloadSelection(env, fetchImpl, now, tgId);
+    // 2026-12-18 用户令：机器人私聊/群里不发下载链接，只引导
+    // 打开面板，链接在面板点下载时弹窗给出。旧消息的选设备/
+    // 架构/签名/须知同意按钮同样只引导面板，不再派个人包任务、
+    // 不签名注入。群里点下载：引导发群里（不带链接），不私发。
     if (fromGroup) {
+      const got = await latestDownloadAsset(env, fetchImpl, now);
+      const rel = got?.release ?? null;
       await tgApi(env, 'sendMessage', {
         chat_id: originChat,
-        text: `最新版下载已私发给你，打开与 @${botUsernameOf(env)} 的私聊点「下载安装包」。`,
+        text: (rel?.tag ? `最新版 ${rel.tag}。\n` : '') +
+          '下载链接只在机器人网页面板里弹出：点下面「打开面板」' +
+          '进软件下载页签，点「下载最新版」弹窗里拿链接；' +
+          '群里不发安装包和下载链接。',
+        reply_markup: { inline_keyboard: [[
+          { text: '打开面板',
+            url: `https://t.me/${botUsernameOf(env)}?start=panel` },
+        ]] },
       }, fetchImpl);
+    } else {
+      await sendDownloadPanelGuide(env, fetchImpl, now, tgId);
     }
     return true;
   }
@@ -4285,21 +4446,13 @@ async function handleRequestInner(request, env, deps = {}) {
       return json({ ok: false, reason: 'dl_link_revoked' }, 410);
     }
     if (url.pathname === '/dl/latest') {
-      // 面板直下（2026-12-17 用户令下载软件直接弹下载地址）：
-      // 不查 TG 身份、不机器人私发，302 到最新版公开正式版官方
-      // 签名包下载地址；草稿/未签名版 releaseList 已过滤不进。
-      const list = await releaseList(env, fetchImpl, now);
-      const release = list[0] ?? null;
-      const asset = release?.apks?.find((a) =>
-          a.device === 'phone' &&
-          (a.arch === 'arm64-v8a' || a.arch === 'universal')) ??
-        release?.apk ?? null;
-      if (!release?.tag || !asset?.url) {
-        return json({ ok: false, reason: 'no_release' }, 503);
-      }
+      // 2026-12-18 用户令：下载链接只在网页面板点下载时弹窗
+      // 给出，公开直链口关闭。旧链接一律跳面板，不再 302 到
+      // 安装包地址（不查身份就能下等于链接公开泄露）。
       return new Response(null, {
         status: 302,
-        headers: { location: asset.url, 'cache-control': 'no-store' },
+        headers: { location: panelUrlOf(env),
+          'cache-control': 'no-store' },
       });
     }
     if (url.pathname === '/panel') {
@@ -4449,7 +4602,9 @@ async function handleRequestInner(request, env, deps = {}) {
           if (!member.inGroup) {
             return json({ in_group: false, reason: 'not_member', tg_id: done.tg_id });
           }
-          const wrote = await bindDevice(env, body.device_id, done.tg_id, now, body.device_name);
+          const wrote = await bindDevice(env, body.device_id, done.tg_id,
+            now, body.device_name,
+            await deviceSecretHash(body.device_secret));
           if (!wrote) return json({ in_group: false, reason: 'quota_exceeded' });
           return json(await withCheckin(env,
             await issueUnlock(env, body.device_id, done.tg_id, now, fetchImpl),
@@ -4459,7 +4614,8 @@ async function handleRequestInner(request, env, deps = {}) {
       }
       // 预设 ID 池（频道公开先行通道）：命中即一次性绑设备发凭证。
       const preset = await claimPreset(
-        env, body.device_id, regId, body.device_name, now, fetchImpl);
+        env, body.device_id, regId, body.device_name, now, fetchImpl,
+        await deviceSecretHash(body.device_secret));
       if (preset?.ok) {
         return json(await withCheckin(env,
           await issueUnlock(env, body.device_id, preset.tgId, now, fetchImpl),
@@ -4485,7 +4641,8 @@ async function handleRequestInner(request, env, deps = {}) {
     await safePut(env, `regdone:${regId}`,
       JSON.stringify({ device_id: body.device_id, tg_id: rec.tg_id }),
       { expirationTtl: REG_KV_TTL_SECONDS });
-    const wrote = await bindDevice(env, body.device_id, rec.tg_id, now, body.device_name);
+    const wrote = await bindDevice(env, body.device_id, rec.tg_id, now,
+      body.device_name, await deviceSecretHash(body.device_secret));
     if (!wrote) {
       // 设备绑定没写进去：码先不删（还能再用）。KV 写满才会走到这，
       // 明示 quota_exceeded（面板提示额度满、明早恢复），不伪装成普通忙。
@@ -4519,6 +4676,31 @@ async function handleRequestInner(request, env, deps = {}) {
         last_seen: now(),
         device_name: cleanDeviceName(body.device_name) || rec.device_name || '',
       }));
+    }
+    // 设备密钥门：记录带 secret_hash 的必须对上本机密钥，
+    // 只知道 device_id（深链泄漏）冒充不了。存量无 hash：
+    // 新壳带密钥+有效凭证（过期签名凭证也算持有证明）或刚
+    // 绑定 10 分钟内（面板自动绑后壳轮询）才登记，防抢登记；
+    // 老壳不带密钥兼容放行、升级后首次 check 自动登记。
+    const presentedHash = await deviceSecretHash(body.device_secret);
+    if (validSecretHash(rec.secret_hash)) {
+      if (!secretHashEqual(rec.secret_hash, presentedHash)) {
+        return json({ in_group: false, reason: 'bad_device_secret' });
+      }
+    } else if (presentedHash) {
+      let possession = now() - (rec.bound_at ?? 0) <= 600;
+      if (!possession && body.credential) {
+        const payload = await verifySignedPayload(
+          env, body.credential, now, { allowExpired: true });
+        possession = !!payload &&
+          payload.device_id === body.device_id &&
+          String(payload.tg_id) === String(tg_id);
+      }
+      if (possession) {
+        await safePut(env, `device:${body.device_id}`, JSON.stringify({
+          ...rec, secret_hash: presentedHash,
+        }));
+      }
     }
     // 查群正缓存 30 秒挡重试风暴；退群主路 webhook 删绑定后
     // 本接口先回 unbound，缓存不放行已删绑定。
@@ -4616,29 +4798,36 @@ async function handleRequestInner(request, env, deps = {}) {
       return json(r);
     }
     if (url.pathname === '/api/download-personal') {
-      // 面板点「下载最新版」触发机器人私发直链：initData 验签 +
-      // 查在群 → 用打开面板的那个机器人把最新版官方签名包
-      // 下载按钮私发本人；机器人只下载，不签名注入。
+      // 面板点「下载最新版」才给链接（2026-12-18 用户令：链接
+      // 只在网页面板弹窗弹出，机器人不私发）：initData 验签
+      // （上方双机器人验签）+ 查在鸿蒙群，两关过才把最新版
+      // 官方签名包链接回给面板弹窗；不在群/查不到不给链接。
+      // 路径名沿用旧名兼容已打开的面板页，语义已改弹窗给链。
       const member = await checkMember(env, user.id, fetchImpl,
         { cachePositive: true });
       if (!member.ok) return json({ ok: false, reason: 'lookup_failed' });
       if (!member.inGroup) return json({ ok: false, reason: 'not_member' });
-      const benv = userBotToken && userBotToken !== env.BOT_TOKEN
-        ? { ...env, BOT_TOKEN: userBotToken,
-            BOT_USERNAME: env.BOT_USERNAME_2 || 'wodepachon_bot' }
-        : env;
-      const { rel, sent } = await startDownloadSelection(
-        benv, fetchImpl, now, user.id);
-      if (!sent?.ok) return json({ ok: false, reason: 'send_failed' });
-      return json({ ok: true, sent: true, tag: rel.tag,
-        bot: botUsernameOf(benv) });
+      const got = await latestDownloadAsset(env, fetchImpl, now);
+      if (!got) return json({ ok: false, reason: 'no_release' }, 503);
+      const notice = installNotice(got.release.tag);
+      return json({
+        ok: true,
+        tag: got.release.tag,
+        apk: { name: got.asset.name, size: got.asset.size ?? null,
+          url: got.asset.url },
+        notes: got.release.notes ?? '',
+        resign: notice.resign,
+        notice: notice.lines,
+      });
     }
     if (url.pathname === '/api/reg') {
       // 2026-12-13「一键自动注册」：面板带着本机 device_id 来，直接
       // 绑好就返回，不用发码再回软件粘。失败再退回发码老路。
       if (validDeviceId(body.device_id)) {
         const auto = await autoBindByDevice(env, user.id, body.device_id, now,
-          fetchImpl, { rebind: body.rebind === true, deviceName: body.device_name });
+          fetchImpl, { rebind: body.rebind === true,
+            deviceName: body.device_name,
+            secretHash: validSecretHash(body.device_secret_hash) });
         if (auto.ok) {
           return json({ ok: true, bound: true, auto: true, already: !!auto.already });
         }
@@ -4647,7 +4836,7 @@ async function handleRequestInner(request, env, deps = {}) {
         }
       }
       const issued = await issueRegId(env, user.id, fetchImpl, now,
-        { rebind: body.rebind === true });
+        { rebind: body.rebind === true, reuse: body.rebind !== true });
       if (issued.error) return json({ ok: false, reason: issued.error });
       return json({ ok: true, reg_id: issued.regId,
         expires_in: issued.expiresIn, rebound: issued.rebound });
@@ -4673,10 +4862,12 @@ async function handleRequestInner(request, env, deps = {}) {
     // 已绑本机不重复自动绑定；已绑别的设备仍走 autoBind 报
     // already_bound 明示换设备须二次确认，不静默当没事。
     if (validDeviceId(body.device_id) &&
-        !(bound?.device_id === body.device_id &&
-          resolved.source === 'device')) {
+        (!(bound?.device_id === body.device_id &&
+          resolved.source === 'device') ||
+         validSecretHash(body.device_secret_hash))) {
       autoBind = await autoBindByDevice(env, user.id, body.device_id, now,
-        fetchImpl, { deviceName: body.device_name, member });
+        fetchImpl, { deviceName: body.device_name, member,
+          secretHash: validSecretHash(body.device_secret_hash) });
     }
     const nowBound = bound != null || autoBind?.ok === true;
     let autoReg = null;
@@ -5044,7 +5235,9 @@ async function handleRequestInner(request, env, deps = {}) {
         await maybeAwardInvite(benv, fetchImpl, now, msg.from,
           payloadArg, { ok: false, inGroup: false }, false);
       }
-      const autoDevice = /^dev_([A-Za-z0-9_-]{16,128})$/.exec(payloadArg);
+      const autoDevice =
+        /^dev_([A-Za-z0-9_-]{16,64})(?:_([0-9a-f]{16}))?$/
+          .exec(payloadArg);
       if (autoDevice) {
         const reply = await directRegReply(benv, fetchImpl, now, tgId);
         if (reply.kind === 'not_member' || reply.kind === 'lookup_failed') {
@@ -5059,7 +5252,7 @@ async function handleRequestInner(request, env, deps = {}) {
           reply_markup: {
             inline_keyboard: [[{
               text: '打开面板并自动绑定',
-              web_app: { url: `${panelUrlOf(benv)}?startapp=dev_${autoDevice[1]}` },
+              web_app: { url: `${panelUrlOf(benv)}?startapp=dev_${autoDevice[1]}${autoDevice[2] ? `_${autoDevice[2]}` : ''}` },
             }]],
           },
         }, fetchImpl);
@@ -5519,7 +5712,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
         <div class="app-ic">📺</div>
         <div style="flex:1;min-width:0">
           <div class="app-name">鸿蒙视界<span class="tag">安卓</span></div>
-          <div class="app-desc" id="dl-apk-desc">点下载机器人私发最新版官方签名包，打开软件自动注册鉴权</div>
+          <div class="app-desc" id="dl-apk-desc">点「下载最新版」弹窗里拿官方签名包下载链接，打开软件自动注册鉴权</div>
         </div>
         <button class="btn small" id="dl-btn" onclick="downloadPersonal()">下载最新版</button>
       </div>
@@ -5556,7 +5749,8 @@ export const PANEL_HTML = `<!DOCTYPE html>
       <div class="muted" id="dl-notes" style="white-space:pre-line"></div>
       <div class="muted sha" id="dl-sha"></div>
       <div class="muted" style="margin-top:10px">
-        每版发布这里自动变最新版，群里也会发新版通知；
+        每版发布这里自动变最新版，群里只通知有新版不发包不带链接；
+        下载链接只在本面板点「下载最新版」时弹窗给出。
         老版本鉴权进不去的装最新版，打开面板自动注册。
       </div>
     </div>
@@ -5695,6 +5889,14 @@ export const PANEL_HTML = `<!DOCTYPE html>
     <button class="btn soft" onclick="exitDeclare()">退出</button>
   </div>
 </div>
+<div class="modal hide" id="dl-modal">
+  <div class="modal-box">
+    <h3 id="dl-modal-title">下载最新版</h3>
+    <div id="dl-modal-body" style="line-height:1.75;white-space:pre-line"></div>
+    <button class="btn" id="dl-modal-go" onclick="goDownload()">下载安装包</button>
+    <button class="btn soft" onclick="closeDownloadModal()">关闭</button>
+  </div>
+</div>
 <nav class="tabs">
   <button id="tab-bind" class="on" onclick="show('bind')"><span class="ic">📺</span>订阅中心</button>
   <button id="tab-sites" onclick="show('sites')"><span class="ic">🏛</span>站点大厅</button>
@@ -5786,10 +5988,12 @@ export const PANEL_HTML = `<!DOCTYPE html>
     } catch (e) { startParam = ''; }
   }
   var deviceId = '';
+  var deviceSecretHash = '';
   var inviteCode = '';
   (function () {
-    var m = /^dev_([A-Za-z0-9_-]{16,128})$/.exec(startParam);
-    if (m) deviceId = m[1];
+    var m = /^dev_([A-Za-z0-9_-]{16,64})(?:_([0-9a-f]{16}))?$/
+      .exec(startParam);
+    if (m) { deviceId = m[1]; deviceSecretHash = m[2] || ''; }
     if (/^inv_[0-9a-z]+$/.test(startParam)) inviteCode = startParam;
   })();
   function post(path, body) {
@@ -5870,7 +6074,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
   }, 40000);
   var panelData = null;
   post('/api/panel', { initData: initData, device_id: deviceId,
-    invite: inviteCode }).then(function (d) {
+    device_secret_hash: deviceSecretHash, invite: inviteCode }).then(function (d) {
     panelDone = true;
     if (!d.ok) {
       diag.serverReason = d.reason || d.error || '';
@@ -5955,18 +6159,18 @@ export const PANEL_HTML = `<!DOCTYPE html>
     renderFollow(d);
     if (d.theme) applyTheme(d.theme);
     var r = d.release;
-    document.getElementById('dl-tag').textContent = r.tag || '动态读取失败，私聊机器人领取';
+    document.getElementById('dl-tag').textContent = r.tag || '动态读取失败，稍后重试';
     document.getElementById('dl-date').textContent =
       r.published_at ? r.published_at.slice(0, 10) : '-';
     document.getElementById('dl-apk').textContent =
       r.apk ? r.apk.name + '（' + fmtSize(r.apk.size) + '）' : '-';
     document.getElementById('dl-apk-desc').textContent =
-      '最新版 ' + (r.tag || '') + ' 官方签名包，点下载直接弹下载地址';
+      '最新版 ' + (r.tag || '') + ' 官方签名包，点「下载最新版」弹窗里拿下载链接';
     document.getElementById('dl-notes').textContent =
       r.notes ? '更新要点：\\n' + r.notes : '';
     document.getElementById('dl-sha').textContent =
       r.sha256 ? 'SHA-256：' + r.sha256 : '';
-    // 面板直下：点下载直接打开最新版下载地址，不走私发。
+    // 下载链接不在面板载荷里：点下载才向服务端要，弹窗给出。
   }).catch(function () {
     panelDone = true;
     diag.serverReason = 'network'; renderDiag();
@@ -5987,14 +6191,57 @@ export const PANEL_HTML = `<!DOCTYPE html>
     if (t && t.openLink) t.openLink(url);
     else window.open(url, '_blank');
   }
-  function downloadPersonal() {
-    // 面板直下（2026-12-17 用户令这样的：直接弹下载地址）：
-    // 不查 TG 身份、不机器人私发，身份没拿到也能下；装完打开
-    // 软件自动注册鉴权、ID 自动填。
-    var url = window.location.origin + '/dl/latest';
+  var dlUrl = '';
+  function closeDownloadModal() {
+    document.getElementById('dl-modal').classList.add('hide');
+  }
+  function goDownload() {
+    if (!dlUrl) return;
     var t = getTg();
-    if (t && t.openLink) t.openLink(url);
-    else window.location.href = url;
+    if (t && t.openLink) t.openLink(dlUrl);
+    else window.open(dlUrl, '_blank');
+  }
+  function showDownloadModal(title, body, url) {
+    dlUrl = url || '';
+    document.getElementById('dl-modal-title').textContent = title;
+    document.getElementById('dl-modal-body').textContent = body;
+    document.getElementById('dl-modal-go').classList.toggle('hide', !dlUrl);
+    document.getElementById('dl-modal').classList.remove('hide');
+  }
+  function downloadPersonal() {
+    // 2026-12-18 用户令：下载链接只在网页面板点下载时弹窗
+    // 弹出，机器人私聊/群里不发链接。点下载才带 initData 向
+    // 服务端要链接（服务端验签+查在鸿蒙群），弹窗内明示
+    // 149 换签名卸载重装/导出备份/鉴权重绑（服务端按版本给）。
+    if (!initData) {
+      showDownloadModal('下载最新版',
+        '没拿到 TG 身份，拿不到下载链接。请从机器人私聊底部' +
+        '「🏠 打开面板」进面板再点下载（在鸿蒙群内才给链接）。', '');
+      return;
+    }
+    var btn = document.getElementById('dl-btn');
+    btn.disabled = true;
+    post('/api/download-personal', { initData: initData })
+    .then(function (d) {
+      btn.disabled = false;
+      if (!d || !d.ok || !d.apk || !d.apk.url) {
+        var why = d && d.reason === 'not_member'
+          ? '你还不在鸿蒙群里，先进群再点下载。'
+          : '暂时拿不到下载链接，稍后再点「下载最新版」重试。';
+        showDownloadModal('下载最新版', why, '');
+        return;
+      }
+      var lines = ['鸿蒙视界最新版 ' + d.tag +
+        (d.apk.size ? '（' + fmtSize(d.apk.size) + '）' : '')];
+      (d.notice || []).forEach(function (x) { lines.push(x); });
+      if (d.notes) lines.push('', '更新要点：', d.notes);
+      lines.push('', '下载链接：', d.apk.url);
+      showDownloadModal('下载最新版 ' + d.tag, lines.join('\\n'), d.apk.url);
+    }).catch(function () {
+      btn.disabled = false;
+      showDownloadModal('下载最新版',
+        '连不上鉴权服务器，确认网络后重试。', '');
+    });
   }
   function renderLines(lines) {
     if (!lines || !lines.lines) return;
@@ -6588,6 +6835,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
     };
     var body = { initData: initData, rebind: !!rebind };
     if (deviceId) body.device_id = deviceId;
+    if (deviceSecretHash) body.device_secret_hash = deviceSecretHash;
     post('/api/reg', body).then(function (d) {
       done();
       if (d.ok && d.bound) {

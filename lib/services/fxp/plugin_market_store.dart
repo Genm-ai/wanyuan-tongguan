@@ -185,16 +185,38 @@ class MarketPluginEntry {
   }
 
   /// app/env 是运行时组件不是插件，市场不再列出（分类已删）。
-  bool get isRemovedCategory => category == 'app' || category == 'env';
+  // 音乐 2026-12-17 用户令全删、2026-12-18 报又添加回来：
+  // 市场 music/音乐分类同 app/env 已删分类，不列不可装不自动更新。
+  bool get isRemovedCategory =>
+      category == 'app' ||
+      category == 'env' ||
+      category == '音乐' ||
+      category == 'music';
 
   /// 市场分类筛选（2026-12-15 用户令「新的插件要分类」）：
   /// Hope 新插件单开「Hope插件」专区，与内容分类双归属——
   /// 在专区里能集中找 133 个新插件，卡片仍标影视/短剧/
   /// 小说/漫画/直播内容类；切到内容分类时它们也照常出现，
   /// 不因单开专区从原分类消失。
+  /// 音乐条目判据（已装列表清理用）：分类是音乐，或名字/id
+  /// 明示音乐工具（洛雪同步、Go Music DL 音乐下载这类挂 app
+  /// 分类的存量已装包）——音乐全删后已装列表也不许露脸。
+  bool get isMusicEntry =>
+      category == '音乐' ||
+      category == 'music' ||
+      name.contains('音乐') ||
+      name.contains('洛雪') ||
+      name.contains('酷我') ||
+      name.contains('网易云') ||
+      pluginId.toLowerCase().contains('music');
+
   bool matchesMarketCategory(String marketCategory) {
+    // 已删分类（app/env/音乐）任何筛选都不列，「全部插件」
+    // 也不例外（2026-12-18 用户再报音乐没删）。
+    if (isRemovedCategory || isMusicEntry) return false;
     if (marketCategory == '全部插件') return true;
     if (marketCategory == kMarketHopeCategory) return isHope;
+    if (marketCategory == kMarketCrawlerToolCategory) return isCrawlerTool;
     return zone == marketCategory;
   }
 
@@ -262,6 +284,10 @@ class MarketPluginEntry {
 /// Hope 新插件在插件市场的专区名（与内容分类双归属，
 /// 见 [MarketPluginEntry.matchesMarketCategory]）。
 const String kMarketHopeCategory = 'Hope插件';
+
+/// 爬虫工具专区（2026-12-17 用户令 app 内爬虫随热更新上架）：
+/// 工具包单开专区集中找，与内容分类双归属同 Hope 口径。
+const String kMarketCrawlerToolCategory = '爬虫工具';
 
 /// 「新」标签的近期窗口：updatedAt 在最近这么多天内算新上架/新更新
 /// （游戏商城口径，2026-12-09 用户令）。
@@ -426,6 +452,46 @@ class MarketInstallOutcome {
 typedef MarketProgress = void Function(double value, String label);
 
 /// 市场数据层。
+/// 市场包重装/更新后要扫掉的旧登记行 id（B8 纯函数）：
+/// 同 pluginId 的 py/jar 行里——
+/// - 带 marketStationId 且已不在新包站表里的（新版删掉的
+///   站）扫掉；
+/// - 同一站身份（marketStationId，旧行没记身份时按
+///   kind+站名）重复登记的只留最后一条（最新装的），
+///   其余扫掉。旧版每次重装都新登记一条，存量机上同站
+///   可堆多条，装一次新版即清干净。
+/// 内置区行与别的插件的行永不扫。
+List<String> marketStaleRowIds(
+  List<SourceEntry> rows, {
+  required String pluginId,
+  required Set<String> keepStationIds,
+}) {
+  final mine = [
+    for (final row in rows)
+      if (row.extra['pluginId'] == pluginId &&
+          (row.kind == SourceKind.pyImport ||
+              row.kind == SourceKind.jarImport) &&
+          siteZoneOfEntry(row) != 'builtin')
+        row,
+  ];
+  final stale = <String>[];
+  final seen = <String>{};
+  for (final row in mine.reversed) {
+    final stationId = row.extra['marketStationId'];
+    if (stationId is String &&
+        stationId.isNotEmpty &&
+        !keepStationIds.contains(stationId)) {
+      stale.add(row.id);
+      continue;
+    }
+    final identity = stationId is String && stationId.isNotEmpty
+        ? 'id:$stationId'
+        : 'name:${row.kind.name}:${row.name}';
+    if (!seen.add(identity)) stale.add(row.id);
+  }
+  return stale;
+}
+
 class PluginMarketStore {
   PluginMarketStore._();
 
@@ -692,6 +758,61 @@ class PluginMarketStore {
     } catch (_) {}
   }
 
+  /// 自动装齐爬虫工具（2026-12-18 用户令：不会命令、要
+  /// 自动安装依赖、依赖官方优先）：缺工具先从 Termux 官方
+  /// 仓库拉（验 SHA），拉不到走自家市场镜像（爬虫工具专区
+  /// 同源条目、下载验大小 SHA），装完调用方自动续跑，
+  /// 用户不去市场手动装、不输命令。日志明示来源与版本。
+  Future<({bool ok, String message})> ensureCrawlerTool(
+    String tool, {
+    void Function(String line)? onLog,
+  }) async {
+    final runtime = CrawlerToolRuntime();
+    final installed = await runtime.installedTools();
+    if (installed.contains(tool)) return (ok: true, message: '工具 $tool 已装');
+    List<String> plan;
+    try {
+      plan = crawlerToolInstallPlan([tool], installed: installed);
+    } on FormatException catch (e) {
+      return (ok: false, message: e.message);
+    }
+    for (final name in plan) {
+      if ((await runtime.installedTools()).contains(name)) continue;
+      // 官方优先：Termux 官方 aarch64 包。
+      if (await runtime.installToolFromTermuxOfficial(name, onLog: onLog)) {
+        continue;
+      }
+      // 镜像兜底：自家市场仓爬虫工具专区。
+      onLog?.call('改从自家插件市场镜像自动下载工具 $name…');
+      final entries = await load(refresh: true);
+      MarketPluginEntry? entry;
+      for (final e in entries) {
+        if (e.isCrawlerTool && e.pluginId.split('.').last == name) {
+          entry = e;
+          break;
+        }
+      }
+      if (entry == null) {
+        return (ok: false, message: '工具 $name 官方拉不到、市场镜像也还没上架，装不了');
+      }
+      final outcome = await install(
+        entry,
+        onProgress: (value, label) {
+          if (label.isNotEmpty) onLog?.call('工具 $name：$label');
+        },
+      );
+      if (!outcome.ok) {
+        return (ok: false, message: '工具 $name 自动安装失败：${outcome.message}');
+      }
+      onLog?.call('工具 $name 已从市场镜像装好（版本 ${entry.version}，校验通过）');
+    }
+    final now = await runtime.installedTools();
+    if (!now.contains(tool)) {
+      return (ok: false, message: '工具 $tool 自动安装后仍不可用');
+    }
+    return (ok: true, message: '工具 $tool 已自动装好');
+  }
+
   Future<MarketInstallOutcome> install(
     MarketPluginEntry entry, {
     MarketProgress? onProgress,
@@ -903,7 +1024,9 @@ class PluginMarketStore {
     final target = base.resolve(entry.url).toString();
     for (final url in <String>[
       target,
-      if (!entry.url.startsWith('http'))
+      // jsDelivr 单文件 20MB 上限：node 工具包 34MB 走它必失败，
+      // 大包跳过该路直接走代理（2026-12-18 node 集成）。
+      if (!entry.url.startsWith('http') && entry.size <= 20 * 1024 * 1024)
         'https://cdn.jsdelivr.net/gh/hoyittvggfh45/fanren-apk-plugins@main/${entry.url}',
       for (final proxy in kPluginMarketProxies) '$proxy$target',
     ]) {
@@ -911,7 +1034,8 @@ class PluginMarketStore {
         onProgress?.call(0.1, '正在下载…');
         final res = await http
             .get(Uri.parse(url))
-            .timeout(const Duration(seconds: 45));
+            // 大包（node 34MB）45 秒下不完：按大小放宽，每 MB 多 3 秒。
+            .timeout(Duration(seconds: 45 + (entry.size ~/ (1024 * 1024)) * 3));
         if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
           onProgress?.call(0.5, '下载完成');
           return res.bodyBytes;
@@ -1043,6 +1167,14 @@ class PluginMarketStore {
       );
     } catch (_) {
       loadTimedOut = true;
+    }
+    // 装载完成后必须再对账:装载前那次对账时站表还是随包库,
+    // origin已翻plugin,会把随包站复制一份进导入区串区重复;
+    // 装完不对账重复态停到重启。超时则后台装完由读点对账。
+    if (!loadTimedOut) {
+      try {
+        await SourceRegistry.instance.syncSqlSites();
+      } catch (_) {}
     }
     // 内置核心包：装上即内置站全开，站表当场重建。
     if (entry.isCorePackage) {
@@ -1201,7 +1333,16 @@ class PluginMarketStore {
           source,
           contentType: _contentTypeOf(row.zone),
           fileBaseName: '${manifest.pluginId}_${row.id}',
-          extra: {'siteZone': 'plugin', 'pluginId': manifest.pluginId},
+          extra: {
+            'siteZone': 'plugin',
+            'pluginId': manifest.pluginId,
+            // B8：包内成年标记与站身份此前全丢——成人站没开
+            // 18 也露脸，重装又认不出同站重复登记。
+            'marketStationId': row.id,
+            'isAdult': row.adult,
+            'adult': row.adult,
+            if (row.zone == 'drama') 'shortDrama': true,
+          },
         );
         added++;
       } catch (_) {
@@ -1223,6 +1364,21 @@ class PluginMarketStore {
       ledger[entry.pluginId] = liveSubIds;
       await _writeIdLedger(_liveIdsKey, ledger);
     }
+    // B8：装成后扫本包的重复/过期登记行（旧版重装堆的同
+    // 站多条、新版已删的站），只扫本 pluginId 的行。
+    try {
+      final staleIds = marketStaleRowIds(
+        registry.custom,
+        pluginId: manifest.pluginId,
+        keepStationIds: {
+          for (final row in manifest.stations)
+            if (row.kind == 'pyImport' || row.kind == 'jarImport') row.id,
+        },
+      );
+      for (final id in staleIds) {
+        await registry.removeCustom(id);
+      }
+    } catch (_) {}
     onProgress?.call(0.95, '正在登记站点…');
     final installed = await installedVersions();
     installed[entry.pluginId] = entry.version;
@@ -1325,7 +1481,14 @@ class PluginMarketStore {
         row.ext,
         configId: configId,
         contentType: _contentTypeOf(row.zone),
-        extra: {'siteZone': 'plugin', 'pluginId': manifest.pluginId},
+        extra: {
+          'siteZone': 'plugin',
+          'pluginId': manifest.pluginId,
+          'marketStationId': row.id,
+          'isAdult': row.adult,
+          'adult': row.adult,
+          if (row.zone == 'drama') 'shortDrama': true,
+        },
       );
       return true;
     } catch (_) {
@@ -1471,6 +1634,9 @@ class PluginMarketStore {
         await BuiltinCoreMode.setInstalled(false);
       }
       try {
+        // 先真装回随包库再对账:只删文件就对账,站表还是插件库
+        // 的、origin却翻回bundled,插件站变内置幽灵留到重启。
+        await SiteLibraryService.instance.ensureBundledSiteLibraryLoaded();
         await registry.setFilmSitesUnlocked(false);
         await registry.refreshAfterCoreModeChange();
       } catch (_) {}

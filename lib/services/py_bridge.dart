@@ -27,12 +27,18 @@ class PyValidation {
     required this.hasSpider,
     required this.missing,
     required this.error,
+    this.mode = 'full',
+    this.methods = const [],
   });
 
   final bool ok;
   final bool hasSpider;
   final List<String> missing;
   final String error;
+
+  /// full=完整蜘蛛；playOnly=只有播放方法、爬不了列表。
+  final String mode;
+  final List<String> methods;
 
   factory PyValidation.fromJson(Map<String, dynamic> json) => PyValidation(
     ok: json['ok'] == true,
@@ -41,6 +47,10 @@ class PyValidation {
         .map((value) => value.toString())
         .toList(),
     error: json['error'] as String? ?? '',
+    mode: json['mode'] as String? ?? 'full',
+    methods: (json['methods'] as List? ?? const [])
+        .map((value) => value.toString())
+        .toList(),
   );
 }
 
@@ -107,6 +117,49 @@ class PyBridge {
       );
     } on PlatformException catch (error) {
       throw StateError('蜘蛛校验失败：${error.message ?? error.code}');
+    }
+  }
+
+  /// 通用 Termux 脚本随包直跑（2026-12-18 用户令：导入
+  /// 这类 py 直接自动运行爬虫）：Chaquopy Python 3.11 +
+  /// 随包依赖（requests/pycryptodome/bs4/lxml/pyquery/
+  /// cloudscraper/websocket/httpx）直接 exec，工作目录与
+  /// 保存统一 [workDir]，[args] 是自动选的爬取动作参数，
+  /// 输出实时写 [logFile] 供 Dart 轮询进日志框。原生旧包
+  /// 没有 runScript 方法时回 null，调用方自动装 python
+  /// 工具包续跑，不停在缺工具。
+  static Future<({bool ok, int exitCode, String output})?> runGenericScript(
+    String name,
+    String source, {
+    required String workDir,
+    List<String> args = const [],
+    List<String> extraPaths = const [],
+    String? logFile,
+    Duration timeout = const Duration(seconds: 300),
+  }) async {
+    final status = await PyBridge.status();
+    if (!status.available) return null;
+    try {
+      final raw = await _channel
+          .invokeMethod<String>('runScript', {
+            'name': name,
+            'source': source,
+            'workDir': workDir,
+            'args': args,
+            'extraPaths': extraPaths,
+            'logFile': ?logFile,
+          })
+          .timeout(timeout);
+      final decoded = Map<String, dynamic>.from(jsonDecode(raw ?? '{}') as Map);
+      return (
+        ok: decoded['ok'] == true,
+        exitCode: (decoded['exitCode'] as num?)?.toInt() ?? -1,
+        output: '${decoded['output'] ?? ''}',
+      );
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
     }
   }
 

@@ -28,7 +28,7 @@ String get kAppUpdateRepoSlug => kHmysTest
 const String kCoreReleaseTagPrefix = 'core-';
 
 String get appUpdateReleasesApiUrl =>
-    'https://api.github.com/repos/$kAppUpdateRepoSlug/releases?per_page=30';
+    'https://api.github.com/repos/$kAppUpdateRepoSlug/releases?per_page=10';
 
 String get appUpdateReleasesPageUrl =>
     'https://github.com/$kAppUpdateRepoSlug/releases';
@@ -158,15 +158,33 @@ AppReleaseInfo? selectAppRelease(List<dynamic> releasesJson) {
     String? apkSha256;
     final assets = raw['assets'];
     if (assets is List) {
+      // 官方签名包挑选与机器人直下同口径：测试/未签名/debug
+      // 资产不作整包更新，其余 hmfq 前缀+arm64 打分取最高，
+      // 不取资产列表第一个（混包时防下错包）。
       Map? chosen;
+      var chosenScore = -1 << 30;
       for (final asset in assets) {
         if (asset is! Map) continue;
-        final assetName = asset['name']?.toString() ?? '';
-        if (!assetName.toLowerCase().endsWith('.apk')) continue;
-        // 多架构包并存时优先名字含 arm64 的（本应用只出 v8a）。
-        if (chosen == null || assetName.toLowerCase().contains('arm64')) {
+        final assetName =
+            (asset['name']?.toString() ?? '').toLowerCase();
+        if (!assetName.endsWith('.apk')) continue;
+        if (RegExp(r'unsigned|hmys|yingshi|test|debug')
+            .hasMatch(assetName)) {
+          continue;
+        }
+        var score = 0;
+        if (assetName.startsWith('hmfq-')) score += 10;
+        if (assetName.contains('arm64')) score += 5;
+        if (RegExp(r'(^|[-_.])tv([-_.]|$)|leanback')
+            .hasMatch(assetName)) {
+          score -= 3;
+        }
+        if (RegExp(r'armeabi|arm[-_]?v7|x86').hasMatch(assetName)) {
+          score -= 3;
+        }
+        if (score > chosenScore) {
+          chosenScore = score;
           chosen = asset;
-          if (assetName.toLowerCase().contains('arm64')) break;
         }
       }
       if (chosen != null) {
@@ -507,7 +525,18 @@ class AppUpdateChecker {
       return null;
     }
     final fromManifest = await _fetchLatestFromManifest();
-    if (fromManifest != null) return _cacheLatest(fromManifest);
+    if (fromManifest != null) {
+      // 清单可能陈旧（曾停在 139，148 机上把 139 当最新版
+      // 显示）：比当前版还旧的清单条目绝不当最新版，宁可报
+      // 检查失败等 API 恢复，也不显假最新。
+      final current = await currentVersion();
+      if (fromManifest.version > current ||
+          (current.major == 0 && current.minor == 0)) {
+        return _cacheLatest(fromManifest);
+      }
+      if (firstError != null) throw firstError;
+      return null;
+    }
     if (firstError != null) throw firstError;
     return null;
   }

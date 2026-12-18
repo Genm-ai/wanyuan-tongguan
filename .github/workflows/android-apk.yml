@@ -72,13 +72,13 @@ env:
   # retired and no rotation lineage applies. If the secrets still hold
   # the old keystore this step aborts with "The signing secret does not
   # contain the expected release certificate".
-  RELEASE_SIGNER_SHA256: '125853244920f7ae668c78858530c306cfc1e5e75dde9a69be60033da9ba8125'
-  # 2026-12-15 用户令更换签名证书覆盖安装：新钥 a3444e93…ebf5，
-  # CI 以旧钥+新钥 lineage 双签（v2 旧钥、v3.1 新钥），同包名
-  # 覆盖装旧版数据不丢。新钥材料走 RELEASE_V2_* 四件 Secret，
-  # 与旧钥 RELEASE_* 并存；缺新钥时签名步硬拦，不许旧钥单签冒充
-  # 轮换版。鉴权核心 assets/auth/core_v2.bin 按新钥指纹派生。
-  RELEASE_SIGNER_V2_SHA256: 'a3444e93cc3e672e3beb03a050f5fa9193587135943e259644f5bd7ebd10ebf5'
+  # 2026-12-18 用户令下一版换签名、不覆盖安装：149 起单签新钥
+  # hongmeng-release-20261218（0797dd07…cb81c），不带旧 lineage
+  # 双签；同包名覆盖装 148 必被系统以签名冲突拒绝，须卸载旧版
+  # 重装（数据随卸载清除，装前导出备份）。RELEASE_* 四件 Secret
+  # 须换新钥材料，RELEASE_V2_* 已退役。鉴权核心
+  # assets/auth/core_v3.bin 按新钥指纹派生，旧核心已摘除。
+  RELEASE_SIGNER_SHA256: '0797dd07f86d655bcd26dbf8a40c95425fed12190b20abbe92c05dbed12cb81c'
   FQAPP_USE_MAVEN_MIRRORS: 'false'
   # 测试版身份（2026-12-15 用户令测试版整树覆盖鉴权版）：新仓
   # hongmeng-yingshi 自动出测试版（独立包名 com.hongmeng.yingshi、
@@ -446,10 +446,6 @@ jobs:
           KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 || secrets.RELEASE_KEYSTORE_BASE }}
           STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
-          KEYSTORE_V2_BASE64: ${{ secrets.RELEASE_V2_KEYSTORE_BASE64 }}
-          STORE_V2_PASSWORD: ${{ secrets.RELEASE_V2_STORE_PASSWORD }}
-          KEY_V2_ALIAS: ${{ secrets.RELEASE_V2_KEY_ALIAS }}
-          KEY_V2_PASSWORD: ${{ secrets.RELEASE_V2_KEY_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
           missing=()
@@ -460,7 +456,6 @@ jobs:
             printf '::warning::No release signing secrets (%s); building an UNSIGNED package. It installs for inspection only and cannot be upgraded onto a signed build.\n' \
               "$(IFS=,; printf '%s' "${missing[*]}")"
             printf 'has_release_signing=false\n' >> "$GITHUB_OUTPUT"
-            printf 'has_rotation_signing=false\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           umask 077
@@ -486,34 +481,6 @@ jobs:
           # as an unsigned one, which is worse than either answer being wrong.
           printf 'has_release_signing=true\n' >> "$GITHUB_OUTPUT"
           printf 'Verified release signing certificate: %s\n' "$actual_signer"
-          # 轮换新钥（2026-12-15 用户令更换签名证书）：旧钥在场时新钥
-          # 必须也在场，缺了硬拦——不许以旧钥单签冒充轮换版发出去，
-          # 那样证书没换、覆盖装口径与发版说明全对不上。
-          missing_v2=()
-          for name in KEYSTORE_V2_BASE64 STORE_V2_PASSWORD KEY_V2_ALIAS KEY_V2_PASSWORD; do
-            [[ -n "${!name}" ]] || missing_v2+=("$name")
-          done
-          if [ "${#missing_v2[@]}" -gt 0 ]; then
-            echo "::error::Rotation signing secrets missing (${missing_v2[*]}); set RELEASE_V2_* secrets before building." >&2
-            exit 1
-          fi
-          signing_v2_path="$RUNNER_TEMP/fqapp-release-v2.jks"
-          printf '%s' "$KEYSTORE_V2_BASE64" | base64 --decode > "$signing_v2_path"
-          actual_signer_v2="$(keytool -exportcert -keystore "$signing_v2_path" \
-            -storepass "$STORE_V2_PASSWORD" -alias "$KEY_V2_ALIAS" | sha256sum | cut -d ' ' -f 1)"
-          if [[ "$actual_signer_v2" != "$RELEASE_SIGNER_V2_SHA256" ]]; then
-            echo 'The rotation signing secret does not contain the expected new certificate.' >&2
-            echo "::error::Expected $RELEASE_SIGNER_V2_SHA256 but the secret holds $actual_signer_v2" >&2
-            exit 1
-          fi
-          {
-            printf 'RELEASE_V2_KEYSTORE_FILE=%s\n' "$signing_v2_path"
-            printf 'RELEASE_V2_STORE_PASSWORD=%s\n' "$STORE_V2_PASSWORD"
-            printf 'RELEASE_V2_KEY_ALIAS=%s\n' "$KEY_V2_ALIAS"
-            printf 'RELEASE_V2_KEY_PASSWORD=%s\n' "$KEY_V2_PASSWORD"
-          } >> "$GITHUB_ENV"
-          printf 'has_rotation_signing=true\n' >> "$GITHUB_OUTPUT"
-          printf 'Verified rotation signing certificate: %s\n' "$actual_signer_v2"
 
       # No CI test gate (user order 2026-12-09): this workflow only builds
       # and publishes the APK. The pub get below still has to run because
@@ -528,6 +495,21 @@ jobs:
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
+      # 资产加密（2026-12-18 A 档）：site_library/roster/规则/
+      # jars 清单等明文资产加密成 HMENC1 容器再打包，运行时双读
+      # 解密。主密钥走仓库 Secret HM_HARDENING_KEY_B64（与签名
+      # 备份目录 hardening-key.bin 同值，base64）；Secret 未配时
+      # 跳过加密明文打包（双读兼容，不挡构建），但整包发布前
+      # 必须配齐，否则资产仍是明文随包。密钥永不打印。
+      - name: Encrypt bundled assets (HMENC1)
+        env:
+          HM_HARDENING_KEY_B64: ${{ secrets.HM_HARDENING_KEY_B64 }}
+        run: |
+          if [ -z "$HM_HARDENING_KEY_B64" ]; then
+            echo "::warning::HM_HARDENING_KEY_B64 未配，资产明文打包（双读兼容）；发布整包前请配齐 Secret"
+          else
+            node scripts/hardening/hmenc.mjs encrypt-assets --remove-plain
+          fi
       - name: Compile release APK (ARM64 only)
         # Single architecture (2026-12-04 takeover decision): arm64-v8a
         # only. The previous two-ABI fat package (arm64 + armeabi-v7a)
@@ -550,7 +532,15 @@ jobs:
           else
             echo "鸿蒙视界正式版构建（测试版整树界面，保留鉴权）"
           fi
-          flutter build apk --release --target-platform android-arm64 "${defines[@]}"
+          # 混淆（2026-12-18 A 档）：--obfuscate 断 Dart 类名/
+          # 方法名恢复；符号映射表只落 runner 临时目录，下一步
+          # 加密后作 artifact，解密钥在签名备份侧，不入仓。
+          # 完整性自检期望签名指纹随构建注入（降级不硬崩）。
+          defines+=(--dart-define=HM_EXPECTED_SIGNERS="$RELEASE_SIGNER_SHA256")
+          mkdir -p "$RUNNER_TEMP/hm-symbols"
+          flutter build apk --release --target-platform android-arm64 \
+            --obfuscate --split-debug-info="$RUNNER_TEMP/hm-symbols" \
+            "${defines[@]}"
           # Normalize the output name: a single-ABI build normally yields
           # app-arm64-v8a-release.apk, but fall back to the fat name if
           # the Flutter tool ever emits app-release.apk instead.
@@ -558,43 +548,30 @@ jobs:
             cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
           fi
 
-      # 签名轮换重签（2026-12-15 用户令更换签名证书覆盖安装）：
-      # Gradle 先以旧钥签名，这里现生成 lineage（旧->新，不入仓）
-      # 再双签重签同一 APK：v2 段旧钥（API 24-32 认旧身份）、
-      # v3.1 段新钥（API 33+ 认新证书），同包名覆盖装旧版数据不丢。
-      - name: Rotate signing certificate (lineage dual-sign)
-        if: steps.signing.outputs.has_rotation_signing == 'true'
+      # 符号映射表加密留存：tar 后 HMENC1 加密作 artifact，
+      # 明文符号表不上传不入仓；下载后用签名备份主密钥解
+      # （hmenc.mjs decrypt <file> <out> hm-symbols）。
+      # Secret 未配时跳过（符号表随 runner 销毁，崩溃栈不可还原，
+      # 发布整包前必须配齐）。
+      - name: Encrypt obfuscation symbols
+        env:
+          HM_HARDENING_KEY_B64: ${{ secrets.HM_HARDENING_KEY_B64 }}
         run: |
-          apksigner="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner"
-          lineage="$RUNNER_TEMP/fqapp-lineage.bin"
-          "$apksigner" rotate --out "$lineage" \
-            --old-signer --ks "$RELEASE_KEYSTORE_FILE" \
-              --ks-key-alias "$RELEASE_KEY_ALIAS" \
-              --ks-pass env:RELEASE_STORE_PASSWORD \
-              --key-pass env:RELEASE_KEY_PASSWORD \
-            --new-signer --ks "$RELEASE_V2_KEYSTORE_FILE" \
-              --ks-key-alias "$RELEASE_V2_KEY_ALIAS" \
-              --ks-pass env:RELEASE_V2_STORE_PASSWORD \
-              --key-pass env:RELEASE_V2_KEY_PASSWORD
-          apk="build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
-          "$apksigner" sign \
-            --ks "$RELEASE_KEYSTORE_FILE" \
-            --ks-key-alias "$RELEASE_KEY_ALIAS" \
-            --ks-pass env:RELEASE_STORE_PASSWORD \
-            --key-pass env:RELEASE_KEY_PASSWORD \
-            --next-signer --ks "$RELEASE_V2_KEYSTORE_FILE" \
-            --ks-key-alias "$RELEASE_V2_KEY_ALIAS" \
-            --ks-pass env:RELEASE_V2_STORE_PASSWORD \
-            --key-pass env:RELEASE_V2_KEY_PASSWORD \
-            --lineage "$lineage" \
-            --v1-signing-enabled true \
-            --v2-signing-enabled true \
-            --v3-signing-enabled true \
-            --v4-signing-enabled false \
-            --alignment-preserved true \
-            "$apk"
-          "$apksigner" verify --verbose --print-certs "$apk" | grep -E 'Verified using|Signer .*certificate SHA-256'
-          echo "Rotation lineage dual-sign done: old $RELEASE_SIGNER_SHA256 -> new $RELEASE_SIGNER_V2_SHA256"
+          if [ -z "$HM_HARDENING_KEY_B64" ]; then
+            echo "::warning::HM_HARDENING_KEY_B64 未配，符号表不留存"
+          else
+            tar -czf "$RUNNER_TEMP/hm-symbols.tar.gz" -C "$RUNNER_TEMP" hm-symbols
+            node scripts/hardening/hmenc.mjs encrypt \
+              "$RUNNER_TEMP/hm-symbols.tar.gz" \
+              "$RUNNER_TEMP/hm-symbols.tar.gz.hmenc" hm-symbols
+          fi
+      - name: Upload encrypted symbols
+        if: hashFiles(format('{0}/hm-symbols.tar.gz.hmenc', runner.temp)) != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hm-symbols-encrypted-${{ github.run_number }}
+          path: ${{ runner.temp }}/hm-symbols.tar.gz.hmenc
+          retention-days: 90
 
       - name: Test Android runtime boundaries
         working-directory: app/android
@@ -614,7 +591,7 @@ jobs:
             exit 1
           fi
           case "$HAS_RELEASE_SIGNING" in
-            true)  signer_args=(--expected-signers-sha256 "$RELEASE_SIGNER_SHA256,$RELEASE_SIGNER_V2_SHA256") ;;
+            true)  signer_args=(--expected-signers-sha256 "$RELEASE_SIGNER_SHA256") ;;
             false) signer_args=(--allow-unsigned) ;;
             *)
               echo "::error::The signing step did not report has_release_signing (got '$HAS_RELEASE_SIGNING')" >&2
@@ -643,6 +620,16 @@ jobs:
             # Tag shape was validated above; strip the leading v.
             version_args=(--expected-version-name "${GITHUB_REF_NAME#v}")
           fi
+          # 包名/versionCode 硬门：按 flavor 期望 applicationId，
+          # versionCode 认 pubspec build 号，混包/旧包过不了门。
+          if [ "${GITHUB_REPOSITORY##*/}" = "hongmeng-yingshi" ] || [ "$HMYS_TEST_VAR" = "1" ]; then
+            expected_package="com.hongmeng.yingshi"
+          else
+            expected_package="com.hongmeng.shijie"
+          fi
+          expected_code="$(grep -m1 '^version:' pubspec.yaml | sed -E 's/.*\+([0-9]+).*/\1/')"
+          version_args+=(--expected-package "$expected_package" \
+            --expected-version-code "$expected_code")
           # The fingerprint is only asserted when a release signature was
           # actually applied. Without the secrets the package is unsigned, so
           # pinning a certificate there could never pass; every other check
@@ -668,8 +655,7 @@ jobs:
               sha256sum "android/app/src/main/jniLibs/$abi/libfqapi_core.so"
             done
             if [ "$HAS_RELEASE_SIGNING" = "true" ]; then
-              printf 'Release signer SHA-256 (rotation old): %s\n' "$RELEASE_SIGNER_SHA256"
-              printf 'Release signer SHA-256 (rotation new): %s\n' "$RELEASE_SIGNER_V2_SHA256"
+              printf 'Release signer SHA-256: %s\n' "$RELEASE_SIGNER_SHA256"
             else
               printf 'Release signer: none (UNSIGNED build -- inspection only)\n'
             fi
@@ -762,20 +748,34 @@ jobs:
           python3 scripts/make_release_notes.py \
             --tag "$GITHUB_REF_NAME" --title "$release_title" \
             --repo "$GITHUB_REPOSITORY" > "$notes_file" \
-            || printf '## %s 更新\n\n- 本版修复与改进（提交 %s）\n\n**可覆盖安装**：签名 lineage 双签，数据保留。\n' \
+            || printf '## %s 更新\n\n- 本版修复与改进（提交 %s）\n\n**换签名，不能覆盖安装**：须先卸载旧版再装本版，直接覆盖会报签名冲突；卸载清数据，装前先导出备份（MYTV/db），装后导回并重新绑定鉴权。\n' \
                  "$release_title" "$GITHUB_SHA" > "$notes_file"
           cat "$notes_file"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # 重跑残留资产清理（2026-12-17 核查）：--clobber 只
+            # 覆盖同名资产，旧包/测试包/未签名基础包等异名残留
+            # 会一直公开可下。先删不在本次期望清单内的资产
+            # （草稿期删完再转正式，公开期也不留残留窗口外
+            # 的异名包），再上传本次资产。
+            for asset in $(gh release view "$GITHUB_REF_NAME" \
+                --json assets --jq '.assets[].name'); do
+              case "$asset" in
+                "$apk_name"|"$apk_name.sha256"|"build-info.txt") ;;
+                *) gh release delete-asset "$GITHUB_REF_NAME" \
+                     "$asset" --yes ;;
+              esac
+            done
             # Re-run of a tag build: refresh assets AND notes (notes
             # used to stay stale forever on re-runs).
             gh release upload "$GITHUB_REF_NAME" --clobber \
               "$release_dir/$apk_name" "$release_dir/$apk_name.sha256" \
               "$release_dir/build-info.txt"
             # --draft=false:同 tag 重跑时把旧草稿 Release 一并
-            # 转正式发布,不留草稿口径。
+            # 转正式发布,不留草稿口径；--prerelease=false 同理
+            # 防正式版停在预发布被直下过滤漏掉。
             gh release edit "$GITHUB_REF_NAME" \
               --title "$release_title" --notes-file "$notes_file" \
-              --draft=false
+              --draft=false --prerelease=false
           else
             gh release create "$GITHUB_REF_NAME" \
               --title "$release_title" \
@@ -816,9 +816,8 @@ jobs:
             # formal-signature fingerprint, and warn it cannot upgrade a
             # signed install.
             if [ "$HAS_RELEASE_SIGNING" = "true" ]; then
-              printf 'Release signer SHA-256 (rotation old): `%s`\n\n' "$RELEASE_SIGNER_SHA256"
-              printf 'Release signer SHA-256 (rotation new): `%s`\n\n' "$RELEASE_SIGNER_V2_SHA256"
-              printf '使用正式 release 签名轮换双签（lineage），可覆盖安装旧版数据不丢。已验证 Rust 核心库与 APK ZIP 的 16 KiB 对齐；设备播放仍需实测。\n'
+              printf 'Release signer SHA-256: `%s`\n\n' "$RELEASE_SIGNER_SHA256"
+              printf '使用正式 release 签名（2026-12-18 新钥单签，换签名不能覆盖安装，须卸载旧版重装，装前导出备份）。已验证 Rust 核心库与 APK ZIP 的 16 KiB 对齐；设备播放仍需实测。\n'
             else
               printf '未签名（UNSIGNED）构建，仅供检查。\n\n'
               printf '未使用正式 release 签名，不可覆盖安装到已签名版本；如需安装请先卸载已签名版本。\n\n'
@@ -828,4 +827,4 @@ jobs:
 
       - name: Remove temporary signing file
         if: always()
-        run: rm -f -- "$RUNNER_TEMP/fqapp-release.jks" "$RUNNER_TEMP/fqapp-release-v2.jks" "$RUNNER_TEMP/fqapp-lineage.bin"
+        run: rm -f -- "$RUNNER_TEMP/fqapp-release.jks"

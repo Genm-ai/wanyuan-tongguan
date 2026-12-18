@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import '../actress/whos_crawl_launcher.dart';
+import '../actress/whos_local_library.dart' show WhosLocalWork;
 
 import 'dart:math' as math;
 
@@ -51,8 +52,7 @@ import '../widgets/home/home_cell_renderers.dart';
 import '../widgets/home/home_design.dart';
 import '../widgets/series_detail/moyi_detail_theme.dart';
 import '../widgets/home/home_feed_states.dart';
-import '../cloud_drive/cloud_drive_client.dart'
-    show CloudDriveContentClient;
+import '../cloud_drive/cloud_drive_client.dart' show CloudDriveContentClient;
 import '../cloud_drive/cloud_drive_engine.dart' show CloudDriveEngine;
 import '../widgets/home/home_hero.dart';
 import '../widgets/home/home_scrape_progress_button.dart';
@@ -75,7 +75,6 @@ import 'home_provider.dart';
 import 'home_tab_switch.dart';
 import 'video_page.dart';
 import '../widgets/site_import_flow.dart';
-
 
 /// 书城首页：以书为主的书架。
 ///
@@ -175,6 +174,10 @@ class _HomePageState extends ConsumerState<HomePage> {
   /// 只视频；无视频数据为空、轮播隐藏，不拿小说漫画凑）。
   List<MediaItem> _heroCarouselItems = const [];
   bool _heroCarouselLoading = false;
+  bool _heroCarouselReloadPending = false;
+
+  /// 轮播里导入库兜底条目的原作品：点开与卡内预览按 id 回查。
+  Map<String, WhosLocalWork> _heroImportedWorks = const {};
 
   /// 当前影视站点的分类：随站点变化，换站时回到该站第一个真实分类。
   String _filmCategoryId = 'all';
@@ -190,6 +193,7 @@ class _HomePageState extends ConsumerState<HomePage> {
   /// 取到后分类条用它，不再只显示全部；取不到时退回站点登记的分类。
   List<DramaSiteCategory>? _engineCategories;
   String _engineCategoriesSiteId = '';
+  DateTime? _engineCategoriesLastTry;
 
   /// 小说区合并分类：一般小说核心站（去成人站）的分类按名合并，
   /// 只在小说分类下取一次，取到后分类条用它；取不到时分类条不出现。
@@ -222,10 +226,12 @@ class _HomePageState extends ConsumerState<HomePage> {
 
   Future<void> _refreshEngineCategories(String siteId) async {
     final custom = SourceRegistry.instance.customById(siteId);
-    if (custom == null ||
-        (custom.kind != SourceKind.pyImport &&
-            custom.kind != SourceKind.jarImport &&
-            custom.kind != SourceKind.jsImport)) {
+    // 全部登记形态都刷真实分类（2026-12-18 市场短剧全打不开
+    // 定根）：此前只认 py/jar/js，B6 把 Hope 短剧归位短剧区
+    // 后分类条永远停在回落伪分类 'all'，网格喂 'all' 全灭；
+    // idj/xbpq/legado/市场 py 同病。裸内置站 custom 为空，
+    // 分类走随包登记表不进这里。
+    if (custom == null) {
       if (mounted && _engineCategories != null) {
         setState(() {
           _engineCategories = null;
@@ -234,8 +240,20 @@ class _HomePageState extends ConsumerState<HomePage> {
       }
       return;
     }
-    if (_engineCategoriesSiteId == siteId) return;
+    // 失败/空回包不钉死（2026-12-18 短剧复查）：旧逻辑一进
+    // 门就记 siteId，分类拉失败整场会话停在伪分类 'all' 不再
+    // 重试；现成功才钉，失败 60 秒冷却后切回本区自动再拉。
+    if (_engineCategoriesSiteId == siteId && _engineCategories != null) {
+      return;
+    }
+    final lastTry = _engineCategoriesLastTry;
+    if (_engineCategoriesSiteId == siteId &&
+        lastTry != null &&
+        DateTime.now().difference(lastTry) < const Duration(seconds: 60)) {
+      return;
+    }
     _engineCategoriesSiteId = siteId;
+    _engineCategoriesLastTry = DateTime.now();
     // 分类条按站 24 小时缓存（2026-12-14 用户令）：24 小时内切回
     // 该站直接出落盘分类，不现拉；满 24 小时才真拉重新计时。
     final cateKey = SectionRefreshGate.categoriesKey(
@@ -246,7 +264,7 @@ class _HomePageState extends ConsumerState<HomePage> {
       cateKey,
     );
     if (!mounted || _dramaSiteId != siteId) return;
-    if (cachedCate != null) {
+    if (cachedCate != null && cachedCate.isNotEmpty) {
       setState(() {
         _engineCategories = cachedCate;
         _dramaCategoryId = cachedCate.first.id;
@@ -263,6 +281,7 @@ class _HomePageState extends ConsumerState<HomePage> {
           SectionRefreshGate.instance.saveCategories(cateKey, categories),
         );
       }
+      if (categories.isEmpty) return;
       setState(() {
         _engineCategories = categories;
         _dramaCategoryId = categories.first.id;
@@ -271,15 +290,22 @@ class _HomePageState extends ConsumerState<HomePage> {
   }
 
   Future<void> _loadHeroCarousel() async {
-    if (_heroCarouselLoading) return;
+    if (_heroCarouselLoading) {
+      _heroCarouselReloadPending = true;
+      return;
+    }
     _heroCarouselLoading = true;
+    final gateAtStart = MidnightGate.activated.value;
     try {
       Future<List<MediaItem>> drama() async {
         try {
           await SourceRegistry.instance.load();
           // 站点库未装载完不走 clientFor 的 120 秒冷启等待，
-          // 轮播先用随机影视兜底，下次进首页再补短剧源。
-          if (SourceRegistry.instance.customById(_dramaSiteId) == null) {
+          // 轮播先用随机影视/导入库兜底，下次进首页再补短剧源。
+          // 短剧裸 id 多以 seed_/jar:/sql 平行行登记，只查直连行
+          // 会把明明能播的内置短剧整批判空（首页轮播消失定根）。
+          if (SourceRegistry.instance.backingEntryForDramaSite(_dramaSiteId) ==
+              null) {
             return const [];
           }
           final client = await SourceRegistry.instance.clientFor(_dramaSiteId);
@@ -292,12 +318,15 @@ class _HomePageState extends ConsumerState<HomePage> {
             // 首页推荐必须视频（2026-12-12 用户令）：轮播片源同样
             // 滤目录卡（folder），先滤再取数，不够就少推。
             return [
-              for (final item in page.items
-                  .where((item) =>
-                      !item.isFolder &&
-                      item.id.isNotEmpty &&
-                      item.title.isNotEmpty)
-                  .take(12))
+              for (final item
+                  in page.items
+                      .where(
+                        (item) =>
+                            !item.isFolder &&
+                            item.id.isNotEmpty &&
+                            item.title.isNotEmpty,
+                      )
+                      .take(12))
                 MediaItem(
                   id: item.id,
                   title: item.title,
@@ -316,24 +345,62 @@ class _HomePageState extends ConsumerState<HomePage> {
         return const [];
       }
 
-      final results = await Future.wait([
+      Future<List<WhosLocalWork>> imported() async {
+        try {
+          return await loadHomeImportedWorks(limit: 12);
+        } catch (_) {
+          return const [];
+        }
+      }
+
+      final results = await Future.wait<Object>([
         drama().timeout(
           const Duration(seconds: 10),
           onTimeout: () => const <MediaItem>[],
         ),
         loadShuffleFilmItems(limit: 12),
+        imported().timeout(
+          const Duration(seconds: 10),
+          onTimeout: () => const <WhosLocalWork>[],
+        ),
       ]);
       if (!mounted) return;
+      // 取数途中 18 开关变了：旧结果整批作废，finally 后按新
+      // 开关重取，避免关 18 后成人条目又被旧程写回首页。
+      if (MidnightGate.activated.value != gateAtStart) {
+        _heroCarouselReloadPending = true;
+        return;
+      }
+      final onlineItems = moyiHeroMixedItems(
+        drama: results[0] as List<MediaItem>,
+        film: results[1] as List<MediaItem>,
+      );
+      final importedWorks = results[2] as List<WhosLocalWork>;
+      // 在线站冷启/全挂时不能让轮播整段消失：导入库已在首页
+      // 下方出卡，就用同一批本地作品补齐轮播（18 门禁在取数
+      // helper 内，没开 18 不会进来）。在线条目优先，本地只补位。
+      final seenTitles = {for (final item in onlineItems) item.title.trim()};
+      final carouselItems = [...onlineItems];
+      for (final work in importedWorks) {
+        if (carouselItems.length >= 6) break;
+        final item = homeImportedWorkItem(work);
+        if (item.title.trim().isEmpty || !seenTitles.add(item.title.trim())) {
+          continue;
+        }
+        carouselItems.add(item);
+      }
       setState(() {
-        _heroCarouselItems = moyiHeroMixedItems(
-          drama: results[0],
-          film: results[1],
-        );
+        _heroImportedWorks = {for (final work in importedWorks) work.id: work};
+        _heroCarouselItems = carouselItems;
       });
     } catch (_) {
       // 取不到就隐藏轮播，不拿书凑、不报错。
     } finally {
       _heroCarouselLoading = false;
+      if (_heroCarouselReloadPending && mounted) {
+        _heroCarouselReloadPending = false;
+        unawaited(_loadHeroCarousel());
+      }
     }
   }
 
@@ -633,6 +700,9 @@ class _HomePageState extends ConsumerState<HomePage> {
       focusSiteId: landing?.id,
       // 内置/扩展/导入三区分开（同影视/短剧弹窗口径）。
       enablePluginZone: true,
+      // B5：阅读区不并 idj（idj 只有影视/短剧形态，串进来
+      // 会被当阅读源保存）。
+      idjTypes: const {},
       // 「多源合并」是默认态伪项、不是真站，不挂长按删/藏。
       onDeleteSite: (entry) => entry.id == readingZoneMergedSiteId
           ? Future<bool>.value(false)
@@ -831,6 +901,7 @@ class _HomePageState extends ConsumerState<HomePage> {
           SiteGridZone.builtin,
       focusSiteId: landing?.id,
       enablePluginZone: true,
+      idjTypes: const {'video'},
       enableHikerInPluginZone: true,
       entriesRefresher: () =>
           videoZoneSiteEntries(SourceRegistry.instance.custom),
@@ -1024,6 +1095,9 @@ class _HomePageState extends ConsumerState<HomePage> {
     super.didUpdateWidget(oldWidget);
     if (widget.active && !oldWidget.active) {
       _alignLockedZone();
+      // 冷启时站点库/导入库还没就绪会取空；切回首页必须重试，
+      // 不能把一次取空钉死成整段轮播消失。
+      if (_heroCarouselItems.isEmpty) unawaited(_loadHeroCarousel());
       // 顶部分类切换站点变化显示（2026-12-14 用户补令）：实验版
       // 各分区页各持一份站选择，在别的分区页/影视页切了站点，
       // 切回本区时重读站选择，顶部站点分类条与内容网格随新站
@@ -1051,6 +1125,7 @@ class _HomePageState extends ConsumerState<HomePage> {
       _onLocalDataChanged,
     );
     unawaited(HomeContinuePreferences.instance.load());
+    MidnightGate.activated.addListener(_onHeroGateChanged);
     unawaited(_loadHeroCarousel());
     unawaited(
       DramaSitePreferences.load().then((_) async {
@@ -1059,6 +1134,10 @@ class _HomePageState extends ConsumerState<HomePage> {
         // 短剧表里就回落到第一个短剧站并持久化，短剧区不再接着
         // 播影视站的内容。
         await SourceRegistry.instance.load();
+        // B7：短剧站表已过 18 门，开关还没装载完（默认关）
+        // 时算表会把存过的成人短剧站误判不在表、回落并持久
+        // 化覆盖，先等开关装载。
+        await MidnightGate.ensureLoaded();
         if (!mounted) return;
         final sites = SourceRegistry.instance.visibleShortDramaSites(
           types: {ContentType.video, ContentType.mixed},
@@ -1105,6 +1184,21 @@ class _HomePageState extends ConsumerState<HomePage> {
     if (mounted) setState(() {});
   }
 
+  void _onHeroGateChanged() {
+    if (!mounted) return;
+    if (!MidnightGate.activated.value) {
+      // 关 18 立即摘掉导入库兜底条目，再按普通站重取轮播。
+      setState(() {
+        _heroCarouselItems = [
+          for (final item in _heroCarouselItems)
+            if (!item.source.startsWith('imported:')) item,
+        ];
+        _heroImportedWorks = const {};
+      });
+    }
+    unawaited(_loadHeroCarousel());
+  }
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -1128,6 +1222,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     HomeContinuePreferences.instance.dismissedId.removeListener(
       _onLocalDataChanged,
     );
+    MidnightGate.activated.removeListener(_onHeroGateChanged);
     // 外部传入的控制器归壳层所有，这里不能释放。
     if (widget.scrollController == null) _scroll.dispose();
     super.dispose();
@@ -1159,8 +1254,10 @@ class _HomePageState extends ConsumerState<HomePage> {
   /// 下拉与冷启动错误里的「重试」都走手动刷新：手动刷新会跳过续接快照，
   /// 用服务端的第一页整体替换列表（官方 `SaasClientReqType.Refresh`）。
 
-  Future<void> _refresh() =>
-      ref.read(homeProvider.notifier).load(manualRefresh: true);
+  Future<void> _refresh() {
+    unawaited(_loadHeroCarousel());
+    return ref.read(homeProvider.notifier).load(manualRefresh: true);
+  }
 
   /// 追加失败后 footer 的重试：`loadMore` 失败会把 `hasMore` 置 false，必须
   /// 让 notifier 先把游标恢复，否则重试会被「已经没有下一页」挡住。
@@ -1203,8 +1300,7 @@ class _HomePageState extends ConsumerState<HomePage> {
   /// 实验版首页不用顶部头像行（用户 2026-12-14 20:43 令整行删除）；
   /// 各区锁区页的头像切站行保留，正式版零变化。
   bool get _hideHeroRow =>
-      (widget.hmysTestOverride ?? kHmysUi) &&
-      widget.lockedZoneLabel == '推荐';
+      (widget.hmysTestOverride ?? kHmysUi) && widget.lockedZoneLabel == '推荐';
 
   @override
   Widget build(BuildContext context) {
@@ -1317,8 +1413,9 @@ class _HomePageState extends ConsumerState<HomePage> {
                                   selectedIndex: state.tabIndex,
                                   onSelect: _homeTabs.select,
                                   categories: categories,
-                                  extent:
-                                      HomeTabBarDelegate.extentFor(textScale),
+                                  extent: HomeTabBarDelegate.extentFor(
+                                    textScale,
+                                  ),
                                   dark: true,
                                   eink: palette.eink,
                                   oled: palette.oled,
@@ -1418,6 +1515,15 @@ class _HomePageState extends ConsumerState<HomePage> {
                                   // 用户令）：预览层不设成人开关，
                                   // 进区门禁口径不变。
                                   resolvePreview: (item) async {
+                                    if (item.source.startsWith('imported:')) {
+                                      final work = _heroImportedWorks[item.id];
+                                      return work != null &&
+                                              importedWorkPreviewable(
+                                                work.playUrl,
+                                              )
+                                          ? FilmStripSource(work.playUrl)
+                                          : null;
+                                    }
                                     if (!item.source.startsWith('engine:')) {
                                       return null;
                                     }
@@ -1600,6 +1706,7 @@ class _HomePageState extends ConsumerState<HomePage> {
       initialZone: landing?.zone ?? zoneFor(_dramaSiteId),
       focusSiteId: landing?.id,
       enablePluginZone: true,
+      idjTypes: const {'shortdrama'},
       onDeleteSite: deleteSiteGridEntry,
       onImport: _importSitesThenReopenDramaList,
       entriesRefresher: () {
@@ -1609,7 +1716,8 @@ class _HomePageState extends ConsumerState<HomePage> {
             (
               id: site.id,
               name: site.name,
-              zone: SourceRegistry.instance.customById(site.id) != null &&
+              zone:
+                  SourceRegistry.instance.customById(site.id) != null &&
                       siteDisplayZoneOfEntry(
                             SourceRegistry.instance.customById(site.id)!,
                           ) ==
@@ -1680,7 +1788,8 @@ class _HomePageState extends ConsumerState<HomePage> {
   /// 引擎导入站的分类从蜘蛛 class 列表动态取，取到后替换全部。
   Widget _dramaCategoryStrip() {
     final site = dramaSiteById(_dramaSiteId);
-    if (_engineCategoriesSiteId != _dramaSiteId) {
+    if (_engineCategoriesSiteId != _dramaSiteId ||
+        _engineCategories == null) {
       _refreshEngineCategories(_dramaSiteId);
     }
     final categories =
@@ -2717,6 +2826,11 @@ class _HomePageState extends ConsumerState<HomePage> {
   }
 
   void _openItem(MediaItem item) {
+    if (item.source.startsWith('imported:')) {
+      final work = _heroImportedWorks[item.id];
+      if (work != null) unawaited(openHomeImportedWork(context, work));
+      return;
+    }
     // 成人推荐卡（source 带 engine: 前缀）：走站内详情链路，不进番茄详情页
     //（番茄详情拿这个 id 查不到书）；番茄与书旗卡保持原路由。
     if (item.source.startsWith('engine:')) {

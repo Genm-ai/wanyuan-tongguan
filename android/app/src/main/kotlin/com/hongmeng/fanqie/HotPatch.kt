@@ -48,8 +48,9 @@ object HotPatchStore {
     private fun dir(context: Context): File =
         File(context.filesDir, DIR).apply { mkdirs() }
 
-    fun flavorOf(context: Context): String =
-        if (context.packageName.endsWith(".yingshi")) "test" else "auth"
+    // 测试版走鉴权通道(定版):Dart恒选auth条目,原生按包名判test会恒拒
+    // 落盘且反复重下30MB。双版同认auth,基线versionCode仍分版校验。
+    fun flavorOf(context: Context): String = "auth"
 
     fun versionCodeOf(context: Context): Long {
         val info = context.packageManager.getPackageInfo(context.packageName, 0)
@@ -91,7 +92,16 @@ object HotPatchStore {
             if (arr == null) {
                 emptyList()
             } else {
-                (0 until arr.length()).map { arr.optInt(it) }.filter { it > 0 }
+                // 条目"base:patch",只认当前基线:旧基线补丁1崩过不能
+                // 误杀新整包的补丁1。旧格式裸号无基线信息直接丢弃。
+                val base = versionCodeOf(context)
+                (0 until arr.length()).mapNotNull {
+                    val s = arr.optString(it)
+                    val parts = s.split(":")
+                    if (parts.size == 2 && parts[0].toLongOrNull() == base) {
+                        parts[1].toIntOrNull()?.takeIf { n -> n > 0 }
+                    } else null
+                }
             }
         } catch (e: Exception) {
             emptyList()
@@ -99,7 +109,9 @@ object HotPatchStore {
     }
 
     private fun addBlacklist(context: Context, patch: Int) {
+        val base = versionCodeOf(context)
         val next = (blacklist(context) + patch).distinct().sorted()
+            .map { "$base:$it" }
         File(dir(context), BLACKLIST).writeText(
             JSONObject().put("patches", org.json.JSONArray(next)).toString(),
         )
@@ -147,6 +159,23 @@ object HotPatchStore {
                 }
                 File(dir(context), ATTEMPTS).writeText(attempts.toString())
             }
+            // B 精简版：补丁加密存放（active.enc=hmenc1）且开关开时
+            // 原生解密短窗文件交引擎；开关关/解密失败回包内代码，
+            // 绝不把密文路径交引擎（必崩）。默认关时此路不走，
+            // Dart 侧默认落明文补丁，行为与从前一致。
+            if (active.optString("enc", "") == "hmenc1") {
+                val plain = HardeningNative.decryptLibAppToShortWindow(
+                    context,
+                    lib.readBytes(),
+                    "hotpatch-libapp",
+                )
+                if (plain == null) {
+                    Log.w(TAG, "加密补丁$patch 短窗解密不可用（开关关/失败），走包内")
+                    return null
+                }
+                runningPatch = patch
+                return "--aot-shared-library-name=${plain.absolutePath}"
+            }
             runningPatch = patch
             "--aot-shared-library-name=${lib.absolutePath}"
         } catch (e: Exception) {
@@ -176,16 +205,28 @@ object HotPatchStore {
         flavor: String,
         sha256: String,
         tempPath: String,
+        enc: String = "",
     ): Boolean {
         val src = File(tempPath)
         if (!src.isFile || src.length() == 0L) return false
         if (baseVersionCode != versionCodeOf(context)) return false
         if (flavor != flavorOf(context)) return false
-        if (!isArm64Elf(src)) return false
-        val rel = "patch-$patch/libapp.so"
+        // B 精简版加密存放：验容器魔数代替 ELF（明文已由 Dart
+        // 下载后解密验过 plainSha+ELF 再交密文落盘）。
+        val encrypted = enc == "hmenc1"
+        if (encrypted) {
+            val head = ByteArray(64)
+            val read = src.inputStream().use { it.read(head) }
+            if (read < 45 || !HardeningNative.isContainer(head.copyOf(read))) {
+                return false
+            }
+        } else if (!isArm64Elf(src)) {
+            return false
+        }
+        val rel = if (encrypted) "patch-$patch/libapp.so.hmenc" else "patch-$patch/libapp.so"
         val dest = File(dir(context), rel)
         dest.parentFile?.mkdirs()
-        val tmp = File(dest.parentFile, "libapp.so.tmp")
+        val tmp = File(dest.parentFile, dest.name + ".tmp")
         src.inputStream().use { input ->
             tmp.outputStream().use { output -> input.copyTo(output) }
         }
@@ -199,6 +240,7 @@ object HotPatchStore {
             .put("baseVersionCode", baseVersionCode)
             .put("flavor", flavor)
             .put("sha256", sha256)
+            .put("enc", if (encrypted) "hmenc1" else "")
             .put("file", rel)
         val activeTmp = File(dir(context), "$ACTIVE.tmp")
         activeTmp.writeText(active.toString())
@@ -217,6 +259,7 @@ object HotPatchStore {
     }
 
     fun rollback(context: Context) {
+        HardeningNative.clearShortWindow(context)
         val active = readActive(context)
         val rel = active?.optString("file", "").orEmpty()
         if (rel.isNotEmpty()) File(dir(context), rel).delete()
@@ -263,6 +306,9 @@ class HotPatchPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         context = binding.applicationContext
         channel = MethodChannel(binding.binaryMessenger, "fqapp/hot_patch")
         channel.setMethodCallHandler(this)
+        // 排原生后台闹钟：息屏/后台/进程被杀也周期查仓库推送
+        // 信号自动下载补丁（随整包生效）。
+        HotPatchBackground.schedule(binding.applicationContext)
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -296,6 +342,7 @@ class HotPatchPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         flavor = call.argument<String>("flavor").orEmpty(),
                         sha256 = call.argument<String>("sha256").orEmpty(),
                         tempPath = call.argument<String>("path").orEmpty(),
+                        enc = call.argument<String>("enc").orEmpty(),
                     )
                     result.success(ok)
                 }

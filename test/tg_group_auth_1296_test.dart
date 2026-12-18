@@ -316,7 +316,7 @@ void main() {
       probe: () async => {
         'packageName': kAuthOfficialPackage,
         'signature':
-            '125853244920f7ae668c78858530c306cfc1e5e75dde9a69be60033da9ba8125',
+            '0797dd07f86d655bcd26dbf8a40c95425fed12190b20abbe92c05dbed12cb81c' // 2026-12-18 新钥，core_v3,
       },
       android: true,
     );
@@ -511,7 +511,11 @@ void main() {
     // 没点任何按钮就自动跳了，且带本机 device_id 进机器人面板。
     expect(launched, hasLength(1));
     expect(launched.single.host, 't.me');
-    expect(launched.single.queryParameters['start'], 'dev_$device');
+    // 深链带 device_id + 设备密钥 hash16（只带 hash 不带密钥）。
+    final start = launched.single.queryParameters['start'] ?? '';
+    expect(start, startsWith('dev_${device}_'));
+    expect(start.split('_').last, matches(RegExp(r'^[0-9a-f]{16}$')));
+    expect(start.contains(await auth.deviceSecret()), isFalse);
     expect(find.textContaining('个人版'), findsNothing);
     // 鉴权页重建（状态反复/重挂）不重复自动跳 TG。
     await tester.pumpWidget(const SizedBox.shrink());

@@ -13,15 +13,37 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:pointycastle/export.dart' as pc;
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
+import '../security/hardening.dart';
 import 'app_log.dart';
 
 /// 热补丁通道恒鉴权版：测试版转私有后走鉴权版热更新
 /// （用户 2026-12-16 令），公开清单不再有 test 条目。
 const String kHotPatchFlavor = 'auth';
+
+/// 热补丁清单签名公钥（ECDSA P-256 JWK，2026-12-17 核查
+/// C-P1：清单无签名+第三方代理下发，代理/仓库被改即可下发
+/// 任意 libapp.so 远程代码）。私钥只在发布机签名备份目录
+/// （hotpatch-signing-key.pem，不入仓），发布走
+/// scripts/sign_hotpatch_entry.mjs 给清单条目签名。镜像
+/// （gh-proxy 等）保留只作传输——被墙用户靠镜像下补丁，
+/// 完整性靠签名+SHA-256，代理改内容过不了验签。
+const String kHotPatchPublicKeyJwk =
+    '{"kty":"EC","crv":"P-256",'
+    '"x":"LZFY8BuqozDd9bf26xuSSG7TxARLWFULaaVwuNNzdKw",'
+    '"y":"OCCK1CnaHGQeCfUnm_9HexuJceOX2i6IuyXIL0nJKcE"}';
+
+/// 过渡豁免：148 补丁4 是带验签代码的首个补丁，它自己的
+/// 清单条目发布时旧壳不验签；新代码对 148 基线补丁≤4 的
+/// 无签名条目放行（已装补丁号不小于它时本就不选），补丁5
+/// 起及以后基线一律须签名，发布脚本已同步签名。
+const int kHotPatchUnsignedBase = 202612148;
+const int kHotPatchUnsignedMaxPatch = 4;
 
 enum HotUpdatePhase {
   /// 本包不带更新器（非 Android）：静默。
@@ -46,6 +68,11 @@ class HotUpdateState {
     this.currentPatch,
     this.nextPatch,
     this.message = '',
+    this.progressReceived = 0,
+    this.progressTotal = 0,
+    this.notes = '',
+    this.latestPatch,
+    this.lastCheckedAt,
   });
 
   final HotUpdatePhase phase;
@@ -57,17 +84,46 @@ class HotUpdateState {
   final int? nextPatch;
   final String message;
 
+  /// 补丁下载进度（字节）：30MB 补丁慢网要下几分钟，没进度
+  /// 界面恒显「正在检查」会被当成下载不了（2026-12-17 截图）。
+  final int progressReceived;
+  final int progressTotal;
+
+  /// 已下载补丁的更新内容（清单 notes，签名覆盖防篡改）：
+  /// 重启弹窗与软件更新页展示，用户要知道更新了什么
+  /// （2026-12-17 用户令「热更新弹窗要加上更新了什么内容」）。
+  final String notes;
+
+  /// 仓库推送信号/清单里本基线最新补丁号（软件更新页可见）。
+  final int? latestPatch;
+
+  /// 上次自动/手动检查时间（软件更新页可见，证明后台在查）。
+  final DateTime? lastCheckedAt;
+  int? get progressPercent => progressTotal > 0
+      ? (progressReceived * 100 ~/ progressTotal).clamp(0, 100)
+      : null;
+
   HotUpdateState copyWith({
     HotUpdatePhase? phase,
     int? currentPatch,
     int? nextPatch,
     String? message,
+    int? progressReceived,
+    int? progressTotal,
+    String? notes,
+    int? latestPatch,
+    DateTime? lastCheckedAt,
   }) {
     return HotUpdateState(
       phase: phase ?? this.phase,
       currentPatch: currentPatch ?? this.currentPatch,
       nextPatch: nextPatch ?? this.nextPatch,
       message: message ?? this.message,
+      progressReceived: progressReceived ?? this.progressReceived,
+      progressTotal: progressTotal ?? this.progressTotal,
+      notes: notes ?? this.notes,
+      latestPatch: latestPatch ?? this.latestPatch,
+      lastCheckedAt: lastCheckedAt ?? this.lastCheckedAt,
     );
   }
 }
@@ -77,8 +133,20 @@ abstract interface class HotUpdateGateway {
   bool get isAvailable;
   Future<int?> currentPatch();
   Future<bool> hasUpdate();
-  Future<void> download();
+  Future<void> download({void Function(int received, int total)? onProgress});
   Future<int?> nextPatch();
+
+  /// 已下载待重启补丁的更新内容（清单 notes），没有回空串。
+  String get nextPatchNotes;
+
+  /// 仓库最新补丁号（推送信号/清单所见），没查到回 null。
+  int? get latestPatch;
+
+  /// 只查仓库推送信号（hotpatch/latest.json 小文件）：发布脚本
+  /// 上架补丁同批更新该信号，app 短周期轮询它实现等效推送
+  /// （无 FCM 真推送通道，2026-12-18 用户令仓库要推送更新包）。
+  /// 回信号里的最新补丁号，查不到回 null 不抛错。
+  Future<int?> pollPushSignal();
 }
 
 /// 非 Android 时的网关：恒不可用，全链静默。
@@ -92,9 +160,15 @@ class UnavailableHotUpdateGateway implements HotUpdateGateway {
   @override
   Future<bool> hasUpdate() async => false;
   @override
-  Future<void> download() async {}
+  Future<void> download({void Function(int, int)? onProgress}) async {}
   @override
   Future<int?> nextPatch() async => null;
+  @override
+  String get nextPatchNotes => '';
+  @override
+  int? get latestPatch => null;
+  @override
+  Future<int?> pollPushSignal() async => null;
 }
 
 /// 仓库补丁清单里的一条补丁。清单格式（hotpatch/manifest.json）：
@@ -112,6 +186,10 @@ class HotPatchEntry {
     required this.size,
     this.baseVersion = '',
     this.notes = '',
+    this.sig = '',
+    this.enc = '',
+    this.plainSha256 = '',
+    this.plainSize = 0,
   });
 
   /// 恒 auth：测试版已转私有（用户 2026-12-16 令），走鉴权版
@@ -133,6 +211,19 @@ class HotPatchEntry {
   final int size;
   final String baseVersion;
   final String notes;
+
+  /// 清单条目签名（ECDSA P-256 raw r||s 的 base64url），
+  /// 覆盖 flavor/基线/补丁号/flutter/sha256/size/全部 URL。
+  final String sig;
+
+  /// 补丁本体加密（2026-12-18 A 档）：'hmenc1'=下载文件是
+  /// HMENC1 容器，sha256/size 指密文，plainSha256/plainSize
+  /// 指解密后 libapp.so；空=旧明文补丁（双读过渡照常下）。
+  /// 公开仓 Release 不再明文送样，签名覆盖本组字段防降级。
+  final String enc;
+  final String plainSha256;
+  final int plainSize;
+  bool get encrypted => enc == 'hmenc1';
 
   static HotPatchEntry? fromJson(Object? raw) {
     if (raw is! Map) return null;
@@ -169,8 +260,125 @@ class HotPatchEntry {
           ? raw['baseVersion'] as String
           : '',
       notes: raw['notes'] is String ? raw['notes'] as String : '',
+      sig: raw['sig'] is String ? raw['sig'] as String : '',
+      enc: raw['enc'] is String ? raw['enc'] as String : '',
+      plainSha256: raw['plainSha256'] is String
+          ? (raw['plainSha256'] as String).toLowerCase()
+          : '',
+      plainSize: raw['plainSize'] is num
+          ? (raw['plainSize'] as num).toInt()
+          : 0,
     );
   }
+}
+
+/// 清单条目签名原文（与 scripts/sign_hotpatch_entry.mjs
+/// 一字不差）：字段逐行，URL 顺序即清单顺序。
+String hotPatchEntryCanonical(HotPatchEntry e) => <String>[
+  'hotpatch-v1',
+  e.flavor,
+  '${e.baseVersionCode}',
+  '${e.patch}',
+  e.flutterVersion,
+  e.sha256,
+  '${e.size}',
+  ...e.urls,
+  // 更新内容进弹窗展示，签名一并覆盖，代理改不了文案。
+  e.notes,
+].join('\n');
+
+/// 加密补丁签名原文（hotpatch-v2）：在 v1 基础上带 enc/
+/// plainSha256/plainSize，代理把加密条目降级成明文/换明文
+/// 哈希都过不了验签。发布脚本 sign_hotpatch_entry.mjs 同口径：
+/// 条目带 enc 时签 v2，不带签 v1（旧明文补丁过渡）。
+String hotPatchEntryCanonicalV2(HotPatchEntry e) => <String>[
+  'hotpatch-v2',
+  e.flavor,
+  '${e.baseVersionCode}',
+  '${e.patch}',
+  e.flutterVersion,
+  e.sha256,
+  '${e.size}',
+  ...e.urls,
+  e.notes,
+  e.enc,
+  e.plainSha256,
+  '${e.plainSize}',
+].join('\n');
+
+/// 旧签名原文（不含 notes）：148 补丁5 必须用旧原文签名，
+/// 否则已装补丁4 的旧验签代码不认新原文、永远吃不到补丁5；
+/// 补丁5 起代码双认，补丁6 起发布改新原文签名。
+String hotPatchEntryCanonicalLegacy(HotPatchEntry e) => <String>[
+  'hotpatch-v1',
+  e.flavor,
+  '${e.baseVersionCode}',
+  '${e.patch}',
+  e.flutterVersion,
+  e.sha256,
+  '${e.size}',
+  ...e.urls,
+].join('\n');
+
+/// 验清单条目签名。无签名仅过渡豁免内放行（见
+/// [kHotPatchUnsignedBase]），其余无签名/坏签名一律拒。
+bool verifyHotPatchEntry(
+  HotPatchEntry e, {
+  String publicKeyJwk = kHotPatchPublicKeyJwk,
+}) {
+  if (e.sig.isEmpty) {
+    return e.baseVersionCode == kHotPatchUnsignedBase &&
+        e.patch <= kHotPatchUnsignedMaxPatch;
+  }
+  try {
+    final jwk = jsonDecode(publicKeyJwk) as Map<String, dynamic>;
+    List<int> b64(String v) =>
+        base64Url.decode(v.padRight(v.length + (4 - v.length % 4) % 4, '='));
+    String hex(List<int> bytes) =>
+        bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    final params = pc.ECDomainParameters('prime256v1');
+    final q = params.curve.createPoint(
+      BigInt.parse(hex(b64(jwk['x'] as String)), radix: 16),
+      BigInt.parse(hex(b64(jwk['y'] as String)), radix: 16),
+    );
+    final sig = b64(e.sig);
+    if (sig.length != 64) return false;
+    final verifier = pc.ECDSASigner(pc.SHA256Digest())
+      ..init(false, pc.PublicKeyParameter(pc.ECPublicKey(q, params)));
+    final signature = pc.ECSignature(
+      BigInt.parse(hex(sig.sublist(0, 32)), radix: 16),
+      BigInt.parse(hex(sig.sublist(32)), radix: 16),
+    );
+    bool check(String canonical) => verifier.verifySignature(
+      Uint8List.fromList(utf8.encode(canonical)),
+      signature,
+    );
+    // 加密条目只认 v2 原文（防降级）；明文条目认 v1/legacy。
+    if (e.encrypted) return check(hotPatchEntryCanonicalV2(e));
+    return check(hotPatchEntryCanonical(e)) ||
+        check(hotPatchEntryCanonicalLegacy(e));
+  } catch (_) {
+    return false;
+  }
+}
+
+/// 补丁 URL 白名单：https + 已知仓库/镜像主机 + 路径带本仓
+/// 名。镜像保留（被墙靠它），但清单被改指向任意主机时即使
+/// 有旧签名重放也下不了；签名本身覆盖 URL，双保险。
+bool hotPatchUrlAllowed(String url) {
+  final uri = Uri.tryParse(url);
+  if (uri == null || uri.scheme != 'https') return false;
+  const hosts = <String>{
+    'github.com',
+    'raw.githubusercontent.com',
+    'cdn.jsdelivr.net',
+    'gh-proxy.com',
+    'gh-proxy.org',
+    'gh-proxy.playdreamer.cn',
+  };
+  if (!hosts.contains(uri.host)) return false;
+  return url.contains('hoyittvggfh45/fanren-apk-plugins') ||
+      url.contains('hoyittvggfh45/wanyuan-tongguan');
 }
 
 /// 从清单里挑本机能用的最新补丁：flavor/基线/Flutter 版本全对
@@ -194,6 +402,13 @@ HotPatchEntry? selectHotPatch(
     if (entry.urls.isEmpty || entry.sha256.length != 64 || entry.size <= 0) {
       continue;
     }
+    if (entry.encrypted &&
+        (entry.plainSha256.length != 64 || entry.plainSize <= 0)) {
+      continue;
+    }
+    if (entry.enc.isNotEmpty && !entry.encrypted) continue;
+    if (!entry.urls.every(hotPatchUrlAllowed)) continue;
+    if (!verifyHotPatchEntry(entry)) continue;
     if (best == null || entry.patch > best.patch) best = entry;
   }
   return best;
@@ -214,6 +429,35 @@ bool isArm64ElfHead(List<int> head) {
   return machine == 183;
 }
 
+/// 补丁下载候选序：镜像优先、GitHub 直链垫底。国内直连
+/// github.com Release 常慢/被墙，旧口径直链先试 30 秒超时+
+/// 慢速流不设防，30MB 补丁看着像永远下不完；清单只给一个
+/// 镜像时按直链形状自动补其余加速前缀。SHA-256 验包兜底，
+/// 镜像给错文件过不了校验自动换下一路。
+List<String> hotPatchDownloadUrls(HotPatchEntry entry) {
+  final out = <String>[];
+  void add(String u) {
+    if (u.isNotEmpty && !out.contains(u)) out.add(u);
+  }
+
+  // 清单 mirrors 已在 urls[1:]，先试镜像再试主 url。
+  for (final u in entry.urls.skip(1)) {
+    add(u);
+  }
+  for (final u in entry.urls) {
+    final bare = u.replaceFirst(RegExp(r'^https://gh-proxy[^/]*/'), '');
+    if (bare.startsWith('https://github.com/')) {
+      add('https://gh-proxy.playdreamer.cn/$bare');
+      add('https://gh-proxy.com/$bare');
+      add('https://gh-proxy.org/$bare');
+    }
+  }
+  for (final u in entry.urls) {
+    add(u);
+  }
+  return out;
+}
+
 /// 仓库补丁网关：清单放公开仓 fanren-apk-plugins 的
 /// hotpatch/manifest.json，直连→jsDelivr→加速前缀依次兜底
 /// （与核心市场/插件市场同口径）；补丁文件走同仓 Release 资产。
@@ -227,18 +471,71 @@ class RepoHotUpdateGateway implements HotUpdateGateway {
   /// FLUTTER_VERSION。
   static const flutterVersion = '3.50.0';
 
-  static const manifestUrls = <String>[
-    'https://raw.githubusercontent.com/hoyittvggfh45/fanren-apk-plugins/main/hotpatch/manifest.json',
-    'https://cdn.jsdelivr.net/gh/hoyittvggfh45/fanren-apk-plugins@main/hotpatch/manifest.json',
-    'https://gh-proxy.com/https://raw.githubusercontent.com/hoyittvggfh45/fanren-apk-plugins/main/hotpatch/manifest.json',
-    'https://gh-proxy.playdreamer.cn/https://raw.githubusercontent.com/hoyittvggfh45/fanren-apk-plugins/main/hotpatch/manifest.json',
+  // 字符串加密（2026-12-18 A 档）：清单/信号地址运行时解码，
+  // 值与旧常量逐字相同。
+  static final manifestUrls = <String>[
+    hmObfString('LymfwBp3KEGe/I6K5XNe9xXF0Zg5Vj6mZlphz8/P4YUVK+BxZLi5ncQDePGR8mkxhf/hhOB6pUeNSliCi8m8bgn1+tk2IIQ3h8KntFR2yn9a3s/8hKQd5jrVpNzzXQ==', 'hm-str-hotManifest1-v1'),
+    hmObfString('z9ZPgzwkqQZmjA8fieQEeKwT8f7xJYYQhcnn2TDGwz2d4My8hRnByefQ4W/KHRZz/eIEanqz23bX1czdbGG64uQESvENc2zRBzh08StsyBM4yPx5MeHa7w==', 'hm-str-hotManifest2-v1'),
+    hmObfString('UFQo5Q1o2Qg+qNz8X+IEQv4eEyhGVa13Gb34hYIORmcjCApYoh68l1zWC32UVZ+bltex+vNkwRDstcCMJwozTlx7Sw+WSfZFW8Dd/80oYV+kgHMvxJJ1X067a7O+uvsZN3mZ8poCtVtYDWEpSfOtfGhBIg==', 'hm-str-hotManifest3-v1'),
+    hmObfString('pslUfUiH4YOLXFguBPdQupaw7XWeuTjeKp5/GOeySkJ1frrbfyfxdhA4H5znmNE7WRwTk5keoBGBM2CC5ZbFvoPw3ExnOaKoujI5Y5irZ4ZzCs6AQ+A6JqphvKMyg6WEExQKCbxouOPLzud/+WKRzIaBRzO1BSRrwCFGcuMr', 'hm-str-hotManifest4-v1'),
+  ];
+
+  /// 推送信号小文件：发布脚本每次上架补丁必须同批更新
+  /// （manifest+latest.json 同一提交），app 每分钟轮询，
+  /// 见新补丁号立即触发完整清单检查+后台下载。无 FCM 时
+  /// 这是最短周期等效推送，不冒充真推送。
+  static final signalUrls = <String>[
+    hmObfString('WOmL5mSX5KYEcB7zwnO4U/xqdsB+7yfYiK/0RZ4Ta4gySR4mE1hin9+fz804Z35+7U55+2QsBwPJ4/D587in+5TDxIHhEBj3AkQNKaUtJ2Rg8EzKOQ6At2inR48=', 'hm-str-hotSignal1-v1'),
+    hmObfString('dbMBWXBjK0J1CYT1/0lu3AyRg8XT5ppf5oA4LL751OJdx90pG8buZPWA1AqcbtXXWXS2d6OVjGhDDWZwdRcRsqv9Tlv+02bl/ud1yMYCkqMLY72eVoI=', 'hm-str-hotSignal2-v1'),
+    hmObfString('nZIn9VkoYxa7ARS1HOt3BVRy1S8dQA5caPAwrq5fkUXdSfNNTr6+/LXahoa+zoNOLsUYynDKMt8DEd+bZORQYQrlIFe9deFJDokd4bD7nO+Ie8NxFscSQMzvC8wtvZ1OnxzcLwXfeoil+bqPk3AIbUI=', 'hm-str-hotSignal3-v1'),
+    hmObfString('XmeoxAVFJoKL83gaYnV2LE+DhfAsaxWHfY+jQgF+3Dw/7UcIrzp2TEzix3UnWjQ5uVABHRCkk58B8avl084h2EMPt6uBeoX0qu9SGhv07kzuw5JiuS058ihOwJ+roJ5ebkD7WDUsGDSMPMOs1MdLfQRDZia4Cc1t29uizQ==', 'hm-str-hotSignal4-v1'),
   ];
 
   final http.Client _client;
   final MethodChannel _channel;
+  int? _latestPatch;
+
+  @override
+  int? get latestPatch => _latestPatch;
+
+  @override
+  Future<int?> pollPushSignal() async {
+    // 四路并行取最大补丁号：jsDelivr 缓存旧信号时 raw/镜像
+    // 的新信号胜出，不被旧缓存挡住推送。
+    int? best;
+    await Future.wait(
+      signalUrls.map((url) async {
+        try {
+          final r = await _client
+              .get(Uri.parse(url), headers: const {'Cache-Control': 'no-cache'})
+              .timeout(const Duration(seconds: 15));
+          if (r.statusCode != 200) return;
+          final decoded = jsonDecode(utf8.decode(r.bodyBytes));
+          if (decoded is! Map) return;
+          final status = await _readStatus();
+          if (_intOf(decoded['baseVersionCode']) !=
+              _intOf(status['baseVersionCode'])) {
+            return;
+          }
+          final patch = _intOf(decoded['patch']);
+          if (patch > 0 && (best == null || patch > best!)) best = patch;
+        } catch (_) {
+          // 单路失败不挡其余路；全失败回 null，下分钟再轮询。
+        }
+      }),
+    );
+    if (best != null && (_latestPatch == null || best! > _latestPatch!)) {
+      _latestPatch = best;
+    }
+    return best;
+  }
 
   Map<String, Object?>? _status;
   HotPatchEntry? _pending;
+  String _nextNotes = '';
+
+  @override
+  String get nextPatchNotes => _nextNotes;
 
   @override
   bool get isAvailable => Platform.isAndroid;
@@ -276,6 +573,13 @@ class RepoHotUpdateGateway implements HotUpdateGateway {
         ...(status['blacklist'] as List).whereType<num>().map((e) => e.toInt()),
     };
     final entries = await _fetchManifest();
+    for (final e in entries) {
+      if (e.flavor == _flavor &&
+          e.baseVersionCode == _intOf(status['baseVersionCode']) &&
+          (_latestPatch == null || e.patch > _latestPatch!)) {
+        _latestPatch = e.patch;
+      }
+    }
     _pending = selectHotPatch(
       entries,
       flavor: _flavor,
@@ -284,58 +588,131 @@ class RepoHotUpdateGateway implements HotUpdateGateway {
       installedPatch: installed,
       blacklist: blacklist,
     );
-    if (_pending != null) return true;
-    // 已下载待重启的补丁比在跑的新：也算有更新，download 空转，
-    // 服务层据 nextPatch 进待重启弹确认，不误报已是最新。
-    return next > running;
+    if (_pending != null) {
+      _nextNotes = _pending!.notes;
+      return true;
+    }
+    // 已下载待重启的补丁比在跑的新（上个进程下的）：也算有
+    // 更新，download 空转，服务层据 nextPatch 进待重启弹确认，
+    // 不误报已是最新；更新内容从清单里同号条目补回弹窗。
+    if (next > running) {
+      for (final e in entries) {
+        if (e.flavor == _flavor &&
+            e.baseVersionCode == _intOf(status['baseVersionCode']) &&
+            e.patch == next) {
+          _nextNotes = e.notes;
+          break;
+        }
+      }
+      return true;
+    }
+    return false;
   }
 
   Future<List<HotPatchEntry>> _fetchManifest() async {
+    // 四路并行竞速，不再串行各等 20 秒（raw 被墙时光清单就
+    // 要等一分多钟，界面恒显正在检查）。首个成功后多等 3 秒
+    // 收其余路，取补丁号最新的一份，防 jsDelivr 缓存旧清单
+    // 先到把新补丁判成没有。单路 30 秒（2026-12-18 复查：
+    // jsDelivr/playdreamer 实测 17 秒才回，旧 12 秒上限把
+    // 慢路全掐死、只剩 raw 一路，raw 不通就吃不到补丁）。
+    final results = <List<HotPatchEntry>>[];
+    var failures = 0;
+    var notFounds = 0;
     Object? lastError;
-    var allNotFound = true;
-    for (final url in manifestUrls) {
-      try {
-        final response = await _client
-            .get(Uri.parse(url), headers: const {'Cache-Control': 'no-cache'})
-            .timeout(const Duration(seconds: 20));
-        if (response.statusCode == 404) {
-          // 单个镜像 404 先换下一个；全源 404 才是清单还没上架。
-          continue;
+    final done = Completer<void>();
+    Timer? grace;
+    void maybeDone() {
+      if (done.isCompleted) return;
+      if (results.isNotEmpty) {
+        grace ??= Timer(const Duration(seconds: 5), () {
+          if (!done.isCompleted) done.complete();
+        });
+        if (results.length + failures + notFounds >= manifestUrls.length) {
+          grace?.cancel();
+          done.complete();
         }
-        allNotFound = false;
-        if (response.statusCode != 200) {
-          throw HttpException('清单 HTTP ${response.statusCode}');
-        }
-        final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-        final patches = decoded is Map ? decoded['patches'] : null;
-        if (patches is! List) return const <HotPatchEntry>[];
-        return patches
-            .map(HotPatchEntry.fromJson)
-            .whereType<HotPatchEntry>()
-            .toList();
-      } catch (error) {
-        allNotFound = false;
-        lastError = error;
+      } else if (failures + notFounds >= manifestUrls.length) {
+        done.complete();
       }
     }
-    // 清单还没上架（仓库里暂无 hotpatch/）：不是故障，当没有
-    // 补丁静默等发布，不刷失败态。
-    if (allNotFound) return const <HotPatchEntry>[];
-    throw lastError ?? StateError('补丁清单拉不到');
+
+    for (final url in manifestUrls) {
+      unawaited(() async {
+        try {
+          final response = await _client
+              .get(Uri.parse(url), headers: const {'Cache-Control': 'no-cache'})
+              .timeout(const Duration(seconds: 30));
+          if (response.statusCode == 404) {
+            notFounds++;
+          } else if (response.statusCode != 200) {
+            failures++;
+            lastError = HttpException('清单 HTTP ${response.statusCode}');
+          } else {
+            final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+            final patches = decoded is Map ? decoded['patches'] : null;
+            results.add(
+              patches is List
+                  ? patches
+                        .map(HotPatchEntry.fromJson)
+                        .whereType<HotPatchEntry>()
+                        .toList()
+                  : const <HotPatchEntry>[],
+            );
+          }
+        } catch (error) {
+          failures++;
+          lastError = error;
+        }
+        maybeDone();
+      }());
+    }
+    await done.future.timeout(const Duration(seconds: 35), onTimeout: () {});
+    grace?.cancel();
+    if (results.isEmpty) {
+      if (notFounds >= manifestUrls.length) {
+        return const <HotPatchEntry>[];
+      }
+      throw lastError ?? StateError('补丁清单拉不到');
+    }
+    results.sort((a, b) {
+      int score(List<HotPatchEntry> l) => l.fold(
+        0,
+        (m, e) => e.baseVersionCode * 1000 + e.patch > m
+            ? e.baseVersionCode * 1000 + e.patch
+            : m,
+      );
+      return score(b).compareTo(score(a));
+    });
+    return results.first;
   }
 
   @override
-  Future<void> download() async {
+  Future<void> download({void Function(int, int)? onProgress}) async {
     final entry = _pending;
     if (entry == null) return;
+    // 已下载/已应用同号或更新补丁绝不重复下载（2026-12-18
+    // 用户报切换界面又重新下载）：落盘记录在原生 active.json
+    // （补丁号+SHA），切换界面/回前台/重启都先比对它。
+    final status = await _readStatus(refresh: true);
+    final installed =
+        _intOf(status['runningPatch']) > _intOf(status['nextPatch'])
+        ? _intOf(status['runningPatch'])
+        : _intOf(status['nextPatch']);
+    if (entry.patch <= installed) {
+      _pending = null;
+      return;
+    }
+    // 完整性自检点（热补丁应用前）：只记录降级，不挡补丁。
+    await HardeningService.instance.check('hotpatch');
     final dir = await Directory.systemTemp.createTemp('hotpatch_');
     final file = File('${dir.path}/libapp.so');
     try {
       Object? lastError;
       var downloaded = false;
-      for (final url in entry.urls) {
+      for (final url in hotPatchDownloadUrls(entry)) {
         try {
-          await _downloadTo(url, file);
+          await _downloadTo(url, file, entry.size, onProgress: onProgress);
           await _verify(file, entry);
           downloaded = true;
           break;
@@ -347,12 +724,26 @@ class RepoHotUpdateGateway implements HotUpdateGateway {
       if (!downloaded) {
         throw lastError ?? StateError('补丁下载失败');
       }
+      // 加密补丁：验签（选条目时）+密文 SHA 后解密，再验明文
+      // SHA/大小/ELF。B 档开关开时密文原样落盘加密存放，
+      // 原生启动短窗解密；默认关落明文，行为与从前一致。
+      var installFile = file;
+      var installEnc = '';
+      if (entry.encrypted) {
+        final plain = await _decryptPatch(file, entry);
+        if (kLibAppEncryptedStorageEnabled) {
+          installEnc = 'hmenc1';
+        } else {
+          installFile = plain;
+        }
+      }
       final ok = await _channel.invokeMethod<bool>('install', <String, Object?>{
         'patch': entry.patch,
         'baseVersionCode': entry.baseVersionCode,
         'flavor': entry.flavor,
-        'sha256': entry.sha256,
-        'path': file.path,
+        'sha256': entry.encrypted ? entry.plainSha256 : entry.sha256,
+        'path': installFile.path,
+        'enc': installEnc,
       });
       if (ok != true) throw StateError('补丁落盘被原生拒绝');
       _pending = null;
@@ -362,17 +753,41 @@ class RepoHotUpdateGateway implements HotUpdateGateway {
     }
   }
 
-  Future<void> _downloadTo(String url, File file) async {
+  Future<void> _downloadTo(
+    String url,
+    File file,
+    int expectedSize, {
+    void Function(int, int)? onProgress,
+  }) async {
     final request = http.Request('GET', Uri.parse(url));
     final response = await _client
         .send(request)
-        .timeout(const Duration(seconds: 30));
+        .timeout(const Duration(seconds: 20));
     if (response.statusCode != 200) {
       throw HttpException('补丁 HTTP ${response.statusCode}');
     }
     final sink = file.openWrite();
+    var received = 0;
+    final watch = Stopwatch()..start();
     try {
-      await response.stream.timeout(const Duration(seconds: 60)).pipe(sink);
+      await for (final chunk in response.stream.timeout(
+        const Duration(seconds: 25),
+      )) {
+        received += chunk.length;
+        onProgress?.call(received, expectedSize);
+        // 慢源看门狗：25 秒还下不到 1MB 的源换镜像，不陪它
+        // 磨几十分钟；总时长超 8 分钟同样断开换路。
+        if ((watch.elapsed > const Duration(seconds: 25) &&
+                received < 1024 * 1024) ||
+            watch.elapsed > const Duration(minutes: 8)) {
+          throw StateError('补丁源太慢已换镜像（$received/$expectedSize）');
+        }
+        // 边下边计数:坏清单/坏镜像无限供流不能填满手机存储。
+        if (received > expectedSize) {
+          throw StateError('补丁下载超清单大小 $received > $expectedSize');
+        }
+        sink.add(chunk);
+      }
     } finally {
       await sink.close();
     }
@@ -383,13 +798,52 @@ class RepoHotUpdateGateway implements HotUpdateGateway {
     if (length != entry.size) {
       throw StateError('补丁大小不对 $length != ${entry.size}');
     }
-    final head = await file.openRead(0, 20).first;
-    if (!isArm64ElfHead(head)) throw StateError('补丁不是 arm64 libapp.so');
+    if (!entry.encrypted) {
+      final head = await file.openRead(0, 20).first;
+      if (!isArm64ElfHead(head)) throw StateError('补丁不是 arm64 libapp.so');
+    } else {
+      final head = await file.openRead(0, 64).first;
+      if (!HmEnc.isContainer(head)) {
+        throw StateError('加密补丁不是 HMENC1 容器');
+      }
+    }
     final digest = await sha256.bind(file.openRead()).first;
     if (digest.toString() != entry.sha256) {
       throw StateError('补丁 SHA-256 校验不过');
     }
   }
+
+  /// 解密加密补丁并验明文（大小/SHA/ELF），回明文临时文件。
+  Future<File> _decryptPatch(File cipherFile, HotPatchEntry entry) async {
+    final bytes = await cipherFile.readAsBytes();
+    final plain = HmEnc.decrypt(bytes, purpose: 'hotpatch-libapp');
+    if (plain == null) throw StateError('补丁解密失败');
+    if (plain.length != entry.plainSize) {
+      throw StateError('补丁明文大小不对 ${plain.length} != ${entry.plainSize}');
+    }
+    if (!isArm64ElfHead(plain)) throw StateError('补丁明文不是 arm64 libapp.so');
+    if (sha256.convert(plain).toString() != entry.plainSha256) {
+      throw StateError('补丁明文 SHA-256 校验不过');
+    }
+    final plainFile = File('${cipherFile.parent.path}/libapp.plain.so');
+    await plainFile.writeAsBytes(plain, flush: true);
+    return plainFile;
+  }
+}
+
+/// 重启弹窗正文：补丁号 + 更新内容（清单 notes）+ 生效说明。
+/// notes 是发布时写的一行多项文案，按「、」拆成条目逐行列，
+/// 用户一眼看清这次更新了什么（2026-12-17 用户令）。
+String hotPatchPromptText(int? patch, String notes) {
+  final head = patch == null ? '新补丁已自动下载完成。' : '补丁$patch 已自动下载完成。';
+  const tail = '点「立即重启」就立刻生效，不用重装；选下次打开时生效也可以。';
+  final items = notes
+      .split(RegExp(r'[、；;\n]'))
+      .map((e) => e.trim())
+      .where((e) => e.isNotEmpty)
+      .toList();
+  if (items.isEmpty) return '$head\n\n$tail';
+  return '$head\n\n更新内容：\n${items.map((e) => '· $e').join('\n')}\n\n$tail';
 }
 
 class HotUpdateService {
@@ -408,7 +862,15 @@ class HotUpdateService {
   /// 再查——旧口径 6 小时节流，补丁上架后软件开着或切回前台
   /// 都查不到、更弹不了重启提示，用户只能冷启动碰运气。清单
   /// 只是小 JSON，10 分钟一查不费流量。手动检查不受节流。
-  static const autoCheckInterval = Duration(minutes: 10);
+  static const autoCheckInterval = Duration(minutes: 3);
+
+  /// 仓库推送信号轮询周期：latest.json 小文件每分钟查，
+  /// 发布上架后最多约 1 分钟 app 就收到信号自动后台下载
+  /// （无 FCM 真推送的等效推送，2026-12-18 用户令）。
+  static const pushSignalInterval = Duration(minutes: 1);
+
+  /// 回前台/切后台触发检查的最小间隔，防频繁切应用刷清单。
+  static const lifecycleCheckInterval = Duration(minutes: 1);
 
   static const _restartChannel = MethodChannel('fqapp/core_restart');
   static const _patchChannel = MethodChannel('fqapp/hot_patch');
@@ -421,6 +883,8 @@ class HotUpdateService {
 
   Future<void>? _inFlight;
   DateTime? _lastAutoCheck;
+  Timer? _retryTimer;
+  int _failStreak = 0;
 
   /// 已弹过重启提示的补丁号：同一补丁本进程只弹一次（用户选
   /// 「下次打开时生效」不再骚扰），新补丁照常弹；旧口径全局
@@ -455,14 +919,32 @@ class HotUpdateService {
   }
 
   /// 启动/回前台自动检查：不可用或未到节流点直接返回。
-  Future<void> checkAutomatically() {
+  Future<void> checkAutomatically({bool force = false}) {
     if (!_gateway.isAvailable) return Future.value();
     final last = _lastAutoCheck;
-    if (last != null && _now().difference(last) < autoCheckInterval) {
+    final minGap = force ? lifecycleCheckInterval : autoCheckInterval;
+    if (last != null && _now().difference(last) < minGap) {
       return Future.value();
     }
     _lastAutoCheck = _now();
-    return _checkAndDownload();
+    return _checkAndDownload(bypassReadySkip: force);
+  }
+
+  /// 轮询仓库推送信号：信号补丁号比在跑/已下载的新，立即
+  /// 触发完整检查+后台下载（不等 3 分钟定时、不等回前台）。
+  Future<void> pollPushSignal() async {
+    if (!_gateway.isAvailable || _inFlight != null) return;
+    final signal = await _gateway.pollPushSignal();
+    if (signal == null) return;
+    final known = state.value.nextPatch ?? state.value.currentPatch ?? 0;
+    state.value = state.value.copyWith(
+      latestPatch: signal,
+      lastCheckedAt: _now(),
+    );
+    if (signal > known) {
+      _lastAutoCheck = null;
+      await checkAutomatically(force: true);
+    }
   }
 
   /// 手动检查（设置/关于页「检查热更新」/进软件更新页自动查）：
@@ -476,37 +958,87 @@ class HotUpdateService {
       );
       return state.value;
     }
-    await _checkAndDownload();
+    await _checkAndDownload(bypassReadySkip: true);
     return state.value;
   }
 
-  Future<void> _checkAndDownload() {
-    // 单飞：启动与回前台撞上只跑一轮。
-    return _inFlight ??= _run().whenComplete(() => _inFlight = null);
+  Future<void> _checkAndDownload({bool bypassReadySkip = false}) {
+    // 单飞：启动与回前台撞上只跑一轮，同补丁防并发重复拉。
+    return _inFlight ??=
+        _run(bypassReadySkip: bypassReadySkip).whenComplete(
+          () => _inFlight = null,
+        );
   }
 
-  Future<void> _run() async {
+  Future<void> _run({bool bypassReadySkip = false}) async {
+    // 已下载就绪且仓库没有更新的：切换界面/回前台/定时查
+    // 直接保持待重启状态，绝不重新进入下载（同补丁防重下）。
+    final cur = state.value;
+    if (!bypassReadySkip &&
+        cur.phase == HotUpdatePhase.restartRequired &&
+        cur.nextPatch != null &&
+        (cur.latestPatch == null || cur.nextPatch! >= cur.latestPatch!)) {
+      return;
+    }
     try {
       final current = await _gateway.currentPatch();
       state.value = state.value.copyWith(
         phase: HotUpdatePhase.checking,
         currentPatch: current,
         message: '',
+        lastCheckedAt: _now(),
       );
       if (!await _gateway.hasUpdate()) {
+        _failStreak = 0;
         state.value = state.value.copyWith(
           phase: HotUpdatePhase.upToDate,
           currentPatch: current,
+          latestPatch: _gateway.latestPatch ?? current,
+          lastCheckedAt: _now(),
           message: '已是最新',
         );
         return;
       }
-      await _gateway.download();
+      // 重启后已下载补丁在原生落盘记录里：清单比对已是最新
+      // 就绪就只进待重启，不再拉一遍 30MB。
+      final already = await _gateway.nextPatch();
+      final latest = _gateway.latestPatch;
+      if (already != null && latest != null && already >= latest) {
+        _failStreak = 0;
+        state.value = state.value.copyWith(
+          phase: HotUpdatePhase.restartRequired,
+          currentPatch: current,
+          nextPatch: already,
+          latestPatch: latest,
+          lastCheckedAt: _now(),
+          notes: _gateway.nextPatchNotes,
+          message: '热更新已下载，重启软件即生效，不用重装',
+        );
+        return;
+      }
+      var lastPercent = -1;
+      await _gateway.download(
+        onProgress: (received, total) {
+          final percent = total > 0 ? received * 100 ~/ total : 0;
+          if (percent == lastPercent) return;
+          lastPercent = percent;
+          state.value = state.value.copyWith(
+            phase: HotUpdatePhase.checking,
+            progressReceived: received,
+            progressTotal: total,
+            message: '正在下载补丁 $percent%',
+          );
+        },
+      );
       final next = await _gateway.nextPatch();
+      _failStreak = 0;
       state.value = state.value.copyWith(
         phase: HotUpdatePhase.restartRequired,
         currentPatch: current,
         nextPatch: next,
+        latestPatch: _gateway.latestPatch ?? next,
+        lastCheckedAt: _now(),
+        notes: _gateway.nextPatchNotes,
         message: '热更新已下载，重启软件即生效，不用重装',
       );
       AppLog.i('hot_update', '补丁已下载 current=$current next=$next');
@@ -514,11 +1046,26 @@ class HotUpdateService {
       // 检查/下载失败不打扰：连不上仓库只是没补丁。失败不吃满
       // 10 分钟节流，2 分钟后回前台/定时轮就能再试，不等冷启动。
       _lastAutoCheck = _now().subtract(
-        autoCheckInterval - const Duration(minutes: 2),
+        autoCheckInterval - const Duration(minutes: 1),
       );
+      // 失败自动重试换路（清单/下载本身已四路竞速）：1/2/5
+      // 分钟退避自排定时，不等回前台、不等用户点检查更新。
+      _failStreak++;
+      _retryTimer?.cancel();
+      final backoff = _failStreak <= 1
+          ? const Duration(minutes: 1)
+          : _failStreak == 2
+          ? const Duration(minutes: 2)
+          : const Duration(minutes: 5);
+      _retryTimer = Timer(backoff, () {
+        _lastAutoCheck = null;
+        unawaited(checkAutomatically(force: true));
+      });
       state.value = state.value.copyWith(
         phase: HotUpdatePhase.failed,
-        message: '热更新检查失败，稍后自动再试',
+        latestPatch: _gateway.latestPatch,
+        lastCheckedAt: _now(),
+        message: '热更新检查失败，${backoff.inMinutes}分钟后自动重试',
       );
       AppLog.w('hot_update', '检查/下载失败', error: error);
     }
@@ -542,12 +1089,8 @@ class HotUpdateService {
         barrierDismissible: false,
         builder: (dialogContext) => AlertDialog(
           title: const Text('热更新已自动下载'),
-          content: Text(
-            patch == null
-                ? '新补丁已自动下载完成。\n\n点「立即重启」就立刻生效，不用重装；'
-                      '选下次打开时生效也可以。'
-                : '补丁$patch 已自动下载完成。\n\n点「立即重启」就立刻生效，不用重装；'
-                      '选下次打开时生效也可以。',
+          content: SingleChildScrollView(
+            child: Text(hotPatchPromptText(patch, state.value.notes)),
           ),
           actions: [
             TextButton(
@@ -594,6 +1137,7 @@ class HotUpdatePresenter with WidgetsBindingObserver {
   GlobalKey<NavigatorState>? _navigatorKey;
   bool _listening = false;
   Timer? _timer;
+  Timer? _signalTimer;
   Timer? _promptRetry;
   int _promptAttempts = 0;
 
@@ -612,6 +1156,12 @@ class HotUpdatePresenter with WidgetsBindingObserver {
       HotUpdateService.autoCheckInterval,
       (_) => unawaited(HotUpdateService.instance.checkAutomatically()),
     );
+    // 仓库推送信号每分钟轮询：补丁一上架仓库，app 约 1 分钟
+    // 内收到信号自动后台下载，不用打开软件更新页手动检查。
+    _signalTimer ??= Timer.periodic(
+      HotUpdateService.pushSignalInterval,
+      (_) => unawaited(HotUpdateService.instance.pollPushSignal()),
+    );
     // bind 在首帧后调：走到这里说明补丁代码已成功跑起界面，
     // 确认启动清原生回滚计数，再查有没有更新的补丁。
     unawaited(HotUpdateService.instance.confirmBoot());
@@ -624,8 +1174,15 @@ class HotUpdatePresenter with WidgetsBindingObserver {
     // 回前台再查（10 分钟节流在服务里），补丁不用等下次冷启动；
     // 已下载待重启但还没弹过的，回前台立刻补弹窗。
     if (state == AppLifecycleState.resumed) {
-      unawaited(HotUpdateService.instance.checkAutomatically());
+      unawaited(HotUpdateService.instance.checkAutomatically(force: true));
+      unawaited(HotUpdateService.instance.pollPushSignal());
       _tryPrompt();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      // 切后台立刻查一次并后台下载（进程还活着时），下载好
+      // 回前台立即弹窗；进程被系统杀掉的靠原生闹钟随整包。
+      unawaited(HotUpdateService.instance.pollPushSignal());
+      unawaited(HotUpdateService.instance.checkAutomatically(force: true));
     }
   }
 

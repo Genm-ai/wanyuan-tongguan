@@ -11,6 +11,7 @@ class _FakeGateway implements HotUpdateGateway {
   int next = 3;
   int checks = 0;
   int downloads = 0;
+  bool downloaded = false;
 
   @override
   bool get isAvailable => available;
@@ -24,9 +25,21 @@ class _FakeGateway implements HotUpdateGateway {
   }
 
   @override
-  Future<void> download() async => downloads++;
+  Future<void> download({void Function(int, int)? onProgress}) async {
+    downloads++;
+    downloaded = true;
+    onProgress?.call(50, 100);
+  }
+
   @override
-  Future<int?> nextPatch() async => update ? next : 2;
+  Future<int?> nextPatch() async => downloaded ? next : 2;
+  @override
+  String get nextPatchNotes => update ? '修甲、修乙' : '';
+  int? signal;
+  @override
+  int? get latestPatch => signal ?? (update ? next : 2);
+  @override
+  Future<int?> pollPushSignal() async => signal;
 }
 
 void main() {
@@ -46,6 +59,7 @@ void main() {
     expect(service.state.value.phase, HotUpdatePhase.restartRequired);
     expect(service.state.value.currentPatch, 2);
     expect(service.state.value.nextPatch, 3);
+    expect(service.state.value.notes, '修甲、修乙');
     expect(gateway.downloads, 1);
   });
 
@@ -67,14 +81,14 @@ void main() {
     expect(state.phase, HotUpdatePhase.upToDate);
   });
 
-  test('自动检查 10 分钟节流，手动不受节流', () async {
+  test('自动检查 3 分钟节流，手动不受节流', () async {
     final gateway = _FakeGateway();
     var now = DateTime(2026, 12, 16, 9);
     final service = HotUpdateService(gateway: gateway, now: () => now);
     await service.checkAutomatically();
     await service.checkAutomatically();
     expect(gateway.checks, 1);
-    now = now.add(const Duration(minutes: 9));
+    now = now.add(const Duration(minutes: 2));
     await service.checkAutomatically();
     expect(gateway.checks, 1);
     now = now.add(const Duration(minutes: 1));
@@ -82,6 +96,36 @@ void main() {
     expect(gateway.checks, 2);
     await service.checkManually();
     expect(gateway.checks, 3);
+  });
+
+  test('仓库推送信号见新补丁号立即后台下载', () async {
+    final gateway = _FakeGateway(update: true)..signal = 3;
+    final service = HotUpdateService(gateway: gateway);
+    await service.pollPushSignal();
+    expect(gateway.checks, 1);
+    expect(gateway.downloads, 1);
+    expect(service.state.value.phase, HotUpdatePhase.restartRequired);
+    expect(service.state.value.latestPatch, 3);
+    expect(service.state.value.lastCheckedAt, isNotNull);
+  });
+
+  test('切换界面/重启已下载就绪不重复下载', () async {
+    final gateway = _FakeGateway(update: true)..signal = 3;
+    final service = HotUpdateService(gateway: gateway);
+    await service.checkAutomatically();
+    expect(gateway.downloads, 1);
+    // 切换界面/回前台/手动进更新页：保持待重启，不重下。
+    await service.checkAutomatically(force: true);
+    await service.checkManually();
+    await service.pollPushSignal();
+    expect(gateway.downloads, 1);
+    expect(service.state.value.phase, HotUpdatePhase.restartRequired);
+    // 重启后新服务：原生落盘已有补丁3，清单比对后不重下。
+    final restarted = HotUpdateService(gateway: gateway);
+    await restarted.checkAutomatically();
+    expect(gateway.downloads, 1);
+    expect(restarted.state.value.phase, HotUpdatePhase.restartRequired);
+    expect(restarted.state.value.nextPatch, 3);
   });
 
   testWidgets('补丁下载完自动弹窗提示重启：同补丁弹一次，手动检查/新补丁再弹', (tester) async {
@@ -156,17 +200,24 @@ void main() {
 
   HotPatchEntry entry({
     String flavor = 'auth',
-    int base = 202612133,
+    int base = 202612148,
     int patch = 1,
     String flutter = '3.50.0',
+    String sig = '',
+    String notes = '',
+    List<String> urls = const [
+      'https://github.com/hoyittvggfh45/fanren-apk-plugins/releases/download/hotpatch-auth-202612148-1/libapp.so',
+    ],
   }) => HotPatchEntry(
     flavor: flavor,
     baseVersionCode: base,
     patch: patch,
     flutterVersion: flutter,
-    urls: const ['https://example.invalid/libapp.so'],
+    urls: urls,
     sha256: 'a' * 64,
     size: 1024,
+    notes: notes,
+    sig: sig,
   );
 
   test('清单条目解析：镜像并入下载地址，坏条目丢弃', () {
@@ -192,13 +243,13 @@ void main() {
       entry(patch: 1),
       entry(patch: 3),
       entry(patch: 9, flavor: 'test'),
-      entry(patch: 8, base: 202612132),
+      entry(patch: 8, base: 202612147),
       entry(patch: 7, flutter: '3.44.0'),
     ];
     final picked = selectHotPatch(
       entries,
       flavor: 'auth',
-      baseVersionCode: 202612133,
+      baseVersionCode: 202612148,
       flutterVersion: '3.50.0',
       installedPatch: 0,
       blacklist: const {},
@@ -212,7 +263,7 @@ void main() {
       selectHotPatch(
         entries,
         flavor: 'auth',
-        baseVersionCode: 202612133,
+        baseVersionCode: 202612148,
         flutterVersion: '3.50.0',
         installedPatch: 3,
         blacklist: const {},
@@ -223,12 +274,130 @@ void main() {
       selectHotPatch(
         entries,
         flavor: 'auth',
-        baseVersionCode: 202612133,
+        baseVersionCode: 202612148,
         flutterVersion: '3.50.0',
         installedPatch: 0,
         blacklist: const {3},
       )?.patch,
       2,
+    );
+  });
+
+  test('下载候选序：镜像优先直链垫底，单镜像自动补加速前缀', () {
+    final e = HotPatchEntry(
+      flavor: 'auth',
+      baseVersionCode: 202612148,
+      patch: 2,
+      flutterVersion: '3.50.0',
+      urls: const [
+        'https://github.com/hoyittvggfh45/fanren-apk-plugins/releases/download/hotpatch-auth-202612148-2/libapp.so',
+        'https://gh-proxy.com/https://github.com/hoyittvggfh45/fanren-apk-plugins/releases/download/hotpatch-auth-202612148-2/libapp.so',
+      ],
+      sha256: 'a' * 64,
+      size: 1024,
+    );
+    final urls = hotPatchDownloadUrls(e);
+    expect(urls.first, startsWith('https://gh-proxy.com/'));
+    expect(urls, contains(startsWith('https://gh-proxy.playdreamer.cn/')));
+    expect(urls, contains(startsWith('https://gh-proxy.org/')));
+    expect(urls.last, startsWith('https://github.com/'));
+    expect(urls.toSet().length, urls.length);
+  });
+
+  test('清单签名：过渡豁免外无签名拒，签名对上放行，篡改拒', () {
+    // 148 补丁≤4 无签名过渡放行；补丁5 无签名拒。
+    expect(verifyHotPatchEntry(entry(patch: 4)), isTrue);
+    expect(verifyHotPatchEntry(entry(patch: 5)), isFalse);
+    expect(verifyHotPatchEntry(entry(base: 202612149, patch: 1)), isFalse);
+    // 发布机私钥签的夹具条目（sig 公开无害）：验签过。
+    final signed = entry(
+      patch: 5,
+      notes: '弹窗显示更新内容、爬虫工具包上架',
+      urls: const [
+        'https://github.com/hoyittvggfh45/fanren-apk-plugins/releases/download/hotpatch-auth-202612148-5/libapp.so',
+        'https://gh-proxy.com/https://github.com/hoyittvggfh45/fanren-apk-plugins/releases/download/hotpatch-auth-202612148-5/libapp.so',
+      ],
+      sig:
+          'v6X2uQUlF1qAOPlxx0QPQ13qE1fCAq3yz72FMd5RuaaQUahn7Uh4NQgJPhlVXcuT6Za3PIpYRkKfVQBT_eRO0A',
+    );
+    expect(verifyHotPatchEntry(signed), isTrue);
+    // 篡改 sha256 后签名失效（代理改清单下不了毒补丁）。
+    final tampered = HotPatchEntry(
+      flavor: signed.flavor,
+      baseVersionCode: signed.baseVersionCode,
+      patch: signed.patch,
+      flutterVersion: signed.flutterVersion,
+      urls: signed.urls,
+      sha256: 'b' * 64,
+      size: signed.size,
+      sig: signed.sig,
+    );
+    expect(verifyHotPatchEntry(tampered), isFalse);
+    // 篡改更新内容文案同样过不了验签（弹窗文案签名覆盖）。
+    final tamperedNotes = HotPatchEntry(
+      flavor: signed.flavor,
+      baseVersionCode: signed.baseVersionCode,
+      patch: signed.patch,
+      flutterVersion: signed.flutterVersion,
+      urls: signed.urls,
+      sha256: signed.sha256,
+      size: signed.size,
+      notes: '假更新内容',
+      sig: signed.sig,
+    );
+    expect(verifyHotPatchEntry(tamperedNotes), isFalse);
+    // 旧原文签名（148 补丁5 过渡，补丁4 旧代码同认）也放行。
+    final legacySigned = HotPatchEntry(
+      flavor: signed.flavor,
+      baseVersionCode: signed.baseVersionCode,
+      patch: signed.patch,
+      flutterVersion: signed.flutterVersion,
+      urls: signed.urls,
+      sha256: signed.sha256,
+      size: signed.size,
+      notes: signed.notes,
+      sig:
+          'ppukxAWFuqZIBOUhKSlYdkdn6Y4QwyitvFWTkGqI3AfTgq27OTvpLyLszc5_hlMxsVq81Ri0zKSxkg296dUFlA',
+    );
+    expect(verifyHotPatchEntry(legacySigned), isTrue);
+    // 挑补丁同闸：无签名补丁5 不选，签名补丁5 选。
+    expect(
+      selectHotPatch(
+        [entry(patch: 5)],
+        flavor: 'auth',
+        baseVersionCode: 202612148,
+        flutterVersion: '3.50.0',
+        installedPatch: 4,
+        blacklist: const {},
+      ),
+      isNull,
+    );
+    expect(
+      selectHotPatch(
+        [signed],
+        flavor: 'auth',
+        baseVersionCode: 202612148,
+        flutterVersion: '3.50.0',
+        installedPatch: 4,
+        blacklist: const {},
+      )?.patch,
+      5,
+    );
+  });
+
+  test('补丁 URL 白名单：镜像保留，任意主机拒', () {
+    expect(
+      hotPatchUrlAllowed(
+        'https://gh-proxy.com/https://github.com/hoyittvggfh45/fanren-apk-plugins/releases/download/x/libapp.so',
+      ),
+      isTrue,
+    );
+    expect(hotPatchUrlAllowed('https://evil.example/libapp.so'), isFalse);
+    expect(
+      hotPatchUrlAllowed(
+        'http://github.com/hoyittvggfh45/fanren-apk-plugins/x',
+      ),
+      isFalse,
     );
   });
 
@@ -245,5 +414,16 @@ void main() {
     head[18] = 62; // x86_64
     expect(isArm64ElfHead(head), isFalse);
     expect(isArm64ElfHead(head.sublist(0, 10)), isFalse);
+  });
+  test('重启弹窗正文带更新内容条目，无 notes 不摆空段', () {
+    final text = hotPatchPromptText(5, '弹窗显示更新内容、爬虫工具包上架；清单签名');
+    expect(text, contains('补丁5 已自动下载完成'));
+    expect(text, contains('更新内容：'));
+    expect(text, contains('· 弹窗显示更新内容'));
+    expect(text, contains('· 爬虫工具包上架'));
+    expect(text, contains('· 清单签名'));
+    expect(text, contains('立即重启'));
+    expect(hotPatchPromptText(5, ''), isNot(contains('更新内容')));
+    expect(hotPatchPromptText(null, ''), contains('新补丁'));
   });
 }

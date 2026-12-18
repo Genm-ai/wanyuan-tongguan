@@ -262,10 +262,12 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
       // 分类」）：与内容分类双归属，专区集中找新插件，
       // 影视/短剧/小说/漫画/直播里也照常出现。
       if (entry.isHope) names.add(kMarketHopeCategory);
+      if (entry.isCrawlerTool) names.add(kMarketCrawlerToolCategory);
     }
     const order = [
       '全部插件',
       kMarketHopeCategory,
+      kMarketCrawlerToolCategory,
       '内核',
       '影视',
       '短剧',
@@ -498,7 +500,10 @@ class _PluginMarketSectionState extends State<PluginMarketSection> {
   Widget build(BuildContext context) {
     final visible = _visible;
     final installedEntries = sortMarketEntries(
-      _entries.where((entry) => _isInstalled(entry)),
+      // 音乐全删：存量已装的音乐插件不在已装列表露脸、不计数。
+      _entries.where(
+        (entry) => _isInstalled(entry) && !entry.isMusicEntry,
+      ),
       installed: _installed,
     );
     return Container(

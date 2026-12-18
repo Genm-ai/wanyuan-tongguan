@@ -1,5 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:archive/archive.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -110,6 +114,144 @@ void main() {
     await expectLater(future, throwsA(isA<BackendRequestAborted>()));
     // 取消后不再领取新书：只有已经在途的 4 个请求。
     expect(started, hasLength(4));
+  });
+
+  group('exported capture zip imports back', () {
+    Uint8List zipOf(Map<String, Object> entries) {
+      final archive = Archive();
+      entries.forEach((name, value) {
+        final bytes = utf8.encode(jsonEncode(value));
+        archive.addFile(ArchiveFile(name, bytes.length, bytes));
+      });
+      return Uint8List.fromList(ZipEncoder().encode(archive));
+    }
+
+    Map<String, dynamic> manifest(List<String> parts) => {
+      'format': 'fqapp.fanqie-library-capture',
+      'version': 2,
+      'parts': parts,
+      'sources': <Map<String, dynamic>>[],
+    };
+
+    test('manifest plus parts preview shelf and progress', () async {
+      const part =
+          'part-1797398928400-1fd10e10-af8a-4670-8d6b-1265a03e7683.json';
+      final bytes = zipOf({
+        'manifest.json': manifest([part]),
+        part: {
+          'format': 'fqapp.fanqie-library-part',
+          'version': 1,
+          'sources': [
+            _source('shelf_list', {
+              'is_all': true,
+              'book_shelf_info_all': [
+                {'book_id': '1', 'book_type': 0, 'book_name': 'Shelved 1'},
+              ],
+            }),
+            _source('progress_list', [
+              {
+                'book_id': '1',
+                'book_type': 0,
+                'book_name': 'Shelved 1',
+                'item_id': '801',
+                'read_timestamp_ms': 1500,
+              },
+            ]),
+          ],
+        },
+      });
+      final parsed = FanqieLibraryImportService.parseCaptureBytes(bytes);
+      final preview = await FanqieLibraryImportService().prepare(
+        parsed.capture,
+        BackendRequest(),
+        (_) {},
+        directoryLoader: (bookId) async => _chapters(bookId),
+        partBytes: parsed.partBytes,
+      );
+      expect(preview.shelfCount, 1);
+      expect(preview.records, hasLength(1));
+      expect(preview.matched, 1);
+      expect(preview.records.single['ep'], '第 1 章');
+    });
+
+    test('capture zip over old 16 MB picker limit parses', () {
+      // 下一整包必带③：分卷总量允许 128 MB，zip 本体旧上限 16 MB
+      // 让稍大的采集包选文件一步就被掐死；现放宽到 160 MB，
+      // manifest/单分卷 16 MB 与总量 128 MB 的防炸弹上限不变。
+      const part1 = 'part-1-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.json';
+      const part2 = 'part-2-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.json';
+      final archive = Archive();
+      void addStored(String name, Object value) {
+        final bytes = utf8.encode(jsonEncode(value));
+        archive.addFile(
+          ArchiveFile(name, bytes.length, bytes)..compression = CompressionType.none,
+        );
+      }
+
+      addStored('manifest.json', manifest([part1, part2]));
+      for (final part in [part1, part2]) {
+        addStored(part, {
+          'format': 'fqapp.fanqie-library-part',
+          'version': 1,
+          'sources': <Object>[],
+          'pad': 'a' * (9 * 1024 * 1024),
+        });
+      }
+      final bytes = Uint8List.fromList(ZipEncoder().encode(archive));
+      expect(bytes.length, greaterThan(FanqieLibraryCapture.maxBytes));
+      expect(bytes.length, lessThan(FanqieLibraryCapture.maxZipBytes));
+      final parsed = FanqieLibraryImportService.parseCaptureBytes(bytes);
+      expect(parsed.partBytes.keys, containsAll([part1, part2]));
+    });
+
+    test('missing part and traversal entries are rejected', () {
+      expect(
+        () => FanqieLibraryImportService.parseCaptureBytes(
+          zipOf({
+            'manifest.json': manifest([
+              'part-1797398928400-1fd10e10-af8a-4670-8d6b-1265a03e7683.json',
+            ]),
+          }),
+        ),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('缺少分卷'),
+          ),
+        ),
+      );
+      expect(
+        () => FanqieLibraryImportService.parseCaptureBytes(
+          zipOf({
+            'manifest.json': manifest([]),
+            '../evil.json': <String, dynamic>{},
+          }),
+        ),
+        throwsA(isA<FormatException>()),
+      );
+      // 带分卷的清单 JSON 单独选进来导不回来，必须明示选 zip。
+      expect(
+        () => FanqieLibraryImportService.parseCaptureBytes(
+          Uint8List.fromList(
+            utf8.encode(
+              jsonEncode(
+                manifest([
+                  'part-1797398928400-1fd10e10-af8a-4670-8d6b-1265a03e7683.json',
+                ]),
+              ),
+            ),
+          ),
+        ),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('zip'),
+          ),
+        ),
+      );
+    });
   });
 
   group('merge stores only shelved books into ShelfStore', () {

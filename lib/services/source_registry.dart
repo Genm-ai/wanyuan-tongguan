@@ -17,6 +17,7 @@ import 'drama_sites.dart';
 import 'engine_site_content.dart';
 import 'jar_bridge.dart';
 import 'local_db_site_content.dart';
+import 'midnight_gate.dart';
 import 'm3u_export_db.dart';
 import 'site_health_tracking_client.dart';
 import 'site_identity.dart';
@@ -372,6 +373,9 @@ List<SourceEntry> buildSqlSiteEntries(
       effectiveZone == 'plugin' ? 'plugin:$siteId' : siteId;
   final entries = <SourceEntry>[];
   for (final station in stations) {
+    // 音乐全删（2026-12-18 用户再报没删）：站点库里的音乐站
+    // 不建登记行，热更新站点库带回来也不复活。
+    if (station.contentType == 'music') continue;
     final rawType = station.contentType;
     final contentType = (rawType == null || rawType.isEmpty)
         ? 'video'
@@ -632,8 +636,7 @@ class SourceRegistry {
     // 插件内置不见同源）。内置行真齐了才不拼兜底。
     if (base.any(
       (entry) =>
-          entry.extra['sqlManaged'] == true &&
-          entry.extra['bundled'] == true,
+          entry.extra['sqlManaged'] == true && entry.extra['bundled'] == true,
     )) {
       return base;
     }
@@ -765,6 +768,12 @@ class SourceRegistry {
     // 共飞口、对账在飞时 load 尾链会等一程正在等 load 的对账，
     // 自等死锁。本体内部的 load() 此时已 _loaded、直接返回。
     await _syncSqlSitesImpl();
+    // 音乐全删存量清理（2026-12-18 用户再报没删）：补丁6只挡
+    // 显示与打开，存量登记行还在站源管理/已装列表露脸。对账
+    // 全跑完后把 music 行真摘掉并记墓碑，重启不复活。
+    try {
+      await _purgeMusicEntries();
+    } catch (_) {}
     // 网盘当站：启动加载后按登录状态刷新内存站表（登录/退出后
     // 由登录界面另行调用 refresh）。fail-soft 在 refresh 内部。
     unawaited(CloudDriveStations.refresh());
@@ -791,6 +800,19 @@ class SourceRegistry {
       if (await file.exists()) await file.delete();
     } catch (_) {}
     await _persist();
+  }
+
+  /// 音乐全删存量清理：登记表里 contentType=music 的行整批
+  /// 摘除（removeCustomBatch 同口径记墓碑、删 py/html 文件），
+  /// 指针型插件行下次对账若再登记，load 尾链每次都会再清，
+  /// 显示面永远看不到。无音乐行时零开销。
+  Future<void> _purgeMusicEntries() async {
+    final ids = [
+      for (final entry in _custom)
+        if (entry.contentType == ContentType.music) entry.id,
+    ];
+    if (ids.isEmpty) return;
+    await removeCustomBatch(ids);
   }
 
   /// 存量 mixed py 站的一次性自动分类：读已导入文件跑检测，
@@ -879,6 +901,10 @@ class SourceRegistry {
                 entry.kind == SourceKind.jsImport ||
                 entry.kind == SourceKind.xbpqImport ||
                 entry.kind == SourceKind.idjPlugin ||
+                // Hope 站漏登记（2026-12-18 市场短剧定根）：
+                // 进不了 allDramaSites，选中 id 经 dramaSiteById
+                // 回落首站，点了像没点、分类也是首站的。
+                entry.kind == SourceKind.hopePlugin ||
                 entry.kind == SourceKind.legadoImport))
           DramaSite(entry.id, entry.name, categoriesFromExtra(entry.extra)),
     ]);
@@ -1239,6 +1265,16 @@ class SourceRegistry {
       // 空壳模式摘除的内置平行行不露脸（装核心包后恢复）。
       if (_isShellStrippedRow(entry)) continue;
       if (isMidnightJarBuiltin(entry)) continue;
+      // 直播行不进点播站表（B6：Hope 直播标记此前无人消费，
+      // contentType 被吞成 video 混进影视/短剧；现登记成
+      // live，contentType 枚举无 live 会落 mixed，必须按
+      // extra 原值硬排除。直播区只认随包内置 29 源定版）。
+      if (entry.extra['contentType'] == 'live' || entry.extra['live'] == true) {
+        continue;
+      }
+      // 音乐全删（2026-12-18 用户报又添加回来）：music 站不进
+      // 点播/短剧站表，存量登记只作哨兵不露脸。
+      if (entry.contentType == ContentType.music) continue;
       if (types != null && !types.contains(entry.contentType)) continue;
       if (entry.kind != SourceKind.customMaccms &&
           entry.kind != SourceKind.pyImport &&
@@ -1297,11 +1333,33 @@ class SourceRegistry {
   /// 或名字带「短剧」的才留；种子/jar 行先归一化成裸 id 再判
   /// （`seed_yaguo`→`yaguo`、`jar:zakatv:ZakaHddj`→`hddj`）。
   /// [visibleDramaSites] 本身不动：站源搜索要搜全部站。
-  List<DramaSite> visibleShortDramaSites({Set<ContentType>? types}) {
+  /// [adultEnabled] 缺省读 18 开关：没开 18 成人短剧站不进
+  /// 短剧站表（B7：此前站表不分成人，切站弹窗只靠站名关键
+  /// 词过滤，isAdult 标记站名不带关键词就漏，当前选中成人
+  /// 站时内容也照常出）。成人判据认登记行 isAdult/adult
+  /// 标记与 🔞 站名。Hope 短剧标记 extra['shortDrama']
+  /// 在这里消费（B6：名字不带「短剧」的 Hope 短剧站此前
+  /// 进不了短剧区、反混影视区）。
+  List<DramaSite> visibleShortDramaSites({
+    Set<ContentType>? types,
+    bool? adultEnabled,
+  }) {
+    final gateOn = adultEnabled ?? MidnightGate.activated.value;
     final out = <DramaSite>[];
     for (final site in visibleDramaSites(types: types)) {
       final bareId = adultSiteIdForUnifiedId(site.id);
-      if (isShortDramaSite(bareId, site.name)) out.add(site);
+      final row = customById(site.id);
+      final isShort =
+          isShortDramaSite(bareId, site.name) ||
+          row?.extra['shortDrama'] == true;
+      if (!isShort) continue;
+      if (!gateOn &&
+          (site.name.trimLeft().startsWith('🔞') ||
+              row?.extra['isAdult'] == true ||
+              row?.extra['adult'] == true)) {
+        continue;
+      }
+      out.add(site);
     }
     return out;
   }
@@ -1700,6 +1758,31 @@ class SourceRegistry {
     return entry;
   }
 
+  /// 市场单站行身份（B8）：extra 带 pluginId+marketStationId
+  /// 的行重装/更新时就地替换旧行（沿用旧 id 与启用状态），
+  /// 不再每次重装都新登记一条、站表越装越多重复站。
+  SourceEntry? _marketRowToReplace(
+    SourceKind kind,
+    Map<String, dynamic> extra,
+  ) {
+    final pluginId = extra['pluginId'];
+    final stationId = extra['marketStationId'];
+    if (pluginId is! String ||
+        pluginId.isEmpty ||
+        stationId is! String ||
+        stationId.isEmpty) {
+      return null;
+    }
+    for (final entry in _custom) {
+      if (entry.kind == kind &&
+          entry.extra['pluginId'] == pluginId &&
+          entry.extra['marketStationId'] == stationId) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
   Future<SourceEntry> addPyImport(
     String name,
     String source, {
@@ -1714,7 +1797,8 @@ class SourceRegistry {
     if (text.isEmpty) {
       throw StateError('蜘蛛源码不能为空');
     }
-    final id = _nextImportId();
+    final replacing = _marketRowToReplace(SourceKind.pyImport, extra);
+    final id = replacing?.id ?? _nextImportId();
     final directory = await getApplicationSupportDirectory();
     final dir = Directory('${directory.path}/imported_py');
     if (!await dir.exists()) await dir.create(recursive: true);
@@ -1743,6 +1827,7 @@ class SourceRegistry {
       kind: SourceKind.pyImport,
       address: fileName,
       detail: detail,
+      enabled: replacing?.enabled ?? true,
       extra: {
         'path': file.path,
         'ext': '',
@@ -1754,7 +1839,16 @@ class SourceRegistry {
         ...extra,
       },
     );
-    _custom = [..._custom, entry];
+    _custom = [
+      for (final old in _custom)
+        if (old.id != id) old,
+      entry,
+    ];
+    // 替换掉的旧 py 文件与新文件不同名时清掉，不留孤儿源码。
+    final oldPath = replacing?.extra['path'];
+    if (oldPath is String && oldPath.isNotEmpty && oldPath != file.path) {
+      unawaited(_deleteQuietly(oldPath));
+    }
     _registerCustomSites();
     await _persist();
     _triggerCategoryExtraction(entry.id);
@@ -2174,13 +2268,15 @@ class SourceRegistry {
       throw StateError('jar 桥仅支持 Android，当前平台无法导入 jar 站点');
     }
     final resolvedClass = JarSiteSpec.classNameForApi(className.trim());
-    final id = _nextImportId();
+    final replacing = _marketRowToReplace(SourceKind.jarImport, extra);
+    final id = replacing?.id ?? _nextImportId();
     final entry = SourceEntry(
       id: id,
       name: name.trim().isEmpty ? resolvedClass.split('.').last : name.trim(),
       kind: SourceKind.jarImport,
       address: jarPath,
       detail: 'Jar 蜘蛛 · $resolvedClass',
+      enabled: replacing?.enabled ?? true,
       extra: {
         'configId': configId,
         'className': resolvedClass,
@@ -2189,10 +2285,13 @@ class SourceRegistry {
         'ext': ext.trim(),
         'contentType': contentType.key,
         ...extra,
-        ...extra,
       },
     );
-    _custom = [..._custom, entry];
+    _custom = [
+      for (final old in _custom)
+        if (old.id != id) old,
+      entry,
+    ];
     _registerCustomSites();
     await _persist();
     _triggerCategoryExtraction(entry.id);
@@ -2323,7 +2422,8 @@ class SourceRegistry {
           extra: {
             'path': file.path,
             'contentType': type.key,
-            'hasExplore': source.exploreUrl.trim().isNotEmpty,
+            'hasExplore':
+                source.enabledExplore && source.exploreUrl.trim().isNotEmpty,
           },
         ),
       );
@@ -2388,6 +2488,8 @@ class SourceRegistry {
             'pluginId': manifest.id,
             'contentType': 'video',
             'adult': manifest.adult,
+            'isAdult': manifest.adult,
+            'shortDrama': manifest.type == 'shortdrama',
             'pluginVersion': manifest.version,
           },
         );
@@ -2403,6 +2505,10 @@ class SourceRegistry {
           if (old == null ||
               old.name != item.value.name ||
               old.extra['pluginId'] != item.value.extra['pluginId'] ||
+              old.extra['adult'] != item.value.extra['adult'] ||
+              old.extra['isAdult'] != item.value.extra['isAdult'] ||
+              old.extra['shortDrama'] != item.value.extra['shortDrama'] ||
+              old.extra['contentType'] != item.value.extra['contentType'] ||
               old.extra['pluginVersion'] != item.value.extra['pluginVersion']) {
             changed = true;
             break;
@@ -2524,6 +2630,10 @@ class SourceRegistry {
           if (old == null ||
               old.name != item.value.name ||
               old.extra['pluginVersion'] != item.value.extra['pluginVersion'] ||
+              old.extra['adult'] != item.value.extra['adult'] ||
+              old.extra['isAdult'] != item.value.extra['isAdult'] ||
+              old.extra['shortDrama'] != item.value.extra['shortDrama'] ||
+              old.extra['live'] != item.value.extra['live'] ||
               old.extra['contentType'] != item.value.extra['contentType']) {
             changed = true;
             break;
@@ -2583,6 +2693,10 @@ class SourceRegistry {
       final Map<String, List<SiteLibraryStation>> stationsByZone;
       final bool imported;
       final bool loadFailed;
+      // 副槽是否已判定（B4）：已判定且某区不在本程站表里，
+      // 该区存量行是幽灵（卸合集/同内容合集只登记一份），
+      // 对账撤掉；未判定（ensure 还没跑）才保留另一区行。
+      var secondaryDetermined = false;
       if (debugSqlStationsOverride != null ||
           debugSqlImportedOverride != null ||
           debugSqlBundledOverride != null ||
@@ -2597,9 +2711,14 @@ class SourceRegistry {
         final service = SiteLibraryService.instance;
         await service.load();
         imported = service.imported;
-        final primaryZone = service.libraryOrigin == 'plugin'
-            ? 'plugin'
-            : 'builtin';
+        secondaryDetermined = service.secondaryDetermined;
+        // 主槽区认站表实际来源（B3/B4：origin 与站表同生
+        // 共死，见 SiteLibraryService._adoptStations）：
+        // bundled 归内置区，plugin/import 归导入区（内部
+        // plugin 区标记，显示归导入区）。
+        final primaryZone = service.libraryOrigin == 'bundled'
+            ? 'builtin'
+            : 'plugin';
         stationsByZone = {primaryZone: service.stations};
         if (service.secondaryStations.isNotEmpty &&
             service.secondaryOrigin.isNotEmpty) {
@@ -2691,6 +2810,13 @@ class SourceRegistry {
         for (final entry in _custom)
           if (entry.extra['sqlManaged'] == true) entry.id: entry,
       };
+      if (imported && wanted.isEmpty && oldSql.isNotEmpty) {
+        // 空表护栏（2026-12-18 短剧全打不开定根）：imported
+        // 为真但站表为空（装载半程/副槽失败）时 wanted 为
+        // 空，此前无护栏把 sql 行整批撤掉落盘。真删库走
+        // imported=false 路，不受影响。
+        return;
+      }
       if (!imported && loadFailed && oldSql.isNotEmpty) {
         // 撤行护栏：盘上库还在、只是本程装载失败——保留存量
         // 行原样，不许把一程失败放大成永久全空。
@@ -2703,6 +2829,7 @@ class SourceRegistry {
       final preserved = <SourceEntry>[
         for (final entry in oldSql.values)
           if (imported &&
+              !secondaryDetermined &&
               !presentZones.contains(siteZoneOfEntry(entry)) &&
               !wanted.containsKey(entry.id))
             entry,
@@ -3064,8 +3191,7 @@ class SourceRegistry {
         !siteId.contains(':') &&
         dramaSiteContentClient(siteId) == null &&
         backingEntryForDramaSite(siteId) == null) {
-      final roster = await SiteLibraryService.instance
-          .bundledRosterStations();
+      final roster = await SiteLibraryService.instance.bundledRosterStations();
       knownLibrarySite = roster.any(
         (station) => station.canonId == siteId || station.siteId == siteId,
       );
@@ -3119,6 +3245,10 @@ class SourceRegistry {
           return clientFor(healedBacking.id);
         }
       }
+      // 残缺平行行不许挡住核心工厂站（2026-12-18 定根）：
+      // 番茄/红果躺一条 path 为空的平行行就整站回 null。
+      final factory = dramaSiteContentClient(siteId);
+      if (factory != null) return factory;
     }
     if (custom != null) {
       if (!custom.enabled) return null;
@@ -3140,7 +3270,7 @@ class SourceRegistry {
         final path = custom.extra['path'] as String? ?? '';
         if (path.isEmpty) return null;
         final file = File(path);
-        if (!await file.exists()) return null;
+        if (!await file.exists()) return dramaSiteContentClient(siteId);
         final rawSiteKey = custom.extra['siteKey'] as String? ?? '';
         final rawForm = custom.extra['jsForm'] as String? ?? '';
         return JsSiteContentClient(
@@ -3156,7 +3286,7 @@ class SourceRegistry {
         final path = custom.extra['path'] as String? ?? '';
         if (path.isEmpty) return null;
         final file = File(path);
-        if (!await file.exists()) return null;
+        if (!await file.exists()) return dramaSiteContentClient(siteId);
         final decoded = jsonDecode(await file.readAsString());
         if (decoded is! Map<String, dynamic>) return null;
         return LegadoContentClient(siteId, LegadoSource(decoded));
@@ -3165,7 +3295,7 @@ class SourceRegistry {
         final path = custom.extra['path'] as String? ?? '';
         if (path.isEmpty) return null;
         final file = File(path);
-        if (!await file.exists()) return null;
+        if (!await file.exists()) return dramaSiteContentClient(siteId);
         final decoded = jsonDecode(await file.readAsString());
         if (decoded is! Map<String, dynamic>) return null;
         return XbpqContentClient(siteId, decoded);

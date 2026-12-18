@@ -685,7 +685,7 @@ class _SearchPageState extends State<SearchPage> {
         return (types: {ContentType.comic}, shortDramaOnly: false);
       case SearchCategory.audio:
         return (
-          types: {ContentType.audio, ContentType.music},
+          types: {ContentType.audio},
           shortDramaOnly: false,
         );
       case SearchCategory.sites:
@@ -1716,7 +1716,7 @@ class _SearchPageState extends State<SearchPage> {
         ContentType.novel => 'book',
         ContentType.comic => 'manga',
         ContentType.audio => 'audio',
-        ContentType.music => 'audio',
+        ContentType.music => 'music',
         _ => videoCardKindForSite(group.siteId, group.siteName),
       };
 

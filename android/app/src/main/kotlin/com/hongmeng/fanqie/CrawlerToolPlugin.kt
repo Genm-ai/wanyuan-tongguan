@@ -28,6 +28,9 @@ class CrawlerToolPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
     private val main = Handler(Looper.getMainLooper())
 
+    @Volatile
+    private var currentProcess: Process? = null
+
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
         channel = MethodChannel(binding.binaryMessenger, CHANNEL)
@@ -43,6 +46,10 @@ class CrawlerToolPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         when (call.method) {
             "probe" -> result.success(probe(call.argument<String>("root") ?: ""))
             "run" -> runTool(call, result)
+            "cancel" -> {
+                currentProcess?.destroy()
+                result.success(null)
+            }
             else -> result.notImplemented()
         }
     }
@@ -81,6 +88,12 @@ class CrawlerToolPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         val args = call.argument<List<String>>("args") ?: emptyList()
         val timeoutMs = (call.argument<Number>("timeoutMs")?.toLong()
             ?: DEFAULT_TIMEOUT_MS).coerceIn(1_000, 300_000)
+        // 保存文件统一（2026-12-18 用户令）：Dart 传统一保存
+        // 目录（与原爬虫同一保存路径），工具工作目录与 HOME
+        // 都落那里，相对路径写的文件直接进统一目录；工具本体
+        // 与依赖仍在 root（PREFIX/PYTHONHOME 不动）。
+        val workDir = call.argument<String>("workDir")?.takeIf { it.isNotBlank() }
+        val outputFile = call.argument<String>("outputFile")?.takeIf { it.isNotBlank() }
         if (tool !in WHITELIST) {
             result.success(
                 mapOf("ok" to false, "exitCode" to -1, "output" to "不在白名单的爬虫工具：$tool"),
@@ -103,12 +116,12 @@ class CrawlerToolPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 if (!binary.canExecute()) binary.setExecutable(true, false)
                 val direct = listOf(binary.absolutePath) + args
                 val run = try {
-                    runCaptured(direct, root, timeoutMs)
+                    runCaptured(direct, root, timeoutMs, workDir, outputFile)
                 } catch (error: IOException) {
                     // W^X/SELinux 拒直接 exec：linker64 拉起同一 ELF。
                     val linker = listOf("/system/bin/linker64", "/system/bin/linker")
                         .firstOrNull { File(it).exists() } ?: throw error
-                    runCaptured(listOf(linker) + direct, root, timeoutMs)
+                    runCaptured(listOf(linker) + direct, root, timeoutMs, workDir, outputFile)
                 }
                 mapOf(
                     "ok" to (run.first == 0),
@@ -131,22 +144,41 @@ class CrawlerToolPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         args: List<String>,
         root: String,
         timeoutMs: Long,
+        workDir: String? = null,
+        outputFile: String? = null,
     ): Pair<Int, String> {
         val rootDir = File(root).apply { mkdirs() }
         val tmpDir = File(rootDir, "tmp").apply { mkdirs() }
+        val saveDir = workDir?.let { File(it).apply { mkdirs() } }
+            ?.takeIf { it.isDirectory }
         val builder = ProcessBuilder(args)
-            .directory(rootDir)
+            .directory(saveDir ?: rootDir)
             .redirectErrorStream(true)
         builder.environment().apply {
-            put("HOME", rootDir.absolutePath)
+            put("HOME", (saveDir ?: rootDir).absolutePath)
+            if (saveDir != null) {
+                put("PWD", saveDir.absolutePath)
+                put("CRAWLER_SAVE_DIR", saveDir.absolutePath)
+            }
             put("TMPDIR", tmpDir.absolutePath)
             put("PREFIX", rootDir.absolutePath)
             put("PATH", File(rootDir, "bin").absolutePath + ":/system/bin")
             put("LD_LIBRARY_PATH", File(rootDir, "lib").absolutePath)
             put("SSL_CERT_FILE", File(rootDir, "lib/cacert.pem").absolutePath)
+            // node 全局模块与 python 标准库都落在工具根 lib/ 下
+            put("NODE_PATH", File(rootDir, "lib/node_modules").absolutePath)
+            put("PYTHONHOME", rootDir.absolutePath)
+            put("PYTHONPATH", File(rootDir, "lib").absolutePath)
             remove("LD_PRELOAD")
         }
         val process = builder.start()
+        currentProcess = process
+        val outFile = outputFile?.let { File(it) }
+        try {
+            outFile?.parentFile?.mkdirs()
+            outFile?.writeText("")
+        } catch (_: Exception) {
+        }
         val output = StringBuilder()
         val reader = Thread {
             try {
@@ -155,6 +187,10 @@ class CrawlerToolPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     while (true) {
                         val n = r.read(buf)
                         if (n < 0) break
+                        try {
+                            outFile?.appendText(String(buf, 0, n))
+                        } catch (_: Exception) {
+                        }
                         synchronized(output) {
                             output.append(buf, 0, n)
                             if (output.length > MAX_OUTPUT_CHARS * 2) {
@@ -169,6 +205,7 @@ class CrawlerToolPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         reader.isDaemon = true
         reader.start()
         val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+        if (currentProcess === process) currentProcess = null
         if (!finished) {
             process.destroy()
             if (!process.waitFor(2, TimeUnit.SECONDS)) process.destroyForcibly()
@@ -190,7 +227,7 @@ class CrawlerToolPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         private const val DEFAULT_TIMEOUT_MS = 30_000L
         private const val MAX_OUTPUT_CHARS = 256 * 1024
         private val WHITELIST = setOf(
-            "curl", "sqlite3", "node", "git", "openssl", "ca-certificates",
+            "curl", "sqlite3", "node", "git", "openssl", "ca-certificates", "python",
         )
     }
 }

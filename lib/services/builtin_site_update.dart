@@ -14,11 +14,11 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle;
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 import 'app_log.dart';
+import '../security/hardening.dart';
 import 'app_update.dart';
 import 'live_sources.dart';
 import 'site_library.dart';
@@ -239,7 +239,8 @@ class BuiltinSiteUpdateService {
 
   static Future<String?> _bundledAssetSha() async {
     try {
-      final data = await rootBundle.load(
+      // 双读解密后算明文哈希，与远程清单明文口径一致。
+      final data = await HardeningAssets.loadBytes(
         SiteLibraryService.bundledSiteLibraryAssetPath,
       );
       final bytes = data.buffer.asUint8List(
@@ -294,11 +295,24 @@ class BuiltinSiteUpdateService {
         message: '',
       );
       final entries = await _fetchManifest();
+      final shellVersionCode = await _shellVersionCodeProvider();
+      final bundledSqlSha = await _bundledSqlShaProvider();
+      // B9：已装热套对当前整包已作废（整包换了随包库/越过
+      // 适用上限）时，选版基线归零——同一版热套若仍适用
+      // 新整包可重装生效，不被「只装比已装大」永久挡住；
+      // 与随包同内容的那套仍被 bundledSqlSha256 判据跳过。
+      final installedUsable =
+          installed == null ||
+          builtinSiteHotUsable(
+            installed,
+            shellVersionCode: shellVersionCode,
+            bundledSqlSha256: bundledSqlSha,
+          );
       final entry = selectBuiltinSiteUpdate(
         entries,
-        installedVersion: installed?.version ?? 0,
-        shellVersionCode: await _shellVersionCodeProvider(),
-        bundledSqlSha256: await _bundledSqlShaProvider(),
+        installedVersion: installedUsable ? (installed?.version ?? 0) : 0,
+        shellVersionCode: shellVersionCode,
+        bundledSqlSha256: bundledSqlSha,
       );
       if (entry == null) {
         state.value = state.value.copyWith(
@@ -320,6 +334,11 @@ class BuiltinSiteUpdateService {
           rosterSha256: entry.roster.sha256,
           stationCount: entry.stationCount,
           notes: entry.notes,
+          // B9：适用上限与安装时随包 sha 落进 meta，整包
+          // 升级后装载链据此判旧热套作废，不顶替新随包库。
+          maxShellVersionCode: entry.maxShellVersionCode,
+          bundledSqlSha256: bundledSqlSha ?? '',
+          libraryVersion: siteLibraryRosterVersionOf(utf8.decode(rosterBytes)),
         ),
       );
       await _applyInstalled();

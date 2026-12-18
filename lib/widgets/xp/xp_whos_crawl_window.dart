@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
@@ -7,6 +8,13 @@ import '../../actress/whos_crawl_service.dart';
 import '../../actress/whos_crawl_settings.dart';
 import '../../actress/whos_parse.dart' show WhosActressEntry;
 import '../../pages/video_page.dart' show visibleVideoZoneSites;
+import '../../services/crawler_tool_runtime.dart';
+import '../../services/engine_site_content.dart'
+    show parseTvboxCategories, parseTvboxItems;
+import '../../services/file_text_picker.dart';
+import '../../services/fxp/plugin_market_store.dart';
+import '../../services/generic_script_plan.dart';
+import '../../services/py_bridge.dart';
 import '../../services/source_registry.dart';
 import 'xp_import_progress_dialog.dart';
 import 'xp_window_kit.dart';
@@ -24,6 +32,8 @@ String whosCrawlEngineOfKind(SourceKind? kind) => switch (kind) {
   SourceKind.xbpqImport ||
   SourceKind.legadoImport ||
   SourceKind.idjPlugin ||
+  SourceKind.wasmPlugin ||
+  SourceKind.hopePlugin ||
   SourceKind.cloudDrive ||
   SourceKind.remoteJson => WhosCrawlEngine.spider,
   _ => WhosCrawlEngine.unsupported,
@@ -46,7 +56,11 @@ Future<List<WhosCrawlTargetSite>> loadDefaultWhosCrawlTargetSites() async {
     for (final site in visibleVideoZoneSites(registry.custom)) {
       if (site.id == WhosCrawlTargetSite.whosDefault.id) continue;
       var base = '';
-      final entry = byId[site.id];
+      // 平行登记行归位（2026-12-18 用户截图 17RIP 被判无
+      // 引擎）：可见表是裸 id、真登记在 seed_/jar: 平行行，
+      // 只按裸 id 查登记查不到就误判 unsupported。先认
+      // backing 行（与取客户端同一口径），再退裸行。
+      final entry = registry.backingEntryForDramaSite(site.id) ?? byId[site.id];
       final address = entry?.address ?? '';
       for (final part in address.split(RegExp(r'[;；,\s]+'))) {
         final candidate = part.trim();
@@ -251,6 +265,15 @@ class _WhosCrawlWindowState extends State<_WhosCrawlWindow> {
   final _actressLimitCtrl = TextEditingController();
   final _fullActressLimitCtrl = TextEditingController();
   final _threadsCtrl = TextEditingController();
+  final _toolCmdCtrl = TextEditingController();
+  Set<String> _installedTools = const {};
+  bool _toolRunning = false;
+  bool _importRunning = false;
+  String _lastScriptName = '';
+  String _lastScriptSource = '';
+  GenericScriptPlan? _lastScriptPlan;
+  int _scriptPages = 1;
+  bool _scriptStopRequested = false;
   final _logScroll = ScrollController();
   final _watch = Stopwatch();
   Timer? _ticker;
@@ -281,6 +304,7 @@ class _WhosCrawlWindowState extends State<_WhosCrawlWindow> {
       _actressLimitCtrl,
       _fullActressLimitCtrl,
       _threadsCtrl,
+      _toolCmdCtrl,
     ]) {
       c.dispose();
     }
@@ -314,7 +338,14 @@ class _WhosCrawlWindowState extends State<_WhosCrawlWindow> {
     } catch (_) {
       // 站点清单读不出来就只剩 whos 本站一项。
     }
+    var installedTools = const <String>{};
+    try {
+      installedTools = await CrawlerToolRuntime().installedTools();
+    } catch (_) {
+      // 工具目录读不出来按没装显示，不挡窗。
+    }
     if (!mounted) return;
+    _installedTools = installedTools;
     setState(() {
       _settings = settings;
       _saveDir = dir;
@@ -485,6 +516,9 @@ class _WhosCrawlWindowState extends State<_WhosCrawlWindow> {
                         _buildRunningSummary()
                       else
                         _buildSettingsZone(running),
+                      _buildScriptActions(),
+                      const SizedBox(height: 10),
+                      _buildToolTerminal(),
                       const SizedBox(height: 10),
                       _buildLogBox(height: running ? 250 : 170),
                     ],
@@ -922,7 +956,8 @@ class _WhosCrawlWindowState extends State<_WhosCrawlWindow> {
           style: const TextStyle(fontSize: 12, color: Color(0xFF333333)),
         ),
         const Text(
-          '库文件就一个：whos女优库.db（＋同名 .sql），越爬越全、再爬只并入不覆盖。',
+          '库文件就一个：whos女优库.db（＋同名 .sql），越爬越全、再爬只并入不覆盖。'
+          '原爬虫、Termux 工具与导入脚本保存的文件都统一存这个路径。',
           style: TextStyle(fontSize: 12, color: Color(0xFF666666)),
         ),
         if (_notice != null) ...[
@@ -1090,6 +1125,619 @@ class _WhosCrawlWindowState extends State<_WhosCrawlWindow> {
     );
   }
 
+  /// Termux 爬虫工具区（2026-12-18 用户令：Termux 爬虫工具
+  /// 合并到 app 爬虫工具里）：市场装的工具（curl/sqlite3/
+  /// git/openssl 等）在这里直接跑，输出进下方爬取日志框；
+  /// curl 同时已并入爬取取页链（装了优先真 curl 取页）。
+  /// 没装的工具明示去插件市场「爬虫工具」专区装，不假装能跑。
+  Widget _buildToolTerminal() {
+    final installed = _installedTools;
+    final names = kCrawlerToolCatalog.keys
+        .map((n) => installed.contains(n) ? '$n✓' : '$n未装')
+        .join('  ');
+    return XpInsetPanel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Termux 爬虫工具',
+            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            names,
+            style: const TextStyle(fontSize: 12, color: Color(0xFF666666)),
+          ),
+          Text(
+            '不用输命令：导入 py/js 直接自动运行，缺工具/依赖自动安装续跑。'
+            '保存文件统一：原爬虫与 Termux 工具/脚本'
+            '都存同一个保存路径${_saveDir.isEmpty ? '' : '（$_saveDir）'}，'
+            '相对路径写的文件也落那里，不进内部目录。',
+            style: const TextStyle(fontSize: 12, color: Color(0xFF666666)),
+          ),
+          for (final line in kCrawlerCommonEnv)
+            Text(
+              line,
+              style: const TextStyle(fontSize: 11.5, color: Color(0xFF888888)),
+            ),
+          const Text(
+            'TVBox 蜘蛛点顶栏「导入py一键爬」注册自检后开爬；'
+            'Termux 命令行 py 导入即自动爬最近更新，分类/搜索按钮切换；'
+            '通用 .js 导入即自动跑，依赖官方优先自动装。',
+            style: TextStyle(fontSize: 11.5, color: Color(0xFF888888)),
+          ),
+          const SizedBox(height: 6),
+          TextField(
+            key: const ValueKey('whos-tool-cmd'),
+            controller: _toolCmdCtrl,
+            style: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
+            decoration: const InputDecoration(
+              isDense: true,
+              hintText: '如 curl --version / sqlite3 --version（点顶栏 Termux运行）',
+              border: OutlineInputBorder(),
+            ),
+            onSubmitted: (_) => unawaited(_runToolCommand()),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _runToolCommand() async {
+    final input = _toolCmdCtrl.text.trim();
+    if (input.isEmpty || _toolRunning) return;
+    ({String tool, List<String> args}) parsed;
+    try {
+      parsed = parseCrawlerToolCommand(input);
+    } on FormatException catch (e) {
+      _service.appendLog('工具命令没跑：${e.message}');
+      return;
+    }
+    setState(() => _toolRunning = true);
+    if (!await _ensureToolAuto(parsed.tool)) {
+      if (mounted) setState(() => _toolRunning = false);
+      return;
+    }
+    _service.appendLog('\$ $input');
+    try {
+      final saveDir = _saveDir.isEmpty
+          ? await WhosSavePath.resolveDir()
+          : _saveDir;
+      final result = await CrawlerToolRuntime().run(
+        parsed.tool,
+        parsed.args,
+        timeout: const Duration(seconds: 60),
+        workDir: saveDir,
+      );
+      if (result.savedFiles.isNotEmpty) {
+        _service.appendLog('保存文件已统一落到 $saveDir：${result.savedFiles.join('、')}');
+      }
+      final out = result.output.trim();
+      for (final line in out.split('\n').take(60)) {
+        if (line.trim().isNotEmpty) _service.appendLog(line);
+      }
+      _service.appendLog(
+        result.ok
+            ? '工具 ${parsed.tool} 跑完'
+            : '工具 ${parsed.tool} 退出码 ${result.exitCode}',
+      );
+      final refreshed = await CrawlerToolRuntime().installedTools();
+      if (mounted) setState(() => _installedTools = refreshed);
+    } catch (e) {
+      _service.appendLog(
+        '工具 ${parsed.tool} 运行失败：${e.toString().split('\n').first}',
+      );
+    } finally {
+      if (mounted) setState(() => _toolRunning = false);
+    }
+  }
+
+  /// 导入 py 一键爬（2026-12-18 用户令：支持 Termux/TVBox
+  /// py 导入一键运行免输命令）：选 .py → 校验 Spider →
+  /// 依赖计划明示 → 注册 → 选中目标站 → 自检分类/列表 →
+  /// 自动开爬。任一步失败停在日志说明，不注册坏站不开爬。
+  Future<void> _importPyOneClick() async {
+    if (_importRunning) return;
+    setState(() => _importRunning = true);
+    try {
+      final picked = await pickTextFile(label: 'Python 蜘蛛', extensions: ['py']);
+      if (picked == null) return;
+      final name = picked.name.replaceAll(
+        RegExp(r'\.py$', caseSensitive: false),
+        '',
+      );
+      if (picked.content.length > 8 * 1024 * 1024) {
+        _service.appendLog('导入py：文件超过 8MB，疑似选错文件，已拦下。');
+        return;
+      }
+      _service.appendLog('导入py：${picked.name}，先校验…');
+      final validation = await PyBridge.validate(picked.content);
+      if (validation == null) {
+        _service.appendLog('导入py：当前包无 Python 桥，跑不了蜘蛛。');
+        return;
+      }
+      if (!validation.hasSpider) {
+        // 通用 Termux 脚本（无 Spider 类）：识别类型后直接
+        // 自动运行爬虫，随包 Python 优先、缺依赖自动装续跑。
+        _service.appendLog('导入py：没有 class Spider，是 Termux/通用脚本，直接自动运行…');
+        await _runGenericScript(picked.name, picked.content);
+        return;
+      }
+      if (!validation.ok) {
+        _service.appendLog('导入py：校验没过：${validation.error}');
+        return;
+      }
+      if (validation.mode == 'playOnly') {
+        _service.appendLog('导入py：只有播放方法（playOnly），爬不了分类列表，已拦下。');
+        return;
+      }
+      final plan = pyDependencyPlanOf(picked.content);
+      if (plan.autoInstall.isNotEmpty) {
+        _service.appendLog(
+          '导入py：缺纯Python依赖 ${plan.autoInstall.join('、')}（随整包集成口径，运行时缺了会降级）',
+        );
+      }
+      if (plan.nativeOnly.isNotEmpty) {
+        _service.appendLog('导入py：原生依赖 ${plan.nativeOnly.join('；')}');
+      }
+      if (plan.unknown.isNotEmpty) {
+        _service.appendLog('导入py：不认识的模块 ${plan.unknown.join('、')}，运行时可能缺依赖');
+      }
+      final outcomes = await SourceRegistry.instance.addPyImportBatch([
+        PyImportBatchItem(
+          name: name,
+          source: picked.content,
+          fileBaseName: name,
+        ),
+      ]);
+      final entry = outcomes.firstOrNull?.entry;
+      if (entry == null) {
+        _service.appendLog('导入py：注册失败：${outcomes.firstOrNull?.error ?? '未知'}');
+        return;
+      }
+      _service.appendLog('导入py：已注册站「${entry.name}」，自检分类/列表…');
+      final path = entry.extra['path']?.toString() ?? '';
+      final home = await PyBridge.call(path, {
+        'action': 'categories',
+        'extend': '',
+        'siteKey': entry.id,
+      }, stepTimeout: const Duration(seconds: 45));
+      final cats = parseTvboxCategories(home);
+      var items = parseTvboxItems(home);
+      _service.appendLog('导入py：自检分类 ${cats.length} 个、首页条目 ${items.length} 条');
+      if (items.isEmpty && cats.isNotEmpty) {
+        final page = await PyBridge.call(path, {
+          'action': 'catalog',
+          'category': cats.first.id,
+          'page': 1,
+          'extend': '',
+          'siteKey': entry.id,
+        }, stepTimeout: const Duration(seconds: 45));
+        items = parseTvboxItems(page);
+        _service.appendLog('导入py：首分类「${cats.first.name}」列表 ${items.length} 条');
+      }
+      if (cats.isEmpty && items.isEmpty) {
+        _service.appendLog('导入py：自检没拿到分类和列表，不开爬（站已注册，可在站点列表里查）。');
+        return;
+      }
+      // 刷新目标清单并选中新站；清单里找不到（门禁/类型判读）
+      // 就手工插入，保证选得中能爬。
+      var sites = await loadDefaultWhosCrawlTargetSites();
+      if (!sites.any((e) => e.id == entry.id)) {
+        sites = [
+          ...sites,
+          WhosCrawlTargetSite(
+            id: entry.id,
+            name: entry.name,
+            engine: WhosCrawlEngine.python,
+          ),
+        ];
+      }
+      if (!mounted) return;
+      setState(() {
+        _targetSites = sites;
+        _settings.targetSiteId = entry.id;
+        _settings.targetSiteName = entry.name;
+        _settings.targetEngine = WhosCrawlEngine.python;
+      });
+      _service.appendLog('导入py：自检通过，自动开爬「${entry.name}」…');
+      await _start();
+    } catch (e) {
+      _service.appendLog('导入py失败：${_humanError(e)}');
+    } finally {
+      if (mounted) setState(() => _importRunning = false);
+    }
+  }
+
+  /// 导入通用脚本一键跑：.js 走 node、.py 通用脚本走 python
+  /// 工具包，免输命令，输出进日志框。
+  Future<void> _importScriptOneClick() async {
+    if (_importRunning) return;
+    setState(() => _importRunning = true);
+    try {
+      final picked = await pickTextFile(
+        label: '爬虫脚本',
+        extensions: ['js', 'py'],
+      );
+      if (picked == null) return;
+      await _runGenericScript(picked.name, picked.content);
+    } catch (e) {
+      _service.appendLog('导入脚本失败：${_humanError(e)}');
+    } finally {
+      if (mounted) setState(() => _importRunning = false);
+    }
+  }
+
+  /// 缺工具自动装（官方优先、市场镜像兜底），装完自动续跑，
+  /// 用户不去市场手动装、不输命令。
+  Future<bool> _ensureToolAuto(String tool) async {
+    if (_installedTools.contains(tool)) return true;
+    _service.appendLog('缺工具 $tool，正在自动下载安装（不用去市场、不用输命令）…');
+    _service.appendLog(kCrawlerDepSources);
+    final outcome = await PluginMarketStore.instance.ensureCrawlerTool(
+      tool,
+      onLog: _service.appendLog,
+    );
+    final refreshed = await CrawlerToolRuntime().installedTools();
+    if (mounted) setState(() => _installedTools = refreshed);
+    if (!outcome.ok) {
+      _service.appendLog(outcome.message);
+      return false;
+    }
+    _service.appendLog('${outcome.message}，自动继续运行');
+    return true;
+  }
+
+  String _humanError(Object e) {
+    var text = e.toString().split('\n').first;
+    text = text.replaceFirst('Bad state: ', '');
+    text = text.replaceFirst('StateError: ', '');
+    return text;
+  }
+
+  /// 导入通用脚本直接自动运行爬虫（2026-12-18 用户定版：
+  /// 导入这类 Termux py 直接自动运行，不停在校验/缺工具/
+  /// 打印帮助，全程零命令）：
+  /// - Termux argparse 类：自动选默认爬取动作（update 最近
+  ///   更新带详情+播放）立即开爬，子命令按钮供切换；
+  /// - 纯标准库/随包依赖 py：随包 Chaquopy 直接跑，不下载
+  ///   任何依赖（reny_crawler.py 即此类）；
+  /// - 缺纯 Python 包：PyPI 官方自动装续跑；缺工具：Termux
+  ///   官方优先自动装续跑；js 缺 node/模块同理自动装。
+  Future<void> _runGenericScript(
+    String name,
+    String source, {
+    String? command,
+    String keyword = '',
+  }) async {
+    final saveDir = _saveDir.isEmpty
+        ? await WhosSavePath.resolveDir()
+        : _saveDir;
+    final isPy = name.toLowerCase().endsWith('.py');
+    final plan = isPy ? genericScriptPlanOf(source) : null;
+    if (mounted) {
+      setState(() {
+        _lastScriptName = name;
+        _lastScriptSource = source;
+        _lastScriptPlan = plan;
+        _scriptStopRequested = false;
+      });
+    }
+    final cmd = command ?? plan?.defaultCommand ?? '';
+    final args =
+        plan?.argsFor(cmd, saveDir, pages: _scriptPages, keyword: keyword) ??
+        const <String>[];
+    if (plan != null && plan.isArgparseCli) {
+      _service.appendLog(
+        '识别为 Termux 命令行爬虫（子命令 ${plan.subcommands.keys.join('/')}），'
+        '自动运行「${plan.labelOf(cmd)}」$_scriptPages 页，'
+        '保存统一落到 $saveDir${plan.hasDbOption ? '/${plan.dbFile}' : ''}',
+      );
+    } else {
+      _service.appendLog('一键运行脚本：$name，保存统一落到 $saveDir');
+    }
+    if (isPy) {
+      await _runGenericPy(name, source, saveDir, args);
+    } else {
+      await _runGenericJs(name, source, saveDir);
+    }
+    final refreshed = await CrawlerToolRuntime().installedTools();
+    if (mounted) setState(() => _installedTools = refreshed);
+  }
+
+  Future<void> _runGenericPy(
+    String name,
+    String source,
+    String saveDir,
+    List<String> args,
+  ) async {
+    // 依赖检测：随包/标准库零下载；缺纯 Python 包 PyPI 自动装。
+    final depPlan = pyDependencyPlanOf(source);
+    final extraPaths = <String>[];
+    if (depPlan.autoInstall.isEmpty &&
+        depPlan.nativeOnly.isEmpty &&
+        depPlan.unknown.isEmpty) {
+      _service.appendLog('依赖检测：纯标准库/随包库齐全，零依赖下载，直接运行');
+    } else {
+      _service.appendLog(kCrawlerDepSources);
+      if (depPlan.autoInstall.isNotEmpty) {
+        final path = await CrawlerToolRuntime().ensurePyPackages(
+          depPlan.autoInstall,
+          onLog: _service.appendLog,
+        );
+        if (path != null) extraPaths.add(path);
+      }
+      for (final native in depPlan.nativeOnly) {
+        _service.appendLog('原生依赖 $native');
+      }
+      if (depPlan.unknown.isNotEmpty) {
+        _service.appendLog(
+          '不认识的模块 ${depPlan.unknown.join('、')}，先直接跑，'
+          '报错缺哪个就自动装哪个',
+        );
+      }
+    }
+    // 随包 Chaquopy 优先直跑（实时日志轮询）。
+    final logFile =
+        '$saveDir/.crawler_script_${DateTime.now().millisecondsSinceEpoch}.log';
+    var streamed = 0;
+    var streaming = true;
+    () async {
+      while (streaming) {
+        await Future<void>.delayed(const Duration(seconds: 2));
+        try {
+          final file = File(logFile);
+          if (await file.exists()) {
+            final text = await file.readAsString();
+            if (text.length > streamed) {
+              for (final line in text.substring(streamed).split('\n')) {
+                if (line.trim().isNotEmpty) _service.appendLog(line);
+              }
+              streamed = text.length;
+            }
+          }
+        } catch (_) {}
+      }
+    }();
+    final bundled = await PyBridge.runGenericScript(
+      name,
+      source,
+      workDir: saveDir,
+      args: args,
+      extraPaths: extraPaths,
+      logFile: logFile,
+    );
+    streaming = false;
+    if (bundled != null) {
+      if (streamed == 0) {
+        for (final line in bundled.output.trim().split('\n').take(80)) {
+          if (line.trim().isNotEmpty) _service.appendLog(line);
+        }
+      }
+      final missing = missingModuleOf(bundled.output);
+      if (!bundled.ok && missing != null && !_scriptStopRequested) {
+        _service.appendLog('随包环境缺模块 $missing，自动安装依赖后继续运行…');
+        final pkg = kPyModulePackages[missing] ?? missing;
+        final path = await CrawlerToolRuntime().ensurePyPackages([
+          pkg,
+        ], onLog: _service.appendLog);
+        if (path != null) {
+          final retry = await PyBridge.runGenericScript(
+            name,
+            source,
+            workDir: saveDir,
+            args: args,
+            extraPaths: [...extraPaths, path],
+          );
+          if (retry != null) {
+            for (final line in retry.output.trim().split('\n').take(80)) {
+              if (line.trim().isNotEmpty) _service.appendLog(line);
+            }
+            _service.appendLog(
+              retry.ok
+                  ? '脚本 $name 跑完，数据已落 $saveDir'
+                  : '脚本 $name 退出码 ${retry.exitCode}',
+            );
+            return;
+          }
+        }
+        _service.appendLog('模块 $missing 自动装不上，改走 python 工具包继续运行…');
+      } else {
+        _service.appendLog(
+          bundled.ok
+              ? '脚本 $name 跑完，数据已落 $saveDir'
+              : '脚本 $name 退出码 ${bundled.exitCode}（进度已落库，可点继续断点续爬）',
+        );
+        return;
+      }
+    } else {
+      _service.appendLog('当前包随包 Python 直跑通道未就绪，自动装 python 工具包继续运行…');
+    }
+    // 工具包路：自动装 python 后续跑同一动作。
+    if (!await _ensureToolAuto('python')) return;
+    final result = await CrawlerToolRuntime().runScriptFile(
+      name,
+      source,
+      workDir: saveDir,
+      args: args,
+      extraPyPaths: extraPaths,
+      onOutput: _service.appendLog,
+    );
+    if (result.savedFiles.isNotEmpty) {
+      _service.appendLog('保存文件已统一落到 $saveDir：${result.savedFiles.join('、')}');
+    }
+    _service.appendLog(
+      result.ok
+          ? '脚本 $name 跑完，数据已落 $saveDir'
+          : '脚本 $name 退出码 ${result.exitCode}（进度已落库，可点继续断点续爬）',
+    );
+  }
+
+  Future<void> _runGenericJs(String name, String source, String saveDir) async {
+    final modules = jsRequireModules(source);
+    if (modules.isNotEmpty) {
+      _service.appendLog(kCrawlerDepSources);
+      await CrawlerToolRuntime().ensureNodeModules(
+        modules,
+        saveDir,
+        onLog: _service.appendLog,
+      );
+    }
+    if (!await _ensureToolAuto('node')) return;
+    var result = await CrawlerToolRuntime().runScriptFile(
+      name,
+      source,
+      workDir: saveDir,
+      onOutput: _service.appendLog,
+    );
+    final missing = missingModuleOf(result.output);
+    if (!result.ok && missing != null && !_scriptStopRequested) {
+      _service.appendLog('缺 JS 模块 $missing，自动安装后继续运行…');
+      await CrawlerToolRuntime().ensureNodeModules(
+        [missing],
+        saveDir,
+        onLog: _service.appendLog,
+      );
+      result = await CrawlerToolRuntime().runScriptFile(
+        name,
+        source,
+        workDir: saveDir,
+        onOutput: _service.appendLog,
+      );
+    }
+    if (result.savedFiles.isNotEmpty) {
+      _service.appendLog('保存文件已统一落到 $saveDir：${result.savedFiles.join('、')}');
+    }
+    _service.appendLog(
+      result.ok
+          ? '脚本 $name 跑完，数据已落 $saveDir'
+          : '脚本 $name 退出码 ${result.exitCode}',
+    );
+  }
+
+  /// 子命令按钮行：导入 Termux 脚本后常驻，点按钮切换动作
+  /// （分类/最近更新/分类爬/搜索），页数简单选择，停止/继续
+  /// 断点续爬（数据落统一保存目录的库里，续跑不重爬旧页）。
+  Widget _buildScriptActions() {
+    final plan = _lastScriptPlan;
+    if (_lastScriptName.isEmpty) return const SizedBox.shrink();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SizedBox(height: 10),
+        XpInsetPanel(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '已导入脚本：$_lastScriptName（点按钮切换动作，不用输命令）',
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 13,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  if (plan != null)
+                    for (final cmd in plan.subcommands.keys)
+                      XpSilverButton(
+                        label: plan.labelOf(cmd),
+                        width: 116,
+                        enabled: !_importRunning,
+                        onTap: () => unawaited(_runScriptCommand(cmd)),
+                        buttonKey: ValueKey('whos-script-$cmd'),
+                      ),
+                  for (final pages in const [1, 3, 5])
+                    XpSilverButton(
+                      label: _scriptPages == pages ? '$pages页✓' : '$pages页',
+                      width: 72,
+                      onTap: () => setState(() => _scriptPages = pages),
+                    ),
+                  if (_importRunning)
+                    XpSilverButton(
+                      label: '停止',
+                      width: 96,
+                      onTap: () => unawaited(_stopScript()),
+                      buttonKey: const ValueKey('whos-script-stop'),
+                    )
+                  else
+                    XpSilverButton(
+                      label: '继续爬取',
+                      width: 116,
+                      onTap: () => unawaited(
+                        _runScriptCommand(plan?.defaultCommand ?? ''),
+                      ),
+                      buttonKey: const ValueKey('whos-script-continue'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _runScriptCommand(String cmd) async {
+    if (_importRunning || _lastScriptSource.isEmpty) return;
+    var keyword = '';
+    if (cmd == 'cat' || cmd == 'search' || cmd == 'info' || cmd == 'play') {
+      final hint = switch (cmd) {
+        'cat' => '输入分类 id（先点看分类查 id）',
+        'search' => '输入搜索关键词',
+        _ => '输入条目 id',
+      };
+      final input = await _promptText(hint);
+      if (input == null || input.trim().isEmpty) return;
+      keyword = input.trim();
+    }
+    setState(() => _importRunning = true);
+    try {
+      await _runGenericScript(
+        _lastScriptName,
+        _lastScriptSource,
+        command: cmd,
+        keyword: keyword,
+      );
+    } catch (e) {
+      _service.appendLog('脚本运行失败：${_humanError(e)}');
+    } finally {
+      if (mounted) setState(() => _importRunning = false);
+    }
+  }
+
+  Future<void> _stopScript() async {
+    setState(() => _scriptStopRequested = true);
+    await CrawlerToolRuntime().cancelRunning();
+    _service.appendLog('已请求停止：工具进程立即停，随包脚本本轮结束后停，进度已落库可继续');
+  }
+
+  Future<String?> _promptText(String hint) async {
+    final controller = TextEditingController();
+    final result = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(hint, style: const TextStyle(fontSize: 15)),
+        content: TextField(controller: controller, autofocus: true),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, controller.text),
+            child: const Text('开始'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    return result;
+  }
+
   Widget _buildLogBox({double height = 170}) {
     return Container(
       key: const ValueKey('whos-log-box'),
@@ -1133,8 +1781,13 @@ class _WhosCrawlWindowState extends State<_WhosCrawlWindow> {
     );
   }
 
+  /// 顶栏统一按钮行（2026-12-18 用户令：原爬虫工具和
+  /// Termux 按钮合并）：开始/暂停/取消、导入 py/js 一键、
+  /// Termux 运行全在标题栏下方同一排，不再上下两处各一份。
   Widget _buildButtons(WhosCrawlState state) {
-    return Row(
+    return Wrap(
+      spacing: 8,
+      runSpacing: 6,
       children: [
         if (state.running) ...[
           XpSilverButton(
@@ -1143,7 +1796,6 @@ class _WhosCrawlWindowState extends State<_WhosCrawlWindow> {
             onTap: state.paused ? _service.resume : _service.pause,
             buttonKey: const ValueKey('whos-pause'),
           ),
-          const SizedBox(width: 10),
           XpSilverButton(
             label: '取消爬取',
             width: 116,
@@ -1157,7 +1809,6 @@ class _WhosCrawlWindowState extends State<_WhosCrawlWindow> {
             onTap: () => unawaited(_start()),
             buttonKey: const ValueKey('whos-start'),
           ),
-          const SizedBox(width: 10),
           if (state.hasResumableWork)
             XpSilverButton(
               label: '清空断点',
@@ -1165,6 +1816,27 @@ class _WhosCrawlWindowState extends State<_WhosCrawlWindow> {
               onTap: () => unawaited(_confirmClearWork()),
             ),
         ],
+        XpSilverButton(
+          label: _importRunning ? '导入运行中…' : '导入py一键爬',
+          width: 128,
+          enabled: !_importRunning,
+          onTap: () => unawaited(_importPyOneClick()),
+          buttonKey: const ValueKey('whos-import-py'),
+        ),
+        XpSilverButton(
+          label: '导入js一键跑',
+          width: 128,
+          enabled: !_importRunning,
+          onTap: () => unawaited(_importScriptOneClick()),
+          buttonKey: const ValueKey('whos-import-js'),
+        ),
+        XpSilverButton(
+          label: _toolRunning ? '运行中…' : 'Termux运行',
+          width: 116,
+          enabled: !_toolRunning,
+          onTap: () => unawaited(_runToolCommand()),
+          buttonKey: const ValueKey('whos-tool-run'),
+        ),
         // 最小化/关闭不在按钮行再放文字钮：标题栏自带
         // — / ✕（whos-minimize / whos-close），用户 2026-12-05
         // 点名重复设计，只留标题栏那套。

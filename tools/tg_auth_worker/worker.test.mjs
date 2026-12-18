@@ -1,7 +1,7 @@
 // Worker 逻辑单测：node --test worker.test.mjs（KV/TG/GitHub 全 mock）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { assignCert, handleRequest, injectPackageAuth, injectPackageAuthStream, isInChat, latestRelease, mpCron, PANEL_HTML, parseApkSigningBlock, releaseNotesExcerpt, verifyInitData, verifyInitDataDetailed } from './worker.js';
+import { assignCert, deviceSecretHash, handleRequest, pickOfficialApk, injectPackageAuth, injectPackageAuthStream, isInChat, latestRelease, mpCron, PANEL_HTML, parseApkSigningBlock, releaseNotesExcerpt, verifyInitData, verifyInitDataDetailed } from './worker.js';
 
 function makeKv() {
   const map = new Map();
@@ -309,9 +309,11 @@ test('Mini App：/panel 页面路由四页签', async () => {
   // 皇帝频道入口卡（订阅中心）：文案+频道链接齐。
   assert.ok(html.includes('皇帝频道 · 写源成品推送'));
   assert.ok(html.includes('https://t.me/+Id3ju1lRw14xMDA1'));
-  // 面板点下载最新版直接弹下载地址（不私发）；网页版入口在下面。
+  // 面板点下载最新版弹窗给链接（不私发、不走公开直链口）；
+  // 网页版入口在下面。
   assert.ok(html.includes('下载最新版'));
-  assert.ok(html.includes('/dl/latest'));
+  assert.ok(html.includes('dl-modal'));
+  assert.ok(!html.includes('/dl/latest'));
   assert.ok(!html.includes('私发失败'));
   assert.ok(html.indexOf('下载最新版') < html.indexOf('网页版'));
   assert.ok(html.includes('openWebPanel'));
@@ -382,10 +384,11 @@ test('/api/panel：验签后回绑定/站点/动态最新 Release 并缓存', as
   assert.equal(data.bound, false);
   assert.ok(data.sites.length >= 3);
   assert.equal(data.release.tag, 'v2026.12.96');
-  // 恢复原方式：公开正式版直链照常下发，机器人只下载。
+  // 面板载荷不带下载链接：链接只在点下载时弹窗给出。
   assert.equal(data.release.apk.name, 'hongmeng-2026.12.96.apk');
-  assert.match(data.release.apk.url, /releases\/download/);
-  assert.match(data.release.page_url, /releases\/tag/);
+  assert.equal(data.release.apk.url, undefined);
+  assert.equal(data.release.page_url, undefined);
+  assert.ok(!JSON.stringify(data.release).includes('releases/download'));
   assert.equal(data.release.sha256, 'abc123');
   assert.equal(data.release.dynamic, true);
 
@@ -421,14 +424,13 @@ test('命令菜单：/mydev /status /download /panel /help', async () => {
 
   assert.match((await cmd('/status')).text, /在鸿蒙群内/);
   const dl = await cmd('/download');
-  // 机器人只下载：直接给最新版官方签名包，不选设备/架构。
+  // 机器人私聊不发下载链接，只引导打开面板弹窗拿链接。
   assert.match(dl.text, /最新版 v2026\.12\.96/);
-  assert.match(dl.text, /官方签名整包/);
-  assert.match(dl.text, /打开软件自动注册鉴权/);
+  assert.match(dl.text, /下载链接只在机器人网页面板里弹出/);
   assert.ok(!dl.text.includes('v2026.12.95'));
+  assert.ok(!JSON.stringify(dl).includes('releases/download'));
   const dlBtns = dl.reply_markup.inline_keyboard.flat();
-  assert.ok(dlBtns.some((b) => b.text === '下载安装包' &&
-    /releases\/download/.test(b.url)));
+  assert.ok(dlBtns.some((b) => b.web_app?.url.endsWith('/panel')));
   assert.ok(!dlBtns.some((b) => String(b.callback_data ?? '').startsWith('dl_')));
   const panel = await cmd('/panel');
   assert.ok(panel.reply_markup.keyboard.flat()
@@ -542,17 +544,22 @@ test('按钮注册流：面板按钮一键领取+自动复制，机器人按钮�
   assert.ok(grp && !/[A-Z2-9]{10}/.test(grp.payload.text.replace('minsaav_bot', '')));
 });
 
-test('鸿蒙群号自动识别：my_chat_member 存 KV；未识别不锁已绑定', async () => {
+test('鸿蒙群号自动识别：my_chat_member 存 KV；未识别 fail-closed', async () => {
   const { env } = await makeEnv();
   env.TG_AUTH.map.delete('config:chat_id');
+  delete env.CHAT_ID;
   const now = () => 1700000000;
-  // 未识别：已绑定设备 check 放行续期。
+  // 未识别：fail-closed 回 lookup_failed，不放行不删绑定
+  // （旧口径全放行，群外人也能注册绑定）。
   env.TG_AUTH.map.set('device:dev-undiscovered-1',
     JSON.stringify({ tg_id: 42, bound_at: now(), last_seen: now() }));
   let res = await handleRequest(
     req('/check', { device_id: 'dev-undiscovered-1' }), env,
-    { fetch: makeFetch({ memberStatus: 'left' }), now });
-  assert.equal((await res.json()).in_group, true);
+    { fetch: makeFetch({ memberStatus: 'member' }), now });
+  const denied = await res.json();
+  assert.equal(denied.in_group, false);
+  assert.equal(denied.reason, 'lookup_failed');
+  assert.ok(env.TG_AUTH.map.has('device:dev-undiscovered-1'));
   // 机器人进鸿蒙群：webhook 自动识别群号存 KV。
   res = await handleRequest(hook({
     my_chat_member: { chat: { id: -100999888777, type: 'supergroup' } },
@@ -1241,7 +1248,7 @@ test('群里呼唤：鸿蒙群 /menu@机器人 回菜单，别群/@别机器人/
   assert.match(sent.at(-1).payload.text, /鸿蒙群菜单/);
 });
 
-test('发新版群通知：新 tag 发一次防重复，带直下按钮打开软件自动注册', async () => {
+test('发新版群通知：新 tag 发一次防重复，只引导面板不带下载直链', async () => {
   const { env } = await makeEnv();
   const now = 1_700_000_000;
   const sent = [];
@@ -1253,11 +1260,11 @@ test('发新版群通知：新 tag 发一次防重复，带直下按钮打开软
     (m) => /新版本 v2026\.12\.96/.test(m.payload.text || ''));
   assert.equal(notices().length, 1);
   assert.equal(String(notices()[0].payload.chat_id), '-1004456248152');
-  assert.match(notices()[0].payload.text, /下载安装包/);
-  assert.match(notices()[0].payload.text, /打开软件自动注册鉴权/);
+  assert.match(notices()[0].payload.text, /打开面板/);
+  assert.match(notices()[0].payload.text, /群里不发安装包和下载链接/);
   assert.match(JSON.stringify(notices()[0].payload.reply_markup),
-    /下载安装包/);
-  assert.ok(JSON.stringify(notices()[0].payload)
+    /打开面板/);
+  assert.ok(!JSON.stringify(notices()[0].payload)
     .includes('releases/download'));
   // 同一版再打开面板//check 不重复发。
   await handleRequest(req('/api/panel', { initData }), env, deps);
@@ -1272,8 +1279,9 @@ test('发新版群通知：新 tag 发一次防重复，带直下按钮打开软
     device_id: 'device-1234567890abcdef',
   }), env, deps)).json();
   assert.equal(chk.latest.tag, 'v2026.12.96');
-  assert.match(chk.latest.apk_url, /releases\/download/);
-  assert.match(chk.latest.page_url, /releases\/tag/);
+  // 壳更新摘要不带链接，壳只显打开面板入口。
+  assert.equal(chk.latest.apk_url, undefined);
+  assert.equal(chk.latest.page_url, undefined);
   assert.equal(notices().length, 1);
   // 已发出的 /dl/pkg 下载令牌一律失效（链接路撤销）。
   const dl = await handleRequest(
@@ -2104,7 +2112,7 @@ test('个人包注入：签名块加对、尺寸与 CD 偏移修正、可解析�
   assert.deepEqual(streamed, injected);
 });
 
-test('机器人只下载：直发最新版官方签名包，旧按钮不派云构建不签名', async () => {
+test('机器人下载只引导面板：私聊不发链接，旧按钮不派云构建不签名', async () => {
   const { env } = await makeEnv();
   env.GH_BUILD_TOKEN = 'gh-test';
   env.INTERNAL_SECRET = 'internal-secret';
@@ -2123,11 +2131,10 @@ test('机器人只下载：直发最新版官方签名包，旧按钮不派云�
       'dl_sign:1', 'dl_agree', 'dl_ver:v2026.12.95']) {
     await cb(action);
     assert.match(lastMsg().text, /最新版 v2026\.12\.142/);
-    assert.match(lastMsg().text, /官方签名整包/);
-    assert.match(lastMsg().text, /打开软件自动注册鉴权/);
+    assert.match(lastMsg().text, /下载链接只在机器人网页面板里弹出/);
+    assert.ok(!JSON.stringify(lastMsg()).includes('releases/download'));
     assert.ok(lastMsg().reply_markup.inline_keyboard.flat()
-      .some((b) => b.text === '下载安装包' &&
-        /v2026\.12\.142/.test(b.url)));
+      .some((b) => b.web_app?.url.endsWith('/panel')));
   }
   assert.ok(!sent.some((m) => m.url.includes('dispatches')),
     '不派云构建');
@@ -2137,7 +2144,7 @@ test('机器人只下载：直发最新版官方签名包，旧按钮不派云�
   assert.ok(!texts.includes('正在准备个人版本'));
 });
 
-test('面板点下载最新版：机器人私发直下按钮', async () => {
+test('面板点下载最新版：弹窗给链接，机器人不私发；不在群不给链', async () => {
   const { env } = await makeEnv();
   const sent = [];
   const deps = { fetch: makeFetch({ sent }), now: () => 1_700_000_000 };
@@ -2145,29 +2152,86 @@ test('面板点下载最新版：机器人私发直下按钮', async () => {
   const data = await (await handleRequest(
     req('/api/download-personal', { initData }), env, deps)).json();
   assert.equal(data.ok, true);
-  assert.equal(data.sent, true);
   assert.equal(data.tag, 'v2026.12.96');
-  const notice = sent.find((m) =>
-    (m.payload.text ?? '').includes('最新版 v2026.12.96'));
-  assert.ok(notice, '机器人应私发最新版下载');
-  assert.equal(notice.payload.chat_id, 42);
-  assert.ok(notice.payload.reply_markup.inline_keyboard.flat()
-    .some((b) => b.text === '下载安装包' && /releases\/download/.test(b.url)));
-  assert.ok(!sent.some((m) => m.url.includes('dispatches')));
+  assert.match(data.apk.url, /releases\/download/);
+  assert.equal(data.resign, false);
+  assert.match(data.notice.join('\n'), /覆盖安装数据保留/);
+  // 机器人没有私发任何带链接的消息。
+  assert.ok(!sent.some((m) =>
+    JSON.stringify(m.payload).includes('releases/download')));
+  // 不在鸿蒙群：不给链接。
+  const env2 = (await makeEnv()).env;
+  const deps2 = { fetch: makeFetch({ memberStatus: 'left' }),
+    now: () => 1_700_000_000 };
+  const denied = await (await handleRequest(
+    req('/api/download-personal', { initData }), env2, deps2)).json();
+  assert.equal(denied.ok, false);
+  assert.equal(denied.reason, 'not_member');
+  assert.equal(denied.apk, undefined);
 });
 
-test('面板直下 /dl/latest：不查身份 302 到最新版下载地址', async () => {
+test('面板下载弹窗 149 换签名提示：卸载重装/导出备份/鉴权重绑', async () => {
+  const { env } = await makeEnv();
+  const baseFetch = makeFetch({ sent: [] });
+  const fetchImpl = async (url, init = {}) => {
+    if (String(url).includes('per_page')) {
+      return { status: 200, json: async () => [{
+        tag_name: 'v2026.12.149', draft: false,
+        published_at: '2026-12-19T00:00:00Z',
+        html_url: 'https://github.com/x/y/releases/tag/v2026.12.149',
+        body: '更新要点测试',
+        assets: [{ name: 'hmfq-v2026.12.149-arm64.apk',
+          browser_download_url: 'https://github.com/x/y/releases/download/v2026.12.149/app.apk',
+          size: 104857600 }],
+      }] };
+    }
+    return baseFetch(url, init);
+  };
+  const deps = { fetch: fetchImpl, now: () => 1_700_000_000 };
+  const initData = await makeInitData('test-bot-token', { id: 42 }, 1_700_000_000);
+  const data = await (await handleRequest(
+    req('/api/download-personal', { initData }), env, deps)).json();
+  assert.equal(data.ok, true);
+  assert.equal(data.tag, 'v2026.12.149');
+  assert.equal(data.resign, true);
+  const notice = data.notice.join('\n');
+  assert.match(notice, /换签名，不能覆盖安装/);
+  assert.match(notice, /先卸载旧版再装新版/);
+  assert.match(notice, /导出备份/);
+  assert.match(notice, /重新绑定/);
+  assert.match(notice, /不能混装/);
+});
+
+test('群里点下载：只在群里引导面板，不私发不带链接', async () => {
+  const { env } = await makeEnv();
+  const sent = [];
+  const deps = { fetch: makeFetch({ sent }), now: () => 1_700_000_000 };
+  await handleRequest(hook({
+    callback_query: {
+      id: 'cb-group-dl', data: 'download',
+      from: { id: 42 },
+      message: { chat: { id: -1004456248152, type: 'supergroup' } },
+    },
+  }), env, deps);
+  const guide = sent.find((m) =>
+    (m.payload.text ?? '').includes('下载链接只在机器人网页面板里弹出'));
+  assert.ok(guide, '群里应发面板引导');
+  assert.equal(String(guide.payload.chat_id), '-1004456248152');
+  assert.ok(!JSON.stringify(sent.map((m) => m.payload))
+    .includes('releases/download'));
+});
+
+test('公开直链口 /dl/latest 已关：只跳面板不给安装包地址', async () => {
   const { env } = await makeEnv();
   const sent = [];
   const deps = { fetch: makeFetch({ sent }), now: () => 1_700_000_000 };
   const res = await handleRequest(get('/dl/latest'), env, deps);
   assert.equal(res.status, 302);
-  assert.match(res.headers.get('location') ?? '', /releases\/download/);
-  assert.ok(!sent.some((m) => m.url.includes('sendMessage')),
-    '直下不机器人私发');
+  assert.match(res.headers.get('location') ?? '', /\/panel$/);
+  assert.ok(!(res.headers.get('location') ?? '').includes('releases/download'));
 });
 
-test('草稿版不进下载：只发公开正式版', async () => {
+test('草稿版不进下载：引导只报公开正式版最新版', async () => {
   const { env } = await makeEnv();
   env.GH_BUILD_TOKEN = 'gh-test';
   const sent = [];
@@ -2353,4 +2417,126 @@ test('GitHub 限流时 latestRelease 不与 releaseList 无限递归', async () 
   const again = await latestRelease(env, fetch403, () => 1_700_000_030);
   assert.equal(again.tag, null);
   assert.ok(calls <= 2, `负缓存内不应再拉，实际 ${calls}`);
+});
+
+test('直下挑官方包：测试/未签名资产不作官方包，hmfq arm64 优先', () => {
+  const apks = [
+    { name: 'hmys-test-v2026.12.149-arm64.apk', url: 'u-test' },
+    { name: 'app-release-unsigned.apk', url: 'u-unsigned' },
+    { name: 'hmfq-v2026.12.149-arm64.apk', url: 'u-official' },
+  ];
+  assert.equal(pickOfficialApk(apks).url, 'u-official');
+  assert.equal(pickOfficialApk(apks.slice(0, 2)), null);
+});
+
+test('直下滤预发布：最新是预发布时取正式版', async () => {
+  const { env } = await makeEnv();
+  env.GH_BUILD_TOKEN = 'test-token';
+  const rel = (tag, prerelease) => ({
+    tag_name: tag, name: tag, draft: false, prerelease,
+    published_at: '2026-12-17T00:00:00Z',
+    html_url: `https://github.com/x/y/releases/tag/${tag}`,
+    body: '',
+    assets: [{
+      name: `hmfq-${tag}-arm64.apk`,
+      browser_download_url: `https://github.com/x/y/releases/download/${tag}/a.apk`,
+      size: 100,
+    }],
+  });
+  const fetchImpl = async (url) => {
+    if (url.includes('per_page')) {
+      return { status: 200, json: async () => [
+        rel('v2026.12.150', true), rel('v2026.12.149', false)] };
+    }
+    return { status: 404, json: async () => ({}) };
+  };
+  const latest = await latestRelease(env, fetchImpl, () => 1_700_000_000);
+  assert.equal(latest.tag, 'v2026.12.149');
+});
+
+test('注册ID复用认分片池：重开面板不作废旧码', async () => {
+  const { env } = await makeEnv();
+  const now = () => 1_700_000_000;
+  const deps = { fetch: makeFetch(), now };
+  const initData = await makeInitData('test-bot-token', { id: 42 },
+    1_700_000_000);
+  // 分片池：1 片，预置一码已发放给 42 且未过期。
+  env.TG_AUTH.map.set('preset:meta',
+    JSON.stringify({ shards: 1, exp: 0 }));
+  env.TG_AUTH.map.set('preset:shard:0', JSON.stringify({
+    ids: { ABCDEFGHJK: 42, MNPQRSTUVW: 0 },
+    assigned: { ABCDEFGHJK: 1_700_000_000 + 3600 },
+  }));
+  env.TG_AUTH.map.set('regof:42', 'ABCDEFGHJK');
+  const p1 = await (await handleRequest(
+    req('/api/panel', { initData }), env, deps)).json();
+  assert.equal(p1.auto_reg.reg_id, 'ABCDEFGHJK');
+  const shard = JSON.parse(env.TG_AUTH.map.get('preset:shard:0'));
+  assert.equal(shard.ids.ABCDEFGHJK, 42); // 旧码没被作废
+});
+
+test('设备密钥：claim 登记后只凭 device_id 冒充被拒', async () => {
+  const { env } = await makeEnv();
+  const now = () => 1_700_000_000;
+  const deps = { fetch: makeFetch(), now };
+  const device = 'device-secret-test-0001';
+  const secret = 's'.repeat(48);
+  env.TG_AUTH.map.set('reg:ABCDEFGHJK',
+    JSON.stringify({ tg_id: 42, exp: 1_700_000_000 + 3600 }));
+  const claim = await (await handleRequest(req('/bind/claim', {
+    device_id: device, device_secret: secret, reg_id: 'ABCDEFGHJK',
+  }), env, deps)).json();
+  assert.equal(claim.in_group, true);
+  const rec = JSON.parse(env.TG_AUTH.map.get(`device:${device}`));
+  assert.equal(rec.secret_hash, await deviceSecretHash(secret));
+  // 深链泄漏只有 device_id：check 被拒，不下发凭证。
+  const forged = await (await handleRequest(
+    req('/check', { device_id: device }), env, deps)).json();
+  assert.equal(forged.in_group, false);
+  assert.equal(forged.reason, 'bad_device_secret');
+  assert.equal(forged.credential, undefined);
+  // 本机带密钥照常续期。
+  const ok = await (await handleRequest(req('/check', {
+    device_id: device, device_secret: secret,
+  }), env, deps)).json();
+  assert.equal(ok.in_group, true);
+  assert.ok(ok.credential);
+});
+
+test('设备密钥存量登记：带有效凭证首次 check 登记，抢登被挡', async () => {
+  const { env } = await makeEnv();
+  const now = () => 1_700_000_000;
+  const deps = { fetch: makeFetch(), now };
+  const device = 'device-legacy-test-0001';
+  // 存量绑定（无 secret_hash，绑定时间久远）。
+  env.TG_AUTH.map.set(`device:${device}`, JSON.stringify({
+    tg_id: 42, bound_at: 1_600_000_000, last_seen: 1_600_000_000,
+  }));
+  env.TG_AUTH.map.set('tg:42', JSON.stringify({
+    device_id: device, bound_at: 1_600_000_000,
+    last_seen: 1_600_000_000, device_name: '',
+  }));
+  // 攻击者抢先登记自己的密钥：无凭证证明，不登记。
+  const attack = await (await handleRequest(req('/check', {
+    device_id: device, device_secret: 'a'.repeat(48),
+  }), env, deps)).json();
+  assert.equal(attack.in_group, true); // 存量兼容放行
+  assert.equal(
+    JSON.parse(env.TG_AUTH.map.get(`device:${device}`)).secret_hash,
+    undefined);
+  // 本机先拿凭证（老壳路），再带密钥+凭证登记。
+  const secret = 'b'.repeat(48);
+  const enrolled = await (await handleRequest(req('/check', {
+    device_id: device, device_secret: secret,
+    credential: attack.credential,
+  }), env, deps)).json();
+  assert.equal(enrolled.in_group, true);
+  assert.equal(
+    JSON.parse(env.TG_AUTH.map.get(`device:${device}`)).secret_hash,
+    await deviceSecretHash(secret));
+  // 登记后攻击者密钥被拒。
+  const forged = await (await handleRequest(req('/check', {
+    device_id: device, device_secret: 'a'.repeat(48),
+  }), env, deps)).json();
+  assert.equal(forged.reason, 'bad_device_secret');
 });

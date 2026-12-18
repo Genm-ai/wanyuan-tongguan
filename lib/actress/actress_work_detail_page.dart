@@ -23,6 +23,7 @@ import '../services/drama_playback.dart' show DramaPlaySource;
 import '../services/episode_source_cache.dart' show EpisodeSource;
 import '../services/library_store.dart' show LibraryStore;
 import '../services/shelf_store.dart' show ShelfStore;
+import '../services/fixad_m3u8.dart' show FixAdService;
 import '../services/local_media_proxy.dart' show LocalMediaProxy;
 import '../services/native_player.dart' show NativePlayer;
 import '../services/play_route_save.dart';
@@ -119,11 +120,24 @@ class _Line {
   Future<ActressPlayTarget?> resolve() {
     final current = target;
     if (current != null) return Future.value(current);
-    return resolveFuture ??= () async {
-      final found = await resolver?.call();
-      if (found != null) target = found;
-      return found;
+    final existing = resolveFuture;
+    if (existing != null) return existing;
+    late final Future<ActressPlayTarget?> future;
+    future = () async {
+      try {
+        final found = await resolver?.call();
+        if (found != null) target = found;
+        return found;
+      } catch (_) {
+        // 失败不许把拒绝期约永久缓存：一次超时/被墙后，
+        // 换线、重试、后补线再问这条线必须能真重搜（此前
+        // resolveFuture 恒回同一份拒绝，整页会话内这条线
+        // 永久判死，只有手动重试清主线期约才救得回）。
+        if (identical(resolveFuture, future)) resolveFuture = null;
+        rethrow;
+      }
     }();
+    return resolveFuture = future;
   }
 }
 
@@ -675,7 +689,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
         // 必挂，在线备选反而抢了首选——292MY-997 定根）。
         final playUrls = [
           for (final row in (item['playUrls'] as List? ?? const []))
-            if (isDirectPlayUrl(row.toString())) row.toString(),
+            if (isDirectPlayUrl(_playUrlText(row))) _playUrlText(row),
         ];
         _lines
           ..clear()
@@ -804,16 +818,37 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
         _Line(id: 'local-by-code', label: '本地', resolver: _resolveLocalByCode),
       );
     }
+    // 本地优先不后台搜在线（2026-12-17 用户令）：本地直链
+    // 在场、或本地按番号反查还没落定（在线/番号入口，库
+    // 里可能就有直链）、或书架保存链接已带入时，在线线只
+    // 留 resolver 作播死换线备选，不开页就白搜被墙站点。
+    // 本地/保存落定无果后由 _playBest 的优先门放行后台搜。
+    final hasLocalDirect = _lines.any(
+      (line) => line.id.startsWith('local-') && line.target != null,
+    );
+    final hasLocalResolver = _lines.any(
+      (line) =>
+          line.id.startsWith('local-') &&
+          line.target == null &&
+          line.resolver != null,
+    );
+    final hasSavedUrl = widget.savedRoute?.hasSavedUrl ?? false;
+    final holdOnlineSearch = hasLocalDirect || hasLocalResolver || hasSavedUrl;
     for (final line in _lines) {
+      if (holdOnlineSearch && !line.id.startsWith('local-')) continue;
       if (line.resolver != null && line.status == _LineStatus.searching) {
         unawaited(_runLineSearch(line));
       }
     }
-    // 后补线开页即后台现拉（resolve 期约已缓存，_playBest
-    // 等它时不重复取）。
-    for (final line in _lateLines) {
-      if (line.resolver != null && line.status == _LineStatus.searching) {
-        unawaited(_runLineSearch(line));
+    // 后补线（MJV 现拉）同口径：本地/保存优先未落定前不
+    // 后台现拉（此前无条件开拉，本地在场也白跑 45 秒链）；
+    // 放行后开拉，resolve 期约已缓存，_playBest 等它时不
+    // 重复取。主竞速全灭时 _waitLateWinner 也会现拉兜底。
+    if (!holdOnlineSearch) {
+      for (final line in _lateLines) {
+        if (line.resolver != null && line.status == _LineStatus.searching) {
+          unawaited(_runLineSearch(line));
+        }
       }
     }
     // 线路缓存入池（2026-11-29 对齐火蚁）：上次搜线真播成
@@ -884,6 +919,19 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     }
     // 搜线落定即重挑自动预约（新候选可能更优）。
     _refreshAutoReservation();
+  }
+
+  /// 本地/保存优先门落定无果后放行在线后台搜（含后补
+  /// 线）：只起还没起跑的线，已在飞/已落定的不重复搜。
+  void _kickOnlineSearches() {
+    for (final line in [..._lines, ..._lateLines]) {
+      if (line.resolver != null &&
+          line.target == null &&
+          line.status == _LineStatus.searching &&
+          line.resolveFuture == null) {
+        unawaited(_runLineSearch(line));
+      }
+    }
   }
 
   /// 线路分层（与 _playBest 竞速分层同口径）：数据库线路
@@ -999,7 +1047,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
       if (direct['ok'] == true && direct['item'] is Map) {
         final item = Map<String, dynamic>.from(direct['item'] as Map);
         for (final row in (item['playUrls'] as List? ?? const [])) {
-          final url = row.toString();
+          final url = _playUrlText(row);
           if (isDirectPlayUrl(url)) return ActressPlayTarget(url);
         }
       }
@@ -1047,7 +1095,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     }
     final urls = [
       for (final row in (item['playUrls'] as List? ?? const []))
-        if (isDirectPlayUrl(row.toString())) row.toString(),
+        if (isDirectPlayUrl(_playUrlText(row))) _playUrlText(row),
     ];
     if (urls.isEmpty) return null;
     return ActressPlayTarget(urls.first);
@@ -2080,6 +2128,20 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   bool _isLocalDirectLine(_Line line, ActressPlayTarget target) =>
       line.id.startsWith('local-') && isDirectPlayUrl(target.url);
 
+  /// 库内 playUrls 行取地址：本地库回字符串，远程分片旧形
+  /// 回 {url, from} 映射——两种都认（2026-12-17 本地数据
+  /// 库不能播放定根：远程形被当字符串判直链全过滤，本地
+  /// 线一条进不了竞速）。远程端已对齐字符串形，这里留双
+  /// 认挡存量缓存/旧分片。
+  static String _playUrlText(Object? row) {
+    if (row is Map) {
+      return (row['url'] ?? row['play_url'] ?? row['playUrl'] ?? '')
+          .toString()
+          .trim();
+    }
+    return (row ?? '').toString().trim();
+  }
+
   /// 读保存的播放线路：书架带入优先，其次历史条目字段，
   /// 老历史只有集 id（线路池 id）也认。读不到当没保存。
   Future<void> _loadSavedRoute() async {
@@ -2137,14 +2199,19 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
       setState(() => _playError = '暂无可播线路');
       return;
     }
-    // 手动重试（全灭后点海报播放键）：上一轮查找失败的线
-    // 清掉期约重搜——失败可重试是口径（2026-11-30 自查
-    // #3），探空（确实没有）的线不重搜。自动首播时
-    // _playError 为空、不触发本段。
+    // 手动重试（全灭后点海报播放键）：上一轮失败/探空的
+    // 线清掉期约重搜——失败可重试是口径（2026-11-30 自
+    // 查 #3）；探空也不能永久判死：py 桥把取数失败吞成
+    // 空回、Dart 源被盾拦也回空表，用户明确点重试时必须
+    // 真重搜（含后补线）。自动首播时 _playError 为空、不
+    // 触发本段，自动换线仍跳过探空线不空转。
     if (_playError != null) {
       var resetAny = false;
-      for (final line in _lines) {
-        if (line.status == _LineStatus.failed && line.resolver != null) {
+      for (final line in [..._lines, ..._lateLines]) {
+        if ((line.status == _LineStatus.failed ||
+                line.status == _LineStatus.empty) &&
+            line.resolver != null &&
+            line.target == null) {
           line.resolveFuture = null;
           line.status = _LineStatus.searching;
           line.note = '';
@@ -2155,7 +2222,7 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
       if (resetAny) {
         // 等重搜落定再竞速（单线搜索自带超时，不会久等）。
         await Future.wait([
-          for (final line in _lines)
+          for (final line in [..._lines, ..._lateLines])
             if (line.status == _LineStatus.searching)
               // 单线重搜失败只让该线落 failed（_runLineSearch 已记），
               // 这里等落定不许把异常抛成未处理异步错误。
@@ -2187,15 +2254,70 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     // 胜出。总闸到点时已有候选就用候选。
     final savedRoute = _savedRoute;
     int tierOf(_Line line) {
-      // 保存的实际链接最高层：打开直接播它，不等在线搜索。
-      if (line.id.startsWith('saved:')) return -1;
+      // 本地优先（2026-12-17 用户令本地播放线路优先、在线被墙
+      // 不报错）：本地直链恒最高层，保存的在线链接次之——此前
+      // 保存线 -1 压过本地，在线被机器人验证拦就报错给用户看。
       if (line.id.startsWith('local-')) return 0;
+      if (line.id.startsWith('saved:')) return 1;
       if (savedRoute != null &&
           normalizePlayRouteId(line.id) == savedRoute.routeId) {
-        return 1;
+        return 2;
       }
-      if (line.id.startsWith(_cacheLinePrefix)) return 2;
-      return 3;
+      if (line.id.startsWith(_cacheLinePrefix)) return 3;
+      return 4;
+    }
+
+    // 本地/保存优先门（本地优先漏网定根）：此前竞速对池
+    // 里每条线无条件调 resolve()，本地直链明明开页即在，
+    // 在线线照样全部被搜一遍（后台搜抑制形同虚设），在
+    // 线/番号入口本地反查未落定时在线也抢先开搜。先只解
+    // 最高优先层（本地层，有本地就不看保存层；无本地才
+    // 看保存链接层）：有可用者直接起播，在线 resolver 一
+    // 次都不碰、只留播死换线；优先层落定无果（或久等超
+    // 12 秒）才放行在线后台搜并进全池竞速。
+    final preferred = [
+      for (final line in _lines)
+        if (tierOf(line) == 0) line,
+    ];
+    if (preferred.isEmpty) {
+      preferred.addAll([
+        for (final line in _lines)
+          if (tierOf(line) == 1) line,
+      ]);
+    }
+    if (preferred.isNotEmpty) {
+      final cap = widget.raceGate < const Duration(seconds: 12)
+          ? widget.raceGate
+          : const Duration(seconds: 12);
+      final settled = await Future.wait([
+        for (final line in preferred)
+          () async {
+            try {
+              final target = await line.resolve();
+              if (target == null) return null;
+              if (line.id.startsWith('saved:') ||
+                  _isLocalDirectLine(line, target) ||
+                  await _verify(target)) {
+                line.verified = true;
+                return (line, target);
+              }
+              return null;
+            } catch (_) {
+              return null;
+            }
+          }(),
+      ]).timeout(cap, onTimeout: () => const []);
+      if (!mounted) return;
+      final winner = settled
+          .whereType<(_Line, ActressPlayTarget)>()
+          .firstOrNull;
+      if (winner != null) {
+        setState(() => _playBusy = false);
+        await _startPlayback(winner.$1, winner.$2);
+        unawaited(_adoptLateLines());
+        return;
+      }
+      _kickOnlineSearches();
     }
 
     final remaining = <int, int>{};
@@ -2254,6 +2376,16 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
       unawaited(() async {
         try {
           final target = await line.resolve();
+          // 竞速现解的线也要落状态：此前只靠后台搜包装写
+          // 状态，被本地优先抑制后台搜的在线线在竞速里失
+          // 败后状态恒 searching，手动重试按 failed 清期
+          // 约永远清不到它（与 resolveFuture 永久拒绝叠加
+          // 成整页判死）。
+          if (line.status == _LineStatus.searching) {
+            line.status = target != null
+                ? _LineStatus.ready
+                : _LineStatus.empty;
+          }
           if (target != null &&
               (line.id.startsWith('saved:') ||
                   _isLocalDirectLine(line, target) ||
@@ -2263,7 +2395,11 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
               held = (line, target);
             }
           }
-        } catch (_) {
+        } catch (error) {
+          if (line.status == _LineStatus.searching) {
+            line.status = _LineStatus.failed;
+            line.note = _lineErrorText(error);
+          }
           // 单线失败不拖垮竞速，其余线继续。
         } finally {
           remaining[tierOf(line)] = (remaining[tierOf(line)] ?? 1) - 1;
@@ -2296,13 +2432,19 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
       // 可播线路」；全部线都探空（确实没有）才报暂无。
       // 海报播放键即重试入口（失败线会重搜，见 _playBest
       // 开头）。
+      // 在线被墙不报错（2026-12-17 用户令）：失败原因只认本地/
+      // 保存线，在线站人机校验之类不许上屏吓用户。
       final failed = _lines
-          .where((line) => line.status == _LineStatus.failed)
+          .where(
+            (line) =>
+                line.status == _LineStatus.failed &&
+                (line.id.startsWith('local-') || line.id.startsWith('saved:')),
+          )
           .toList();
       setState(() {
         _playError = failed.isNotEmpty
             ? '线路查找失败：${failed.first.note}，点播放键重试'
-            : '暂无可播线路';
+            : '暂无可播线路，点播放键重试';
       });
       return;
     }
@@ -2344,6 +2486,12 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   /// 追加进 _lines（target 已缓存），播中报错时既有自动
   /// 换线机件会把它换上；拉不到/验不活就静默丢弃。
   Future<void> _adoptLateLines() async {
+    // 本地/保存线正在播时不后台现拉后补线（本地优先）：
+    // 真播死时换线路径会把后补线现解现试，不必提前白拉。
+    final playingId = _playingLineId ?? '';
+    if (playingId.startsWith('local-') || playingId.startsWith('saved:')) {
+      return;
+    }
     for (final line in _lateLines) {
       try {
         final target = await line.resolve();
@@ -2365,6 +2513,11 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     final prep =
         widget.playUrlPrep ??
         (String url, Map<String, String> headers) async {
+          // 去广告收口（2026-12-17 用户报每个视频都有广告字幕）：
+          // 本地库 m3u8 贴片广告段此前直链原样播、从没过清洗；
+          // m3u8 先包 /fixad（请求头随包带），非 m3u8 带头走代理。
+          final cleaned = await FixAdService.instance.applyToUrl(url, headers);
+          if (cleaned != url) return cleaned;
           if (headers.isEmpty) return url;
           return LocalMediaProxy.instance.register(
             targetUrl: url,
@@ -2378,9 +2531,8 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
     // 从头播——全屏存下的进度也接不上。
     Duration? resume;
     try {
-      final saved = await PlayerHistory(
-        LibraryStore.instance,
-      ).load(_historyBookId);
+      final saved = await PlayerHistory(LibraryStore.instance)
+          .load(_historyBookId);
       resume = PlaybackResume.resumePositionFromEntry(saved);
     } catch (_) {
       // 历史读不到不挡起播：从头播。
@@ -2446,6 +2598,20 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
   /// 试，全试完就把错误留在播放器区，不死循环。
   void _onInlinePlaybackError(String message) {
     if (!mounted) return;
+    // 内嵌 fixad 终端兜底：正在播的是去广告包裹地址且播
+    // 报错，先同线以原始直链重试一次（带广告但能播），不
+    // 把本地线判死切在线——在线被墙时那等于整部不能播。
+    // 原链再报错时 playingUrl 已非包裹形，落回下面换线。
+    final playingTarget = _playingTarget;
+    final playingLine = _lines
+        .where((row) => row.id == _playingLineId)
+        .firstOrNull;
+    if (playingTarget != null &&
+        playingLine != null &&
+        FixAdService.instance.noteWrappedFailed(_playingUrl)) {
+      unawaited(_startPlayback(playingLine, playingTarget));
+      return;
+    }
     final current = _playingLineId;
     if (current != null) {
       _autoTried.add(current);
@@ -2496,13 +2662,26 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
       for (final line in _lines) {
         if (_autoTried.contains(line.id)) continue;
         if (attempts.any((row) => row.id == line.id)) continue;
-        // 已探空/已失败的线路没有可播地址，挑中它只会让换线
-        // 空转收场（网盘池未登入时恒为空线）：跳过，落到后面
-        // 真能搜的线路上——缓存线播死回落重搜靠这一步成立。
+        // 已探空的线路没有可播地址，挑中它只会让换线空转
+        // 收场（网盘池未登入时恒为空线）：跳过，落到后面
+        // 真能搜的线路上——缓存线播死回落重搜靠这一步成
+        // 立。已失败的不在此列：失败多为一次超时/被墙，
+        // resolve 期约已不缓存拒绝，排到队尾真重搜一次。
         if (line.status == _LineStatus.empty ||
             line.status == _LineStatus.failed) {
           continue;
         }
+        if (line.target != null || line.resolver != null) {
+          attempts.add(line);
+        }
+      }
+      // ④ 此前查找失败的线队尾重试（resolve 会真重搜），
+      // 再接后补线现解（本地优先下后补线此前没后台拉，
+      // 播死换线到这里才现拉，不提前白跑）。
+      for (final line in [..._lines, ..._lateLines]) {
+        if (_autoTried.contains(line.id)) continue;
+        if (attempts.any((row) => row.id == line.id)) continue;
+        if (line.status == _LineStatus.empty) continue;
         if (line.target != null || line.resolver != null) {
           attempts.add(line);
         }
@@ -2780,9 +2959,8 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
                   if (!sheetContext.mounted) return;
                   Navigator.of(sheetContext).pop();
                   if (!mounted) return;
-                  ScaffoldMessenger.of(
-                    context,
-                  ).showSnackBar(const SnackBar(content: Text('番号已复制')));
+                  ScaffoldMessenger.of(context)
+                      .showSnackBar(const SnackBar(content: Text('番号已复制')));
                 },
               ),
             ListTile(
@@ -2793,9 +2971,8 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
                 if (!sheetContext.mounted) return;
                 Navigator.of(sheetContext).pop();
                 if (!mounted) return;
-                ScaffoldMessenger.of(
-                  context,
-                ).showSnackBar(const SnackBar(content: Text('标题已复制')));
+                ScaffoldMessenger.of(context)
+                    .showSnackBar(const SnackBar(content: Text('标题已复制')));
               },
             ),
             const SizedBox(height: 8),
@@ -2951,15 +3128,22 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
                     ),
                   ),
                 ),
+                // 状态文案只是视觉提示、IgnorePointer 穿透到海报
+                // 手势层（同播放键）：此前文案压在手势层上且可
+                // 命中，点「暂无可播线路，点播放键重试」文案本
+                // 身被 Text 吃掉、重试永不触发，与整张海报可点
+                // 起播口径相悖（A8 回归定根）。
                 if (_playBusy)
                   const Positioned(
                     left: 0,
                     right: 0,
                     bottom: 16,
-                    child: Text(
-                      '正在搜索可播线路…',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: Colors.white, fontSize: 12),
+                    child: IgnorePointer(
+                      child: Text(
+                        '正在搜索可播线路…',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Colors.white, fontSize: 12),
+                      ),
                     ),
                   ),
                 if (_playError != null && !_playBusy)
@@ -2967,15 +3151,17 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
                     left: 14,
                     right: 14,
                     bottom: 14,
-                    child: Text(
-                      _playError!,
-                      textAlign: TextAlign.center,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Color(0xFFFF9E9E),
-                        fontSize: 12,
-                        height: 1.35,
+                    child: IgnorePointer(
+                      child: Text(
+                        _playError!,
+                        textAlign: TextAlign.center,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Color(0xFFFF9E9E),
+                          fontSize: 12,
+                          height: 1.35,
+                        ),
                       ),
                     ),
                   ),
@@ -3713,9 +3899,8 @@ class _ActressWorkDetailPageState extends State<ActressWorkDetailPage> {
 
   void _toast(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(message)));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _toggleShelf() async {
